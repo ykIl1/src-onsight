@@ -1,0 +1,31 @@
+{
+  "directories": [
+    ".source-onsight",
+    ".norn",
+    ".si",
+    ".svn",
+    ".hg",
+    ".codegraph",
+    ".cursor",
+    ".git",
+    ".vscode",
+    "node_modules",
+    "build",
+    "out",
+    "dist",
+    "Debug",
+    "Release",
+    "AUTOPACK",
+    "CHECK",
+    "UNPACK_TPK_NLD",
+    "font",
+    "fonts"
+  ],
+  "fileSuffixes": [
+    ".xml", ".ttf", ".ttc", ".otf", ".otc", ".woff", ".woff2", ".eot",
+    ".pfa", ".pfb", ".bdf", ".pcf", ".fnt", ".fon", ".dfont", ".sfd",
+    ".psf", ".pfr", ".afm", ".pfm", ".otb", ".snf", ".gdf", ".lvfont", ".font"
+  ],
+  "generatedFonts": true,
+  "generatedFontPattern": "(?:^(?:lv_)?fonts?(?:[_.0-9-].*)?|[_.-]fonts?(?:[_-]?[0-9][A-Za-z0-9_-]*)?)\\.(?:c|h|inc|s|asm|cpp|hpp|cc)$"
+}

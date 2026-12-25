@@ -1,0 +1,33 @@
+Source Onsight
+This local derivative combines an adapted Norn server with a VS Code client.
+The upstream repositories are maintained independently of Source Onsight.
+
+Norn
+Copyright 2026 humphrey0925 and the Norn contributors
+https://github.com/humphrey0925/norn
+d10faa920fcdbaf5ae71035bf9979b039b0e40d8
+Apache License 2.0 (LICENSE). Original notice in engine/NOTICE.
+Source Onsight changes the Rust extraction, lexical bindings, assembly support,
+macro expansion, driver API tables, cache namespace and format,
+LSP navigation, live buffers, progressive indexing, search, symbol views,
+queries and tests. The executable
+is built from engine/crates and distributed as bin/source-onsight-engine.exe.
+The notice generator was adapted from Norn's release/notices.js.
+Licenses for bundled dependencies appear in licenses/THIRD_PARTY_NOTICES.txt.
+
+Source Insight Context & Relation (prvlI fork)
+Copyright (c) 2026 onepiece-tools
+https://github.com/prvlI/source-insight-context-relation
+2f555375c71cbd0b93169cf1a85864dcae6193fd
+MIT license in licenses/prvlI.txt. Includes adaptations of the VS Code
+manifest, controller, preview, webview, interaction code, Git HEAD
+monitoring and media. The
+assembly reader was rewritten in Rust using its label and instruction rules.
+
+SourceInsight-Reader
+Copyright (c) 2026 SourceInsight-Reader contributors
+https://github.com/wanguo99/SourceInsight-Reader
+0b3a450eed9e77b53d6178960ca5a73f4e069f83
+MIT license in licenses/Reader.txt. The lexical scope intervals and
+nearest-visible-binding approach from src/c-parser.js and src/c-index.js
+were adapted to the native Rust extractor. No separate JS parser is loaded.

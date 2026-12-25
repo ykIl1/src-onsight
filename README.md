@@ -1,0 +1,142 @@
+# Source Onsight
+
+在 VS Code 中阅读 C、C++ 和汇编工程。把光标放在符号上，左侧预览定义，右侧浏览引用和调用链。每个本地工作区文件夹启动一个内置的 Norn 进程，面板、符号搜索和导航共用这份索引。
+
+## 安装与使用
+
+Source Onsight 适用于 Windows x64，要求 VS Code 1.90 或以上。打开扩展视图，点击右上角的“…”并选择“从 VSIX 安装”，选中 `source-onsight-win32-x64.vsix`。用 VS Code 打开一个受信任的本地工程文件夹，首次加载时可在“输出 → Source Onsight”查看索引状态。内置的可执行文件随安装包一起提供，使用时无需另装 Rust、Norn 或其他语言服务。
+
+**从 0.1.x 迁移到 0.2.0**。扩展 ID 已改为 `source-onsight-local.source-onsight`，旧版无法直接升级。
+
+1. 记录需要保留的书签，禁用旧版，再手动安装新版 VSIX。旧版书签不会自动迁移。
+2. 将自定义设置的键名和快捷键中命令 ID 的原前缀改为 `source-onsight.`。如果在 `files.associations` 中指定了旧版汇编语言 ID，请改用 `source-onsight-asm`。
+3. 如需保留工程配置，将旧版工程配置目录里的 `config.json` 复制到 `.source-onsight/config.json`。目标文件已存在时请先合并设置。索引缓存会自动重建，无需复制。
+4. 核对索引范围和编译条件后，确认旧目录中没有需要保留的文件，再清理旧目录。在其他工程中，也请检查 `git status`，避免误提交本地配置和缓存。
+
+**从 GitHub Releases 升级**。在命令面板运行“Source Onsight: 检查 GitHub 更新”。发现新稳定版后，确认来源并点击“立即升级”，按 VS Code 提示完成安装并重载窗口。GitHub Actions 打包时自动写入构建仓库。自行构建的包首次手动检查会询问仓库，也可以在用户设置的 `source-onsight.updates.repository` 填写可信的公开仓库 `owner/source-onsight`。切勿填写不可信的来源。
+
+配置来源后，插件每 24 小时自动检查一次，可用 `source-onsight.updates.autoCheck` 关闭。下载和安装需要用户点击。只接受匹配的 Windows x64 包及 SHA-256 文件，并复核扩展 ID、版本和 VS Code 兼容性。校验文件与安装包来自同一仓库，不能代替对发布者的信任。此机制独立于 VS Code 的市场自动更新。
+
+| 操作 | 快捷键或入口 |
+| --- | --- |
+| 打开上下文与关系窗口 | Ctrl+Alt+I |
+| 快速搜索工程符号 | Ctrl+Alt+T 或工具栏放大镜 |
+| 浏览工程符号 | 资源管理器 → Project Symbols |
+| 查找当前文件的函数、参数与局部变量 | Ctrl+Alt+O 或工具栏的文件放大镜，也可在资源管理器 → File Symbols 标题下直接输入 |
+| 跳转到定义、查看引用 | F12、Shift+F12 |
+| 开关光标跟随 | Ctrl+Alt+F |
+| 切换当前词的多色高亮、清空高亮 | F8、Ctrl+Alt+Shift+H |
+| 切换书签、添加书签、查看书签 | Ctrl+Alt+B、Ctrl+M、Ctrl+N |
+| 更新工程或调整索引范围 | 在命令面板中选择“同步 Norn 符号索引”“强制重建 Norn 符号索引”或“管理 Norn 索引排除目录” |
+
+- 停靠面板和独立窗口共用工具栏。放大镜在整个工程中搜索符号，也可在资源管理器的 Project Symbols 中搜索。文件放大镜聚焦 File Symbols 搜索框。窗口变窄时，悬停可查看快捷键，索引、弹出或停靠、设置收进“…”。
+- 右键单击这五个按钮中的任意一个，选择“修改快捷键”，即可在编辑器的“键盘快捷方式”中定位对应命令。右键“高亮”还可单独修改“清除全部高亮”的快捷键。
+- 上表列出默认值。工具栏会在本地 `keybindings.json` 保存后更新按钮和提示；解除绑定后隐藏按键，恢复默认后重新显示。一个命令有多条自定义绑定时显示最后一条，实际生效的快捷键还取决于编辑器焦点、`when` 条件和其他命令的冲突。
+- “添加书签”（`Ctrl+M`）可为当前行添加或编辑书签，也可从列表中选择已有书签跳转。“查看书签”（`Ctrl+N`）只显示已有书签。两组快捷键仅在支持的 C、C++ 和汇编源码编辑器中生效，其他位置的 `Ctrl+N` 保留原有行为。
+- 在源码编辑器中将光标放在符号上或选中它，点击“高亮”或按 `F8`，再次操作可取消该符号的高亮。按 `Ctrl+Alt+Shift+H` 清除全部高亮。
+- 独立窗口获得焦点时，搜索、重建索引、书签和高亮操作沿用最近的源码编辑器。整窗与单独的 Context 或 Relation 浮窗同时打开时，选择“全部停靠”可将它们一起放回底部面板。
+- Context 预览通过轻量语法高亮区分 C/C++ 的 `.` 和 `->` 成员、函数、类型等。颜色随编辑器主题变化；不使用编辑器的完整语义高亮，具体颜色可能不同。
+- 在关系窗口选择“调用者”“被调用”或“双向”。展开节点查看下一层，选择调用位置可在上下文窗口预览，双击跳转。两个窗格可独立锁定。支持前进、后退、弹出、停靠及最多 6 个关系标签，可按行或列排列。
+- 函数的“引用”视图展示源代码中的使用点。调用视图可沿宏和回调继续追踪，标签会提示宏名称、回调成员、函数指针或候选关系。查看宏本身时可在源文件中选中宏名。
+- 搜索由 Norn 的 `si/search` 处理。试用 `udi` 或 `dma uart` 查找 `uart_dma_init`。此版本不提供全文搜索、搜索结果管理或解析器切换。
+- Source Onsight 的悬停提示默认关闭，可在设置中开启 `source-onsight.hover`，修改后立即生效，不影响其他扩展的悬停。
+- 部分快捷键会与 VS Code 默认命令或其他扩展冲突。可在“键盘快捷方式”中查找 `source-onsight` 修改。标准 F12 和引用命令可能合并其他已启用扩展的结果，Source Onsight 窗口直接查询内置引擎。
+
+## 符号视图
+
+打开资源管理器，展开 **Project Symbols** 或 **File Symbols**。也可以在命令面板中输入英文视图名。多根工作区按活动文件所在的工程切换。
+
+- **Project Symbols** 空查询时按名称或类型分页浏览，每页 200 条，列表只渲染可见行。输入 `cache init` 可同时匹配 `init_section_cache` 和 `bfd_cache_init`，也可以输入首字母或按顺序出现的字符。模糊查询按匹配度选取前 200 条，更多时显示 `200+`。用方向键选择，回车或单击跳转，Ctrl+回车或 Ctrl+单击在旁边打开。
+- **File Symbols** 按类型分组。展开函数可查看参数和局部变量，再展开变量可逐个跳转到使用位置，包括同一行的多个使用点。标题下方的搜索框可直接按名称过滤（多个词、首字母或有序字符），匹配的局部变量会连同所在函数一起展开；点标题栏的放大镜或按 `Ctrl+Alt+O` 可聚焦搜索框，`Esc` 清空。将 `source-onsight.fileSymbols.showLocals` 设为 `false` 可隐藏局部变量和参数。
+- **测试遮蔽**。在 `tests/scope.c` 展开 `nested` 下的两个 `x`。参数关联第 4、9 行，内层局部变量只关联第 7 行。
+
+## 用随附样例核对结果
+
+在源码目录中打开 `tests` 作为独立工作区。下面的行号从 1 开始。
+
+| 位置 | 预期结果 |
+| --- | --- |
+| `scope.c` 第 7 行与第 9 行的 `x` | 内层变量指向第 6 行，退出块后恢复到第 3 行参数 |
+| `scope.c` 第 25 行的 `take(v)` 和 `return v` | 分别指向第 25 行和第 24 行 |
+| `boot.s` 第 1 行 `start_here` | 被调用侧包含 `uart_dma_init`，普通跳转 `b done` 只算引用 |
+| `scope.c` 第 27 行 `uart_dma_init` | 调用者包含 `boot.s` 的 `start_here`，调用点在第 2 行 |
+| `a.c` 中的 `via_macro` 与 `via_table` | 追踪到同文件的 `hit`，标注宏 `ROUTE` 和回调成员 `run` |
+
+## 设置索引排除规则
+
+点击 Source Onsight 面板的齿轮，或按 `Ctrl+,` 搜索 `source-onsight.index`。在“用户”中修改全局默认值，在“工作区”或对应文件夹中修改单个工程的规则。列表可逐项增删和编辑，按当前层级的整个列表生效，不追加隐藏的默认项。清空列表会关闭该类排除，重置设置则恢复上层或默认值。保存后自动同步索引，不用重启。
+
+- **Index: Exclude Directories**（`source-onsight.index.excludeDirectories`）：目录名 `test` 或 `**/test/**` 匹配任意层级的整个目录，不匹配 `tests`。`./test` 仅匹配工程根下的 `test`，`sdk/vendor/**` 仅匹配根下的指定路径及其子目录。默认排除 `.source-onsight`、`.norn`、`.si`、`.svn`、`.hg`、`.codegraph`、`.cursor`、`.git`、`.vscode`、`node_modules`、`build`、`out`、`dist`、`Debug`、`Release`、`AUTOPACK`、`CHECK`、`UNPACK_TPK_NLD`、`font`、`fonts`。
+- **Index: Exclude File Suffixes**（`source-onsight.index.excludeFileSuffixes`）：默认排除 XML 和常见字体后缀。支持 `inc`、`.inc`、`*.inc`、`.generated.c`、`*_generated.c` 等。删除排除项不会新增语言支持，但允许由 `#include` 引入的非标准后缀文件重新进入索引。
+- **Index: Exclude Generated Fonts**（`source-onsight.index.excludeGeneratedFonts`）：默认开启。单独过滤 `lv_font_helvetica_bold_72.c`、`font16.inc`、`foo_font.h` 等生成的字体源码，保留 `mod_gui_font_universal.c` 和 `fontawesome_helpers.c`。
+
+规则忽略大小写，不支持任意通配符或正则表达式。“管理 Norn 索引排除目录”可选择子目录写入当前工程设置，也能移除 `.source-onsight/config.json` 中已有的排除项。原有 `include` / `exclude` 仍独立限制工程范围，修改编辑器设置不会改写该文件。
+
+## 索引与边界
+
+- 重命名前请先保存改动并等待索引完成。文件与索引不一致、未能区分同名成员时会停止编辑。重命名只处理活动代码，切换编译配置后请核对其他条件分支。
+
+- `.source-onsight/cache` 保存增量索引，`.source-onsight/config.json` 保存目录范围与条件编译配置。旧的 `.norn` 和 `.si` 目录会保留。建议在工程的版本控制中忽略缓存。目录规则使用相对于根目录的路径，匹配时更具体的规则优先。
+- 每个工作区文件夹独立分析。工程中有互相调用的多个子目录时，请打开它们的共同根目录。日常编辑约 400 毫秒后更新内存索引，关闭或撤销时恢复磁盘内容。存在未保存的编辑时暂停写入索引缓存。涉及编译配置或条件编译的改动，请保存后再核对。
+- 文件监听与 Git 分支切换产生的路径会合并后发送。内容未变时复用已有结果。“同步”检查磁盘差异，“强制重建”绕过原缓存重新解析。更改排除目录或单文件大小上限也会同步。
+- `source-onsight.maxIndexFileSize` 默认 0，保留所有符合目录和类型规则的源码。可设为 `2097152` 跳过大于 2 MiB 的文件。超限保存会移除旧符号，文件缩小后可重新加入。`source-onsight.performanceLogging` 可记录索引更新、引用查询、关系构建和界面渲染耗时。
+- C/C++ 使用 Norn 的 Tree-sitter 提取、条件编译、宏处理和跨文件链接。借鉴 Reader 的做法为每个局部声明记录起点、作用域终点和使用点。局部变量按声明 ID 区分，语言服务转换源码字节列与 VS Code UTF-16 列。此版本侧重函数参数、复合语句、循环和声明遮蔽。
+- 首次建库遇到复杂宏时，状态栏会显示“快速预览”。此时可以搜索和跳转，宏生成的符号和关系仍可能不全。后台完成核对后自动替换预览并刷新视图。只有最终结果可以写入关系图缓存。索引仍在构建时提交的文件变化会排队，重命名请等索引就绪。
+- 工程预览的普通宏与声明宏分别使用 8192 和 131072 个替换标记作为初始额度。最终索引使用更高额度，超出时串行重试大宏。达到最终保护上限会提示结果可能不全，跳过关系图和宏展开缓存。引擎原有的展开步数、候选数量等限制仍然生效。冷启动到预览可用和完整建库是两项不同指标。
+- 当工程中存在 Zephyr 风格的 `DEVICE_API` 定义时，识别直接写出的驱动类别与表名。函数指针指向多个回调时，关系窗口展示的是候选集合。具体硬件运行时会选择哪一个实现，仍取决于设备树和构建配置。
+- 汇编识别 `.s`、`.S`、`.asm`、`.ASM` 的具名冒号标签、常用导出指令、直接调用与分支。支持 `SECTION_FUNC`、`SECTION_SUBSEC_FUNC`、`ENTRY` 等入口宏，入口内的局部标签仍可跳转。`.inc` 按 C 头文件处理。`bl`、`blx`、`call`、`jal` 等直接目标进入调用树，`b`、`jmp` 和条件跳转进入引用。寄存器目标和返回指令不推测实际函数。尚未完整覆盖数字局部标签、间接跳转、汇编宏及各厂商方言。
+- 宏展开、函数指针与复杂 C++ 重载属于静态推断。多个候选、条件编译信息不足、模板或跨宏拼接都可能影响结果。全局关系主要精确到行，局部变量支持同一行按列区分。类型实例视图列出按声明类型索引到的全局变量，可沿多级 typedef 查找。关系窗口向下展开宏时最多跟踪 6 层，循环会终止。
+
+- 符号搜索首次查询时为每个名称建立 4 字节字符筛选表，重建索引时也会重建筛选表。筛选只排除不可能匹配的名称，保留原有的拼写、首字母和多词评分方式。
+- 目录名匹配忽略大小写，`subsys/debug` 这样的源码目录也会被默认排除。比较统计数据时请先核对索引范围。
+
+## 维护与复测
+
+源代码包含独立的 `engine/` Rust 工作区、`src/` 扩展宿主、`media/` 界面、`tests/` 测试与 `scripts/` 构建脚本。安装包只包含运行所需文件及许可说明。在 Windows x64 上准备 Node.js 24、Rust stable MSVC、Visual Studio C++ Build Tools 和 Windows SDK。复测需要 Python 3、PowerShell 7 和 VS Code。
+
+```powershell
+npm ci
+npm run engine
+npm run check
+npm run compile
+cargo test --locked --manifest-path engine/Cargo.toml
+npm test
+npm run test:host
+npm run package
+```
+
+`npm run engine` 构建 Rust 后端并生成依赖许可清单。`npm test` 使用临时样例目录验证 CLI 与 LSP。宿主测试也使用独立的用户数据目录和扩展目录。可运行 `pwsh -File tests/host.ps1 -CodePath "D:\tools\VSCode\Code.exe"` 指定便携版本。调试时可在源码目录按 F5 启动扩展开发宿主。
+
+## GitHub Actions 发布
+
+以含有 `package.json` 和 `engine/` 的 Source Onsight 目录作为 GitHub 仓库根目录。将 `.github/workflows/release.yml`、`scripts/release.py`、两个依赖锁文件及源码一起提交。无需提交 `node_modules/`、`bin/`、`dist/` 或 VSIX。发布任务使用仓库自带的 `GITHUB_TOKEN`，需要仓库策略允许写入 Contents。该流程只发布到 GitHub Releases。
+
+- **自动发布**。推送与 `package.json` 版本一致的标签，例如 `v0.2.0`。兼容 `V0.2.0` 和 `0.2.0`。建议统一用小写 `v`，每次升级使用新版本号。
+- **手动试构建**。工作流进入默认分支后，在 Actions → Build and Release Source Onsight → Run workflow 中选择分支。默认只构建和测试，可在运行结果的 Artifacts 下载文件。勾选“发布到 GitHub Releases”会为所选提交发布 `v<版本号>`。若从标签运行，则沿用该标签。
+- **重跑**。已有标签指向其他提交时，工作流会停止。同一标签和提交重跑发布时会替换两个同名附件，保留已有发布说明。开启不可变发布的仓库需要发布新版本。
+
+例如，当前版本为 `0.2.0` 且工作流已推送至远端时，可在已提交的版本上执行以下命令。
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+构建在 Windows x64 上运行 Rust 测试、编译引擎、运行 CLI 和 LSP 回归测试，并检查 TypeScript 和 VSIX 内容。发布文件为 `source-onsight-win32-x64.vsix` 和 `source-onsight-win32-x64.vsix.sha256`。本地打包后可执行 `python scripts/release.py verify` 复核安装包并生成校验文件。下载这两个附件后，可在同一目录中用 PowerShell 验证，输出 `True` 表示一致。
+
+```powershell
+$expected = (Get-Content .\source-onsight-win32-x64.vsix.sha256 -Raw).Split(' ')[0]
+(Get-FileHash .\source-onsight-win32-x64.vsix -Algorithm SHA256).Hash -eq $expected
+```
+
+如需通过 VS Code 自带的自动更新分发版本，需使用可控的发布者 ID 向 [Visual Studio Marketplace](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) 发布兼容的新版本。当前扩展 ID 为 `source-onsight-local.source-onsight`。更改 `publisher` 或 `name` 会改变扩展 ID，已有用户需安装新 ID 对应的扩展。
+
+## 来源与许可
+
+| 上游 | 使用部分 | 基线提交 |
+| --- | --- | --- |
+| [Norn](https://github.com/humphrey0925/norn) | Rust 核心、语言服务、调用图、增量索引与符号搜索 | `d10faa9` |
+| [prvlI](https://github.com/prvlI/source-insight-context-relation) | 双窗、交互、书签、多色高亮、汇编标签与指令规则 | `2f55537` |
+| [SourceInsight-Reader](https://github.com/wanguo99/SourceInsight-Reader) | 词法范围与最近可见声明的绑定方法 | `0b3a450` |
+
+本地衍生版本的修改与归属见 `NOTICE`。Norn 采用 Apache-2.0，两个界面及算法来源项目采用 MIT。许可全文见 `LICENSE` 与 `licenses/`。

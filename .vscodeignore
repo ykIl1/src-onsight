@@ -1,0 +1,9 @@
+**
+!package.json
+!README.md
+!LICENSE
+!NOTICE
+!licenses/**
+!media/**
+!dist/extension.js
+!bin/source-onsight-engine.exe

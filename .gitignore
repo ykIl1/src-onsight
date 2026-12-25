@@ -1,0 +1,14 @@
+node_modules/
+dist/
+bin/
+engine/target/
+*.vsix
+*.vsix.sha256
+.source-onsight/
+# Keep pre-0.2.0 workspace settings out of commits during migration.
+.resight/
+__pycache__/
+dist-test/
+dist-vsix/
+.vscode-test/
+.preview/
