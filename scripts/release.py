@@ -10,7 +10,6 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VSIX = ROOT / "source-onsight-win32-x64.vsix"
 
 
 def release_tag(version, ref_type, ref_name):
@@ -58,6 +57,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     package = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
     tag = release_tag(package["version"], os.getenv("GITHUB_REF_TYPE"), os.getenv("GITHUB_REF_NAME"))
+    # Match vsce's default name regardless of the tag's optional v/V prefix.
+    artifact = f"source-onsight-win32-x64-{package['version']}"
     if args.step == "version":
         print(f"Release tag: {tag}")
         if os.getenv("GITHUB_OUTPUT"):
@@ -72,6 +73,6 @@ if __name__ == "__main__":
             )
             commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                print(f"tag={tag}", f"commit={commit}", sep="\n", file=output)
+                print(f"tag={tag}", f"commit={commit}", f"artifact={artifact}", sep="\n", file=output)
     else:
-        verify(package, VSIX)
+        verify(package, ROOT / f"{artifact}.vsix")

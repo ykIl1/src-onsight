@@ -6,7 +6,10 @@ import {join} from 'node:path';
 import {fromBufferPromise} from 'yauzl';
 import {gt, satisfies, valid} from 'semver';
 
-const filename = 'source-onsight-win32-x64.vsix';
+const assetNames = (version: string) => [
+  `source-onsight-win32-x64-${version}.vsix`,
+  'source-onsight-win32-x64.vsix', // Releases created before versioned filenames.
+];
 const hosts = new Set(['api.github.com', 'github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
 const mb = 1024 * 1024;
 export type Download = (url: string, limit: number, signal: AbortSignal) => Promise<Buffer>;
@@ -79,20 +82,22 @@ export async function latest(source: string, installed: string, signal: AbortSig
   if (!version) { throw new Error('无法识别版本号。'); }
   if (!gt(version, installed)) { return; }
   const assets: Asset[] = Array.isArray(release.assets) ? release.assets : [];
-  const vsix = assets.find(a => a.name === filename);
-  if (!vsix || !assets.some(a => a.name === filename + '.sha256')) {
+  const names = new Map(assets.map(asset => [asset.name, asset]));
+  const filename = assetNames(version).find(name => names.has(name) && names.has(name + '.sha256'));
+  if (!filename) {
     throw new Error('发布页缺少 Windows x64 安装包或 SHA-256 校验文件。');
   }
   // Derive URLs from the trusted source and validated tag, never from release notes.
   const base = 'https://github.com/' + repo + '/releases/';
   return {repo, version, page:base+'tag/'+tag, asset:base+'download/'+tag+'/'+filename,
-    digest:vsix.digest ?? undefined};
+    digest:names.get(filename)?.digest ?? undefined};
 }
 
 export async function verify(bytes: Buffer, checksum: string, update: Update, extensionId: string, editorVersion: string) {
-  const match = /^([0-9a-f]{64})\s+\*?source-onsight-win32-x64\.vsix$/i.exec(checksum.trim());
+  const match = /^([0-9a-f]{64})[ \t]+\*?(\S+)$/i.exec(checksum.trim());
   const digest = createHash('sha256').update(bytes).digest('hex');
-  if (!match || digest !== match[1].toLowerCase() ||
+  if (!match || !assetNames(update.version).includes(match[2]) || !update.asset.endsWith('/' + match[2]) ||
+      digest !== match[1].toLowerCase() ||
       (update.digest !== undefined && update.digest !== 'sha256:' + digest)) {
     throw new Error('SHA-256 校验失败，已取消安装。');
   }
@@ -138,7 +143,7 @@ export async function installUpdate(update: Update, id: string, editor: string, 
   await verify(bytes, checksum.toString('utf8'), update, id, editor);
   signal.throwIfAborted();
   const dir = await mkdtemp(join(tmpdir(), 'source-onsight-update-'));
-  const file = join(dir, filename);
+  const file = join(dir, 'update.vsix');
   try {
     await writeFile(file, bytes, {flag:'wx', mode:0o600, signal});
     signal.throwIfAborted();

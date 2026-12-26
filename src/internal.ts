@@ -79,7 +79,6 @@ export interface HostNode {
   children: HostNode[];
   expandable: boolean;
   cycle: boolean;
-  locationLabel?: string;
   /** Short attribute chips such as 指针 / 数组 / 声明 / 值实例. */
   tags?: string[];
   /** Symbol name to highlight when previewing a use/call site. */
@@ -158,6 +157,7 @@ export interface WorkspaceAnalyzerConfig {
   showLocations: boolean;
   expandDuplicateBranches: boolean;
   contextLineNumbers: boolean;
+  relationMaxNameLength: number;
   relationLineStyle: 'elbow' | 'curve' | 'direct';
   relationSpacing: number;
   relationArrows: boolean;

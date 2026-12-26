@@ -17,6 +17,7 @@ pub struct Graph {
     // again on every graph lookup and every keystroke of a search.
     pub str_bytes: String,
     pub(crate) search_masks: std::sync::OnceLock<Vec<u32>>,
+    pub(crate) qualifier: std::sync::OnceLock<Qualifier>,
     pub str_off: Vec<u32>,
     pub files: Vec<FileRec>,
     pub syms: Vec<Sym>,
@@ -117,6 +118,12 @@ pub(crate) fn read_vec<T: Pod, R: Read + io::Seek>(r: &mut R) -> io::Result<Vec<
 }
 
 impl Graph {
+    /// Namespace classification scans all symbols. Share it across queries
+    /// of this graph only, so a relink starts with fresh name IDs.
+    pub fn qualifier(&self) -> &Qualifier {
+        self.qualifier.get_or_init(|| Qualifier::new(self))
+    }
+
     pub fn n_names(&self) -> usize {
         self.str_off.len().saturating_sub(1)
     }
@@ -228,6 +235,7 @@ impl Graph {
             + (self.out.len() + self.inc.len()) * std::mem::size_of::<EdgeHalf>()
             + self.owner.len() * 8
             + self.search_masks.get().map_or(0, |v| v.len() * 4)
+            + self.qualifier.get().map_or(0, |q| q.namespaces.capacity() * 4)
     }
 
     /// The tables shared by every graph layout: names, files, symbols, name index.

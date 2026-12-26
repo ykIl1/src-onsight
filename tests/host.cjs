@@ -78,6 +78,30 @@ async function suite(){
   r=await until(d=>d.debug?.mode==='both'&&!d.state.loading);
   assert.deepEqual(r.state.relation.right.map(n=>n.name),['uart_dma_init']);
   await cmd('toggleRelationLock');
+  const relationConfig=v.workspace.getConfiguration('source-onsight');
+  const treeId=r.state.relation.treeId;
+  const nodeScope=r.state.relation.nodeScope;
+  assert.equal(typeof nodeScope,'number');
+  assert.equal(r.state.relation.graph.maxNameLength,64);
+  try {
+    await relationConfig.update('relationMaxNameLength',5,v.ConfigurationTarget.Workspace);
+    const locked=await until(d=>d.state.relation?.graph.maxNameLength===5);
+    assert.equal(locked.state.relation.treeId,treeId);
+    assert.equal(locked.state.relation.right[0].name,'uart_dma_init');
+    assert(locked.state.relation.locked);
+    await relationConfig.update('showLocations',true,v.ConfigurationTarget.Workspace);
+    const locations=await until(d=>d.state.relation?.showLocations);
+    assert.notEqual(locations.state.relation.treeId,treeId);
+    assert.equal(locations.state.relation.nodeScope,nodeScope);
+    assert.match(locations.state.relation.right[0].locationLabel,/scope\.c:27$/);
+    assert.equal(locations.state.relation.graph.maxNameLength,5);
+    assert(locations.state.relation.locked);
+  } finally {
+    await relationConfig.update('showLocations',undefined,v.ConfigurationTarget.Workspace);
+    await relationConfig.update('relationMaxNameLength',undefined,v.ConfigurationTarget.Workspace);
+  }
+  await until(d=>d.state.relation?.graph.maxNameLength===64);
+  log('Relation name length updates without replacing a locked tree OK');
   await show('scope.c',27,9);
   await wait(800);
   assert.equal((await get()).debug.name,'start_here');

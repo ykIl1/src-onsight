@@ -10,7 +10,7 @@ const extension=transformSync(read('../src/symbolViews.ts'),{loader:'ts',format:
 class Element {
   style={}; classList={add(){}}; attrs={}; children=[]; scrollTop=0; clientHeight=220;
   append(...children) { this.children.push(...children); }
-  replaceChildren(fragment) { this.children=fragment.children; }
+  replaceChildren(fragment) { this.children=fragment?.children??[]; }
   addEventListener(type,fn) { this[type]=fn; }
   setAttribute(name,value) { this.attrs[name]=String(value); }
   removeAttribute(name) { delete this.attrs[name]; }
@@ -247,6 +247,43 @@ test('first focus waits for ready and visibility; updates follow the still-visib
   assert.equal(h.view.description,undefined);
   assert.equal(h.sent.at(-1).type,'message');
   assert(h.sent.at(-1).version>h.sent.at(-2).version);
+});
+
+test('Project Symbols reuses rows during scroll and discards old pages before the input delay',()=>{
+  const search=new Element(), list=new Element(), space=new Element(), status=new Element();
+  const window=new Element(), document=Object.assign(new Element(),{
+    getElementById:id=>({search,list,space,status})[id],createElement:()=>new Element(),
+    createTextNode:text=>text,createDocumentFragment:()=>new Element(),querySelectorAll:()=>[]
+  });
+  const sent=[];
+  let tick;
+  const api={postMessage:m=>sent.push(m),getState(){},setState(){}};
+  new Function('window','document','acquireVsCodeApi','setTimeout','clearTimeout','ResizeObserver','requestAnimationFrame',
+    read('../media/symbols.js'))(window,document,()=>api,fn=>tick=fn,()=>{tick=undefined;},class {observe(){}},fn=>fn());
+  const enter=()=>document.keydown({key:'Enter',target:search,preventDefault(){}});
+  const rows=(seq,name)=>window.message({data:{type:'rows',page:0,seq,total:1,rows:[{name,file:'foo.c',line:1,kind:'function'}]}});
+  assert.equal(sent.shift().type,'ready');
+  window.message({data:{type:'reset'}});
+  const first=sent.shift();
+  rows(first.seq,'alpha');
+  const original=space.children[0];
+  list.scroll();
+  assert.equal(space.children[0],original);
+  assert.equal(original.children[1].textContent,'alpha');
+  search.value='beta';
+  search.input();
+  rows(first.seq,'alpha');
+  enter();
+  assert.equal(sent.length,0);
+  assert.equal(space.children.length,0);
+  tick();
+  const next=sent.shift();
+  assert.equal(next.query,'beta');
+  rows(next.seq,'beta');
+  rows(first.seq,'alpha');
+  assert.match(space.children[0].title,/^beta/);
+  enter();
+  assert.equal(sent.shift().type,'open');
 });
 
 test('Project Symbols in Explorer uses the same source folder and column when a floating view has focus',async()=>{

@@ -4,7 +4,7 @@
 
 ## 安装与使用
 
-Source Onsight 适用于 Windows x64，要求 VS Code 1.90 或以上。打开扩展视图，点击右上角的“…”并选择“从 VSIX 安装”，选中 `source-onsight-win32-x64.vsix`。用 VS Code 打开一个受信任的本地工程文件夹，首次加载时可在“输出 → Source Onsight”查看索引状态。内置的可执行文件随安装包一起提供，使用时无需另装 Rust、Norn 或其他语言服务。
+Source Onsight 适用于 Windows x64，要求 VS Code 1.90 或以上。打开扩展视图，点击右上角的“…”并选择“从 VSIX 安装”，选中下载的安装包，例如 `source-onsight-win32-x64-0.2.2.vsix`。用 VS Code 打开一个受信任的本地工程文件夹，首次加载时可在“输出 → Source Onsight”查看索引状态。内置的可执行文件随安装包一起提供，使用时无需另装 Rust、Norn 或其他语言服务。
 
 **从 0.1.x 迁移到 0.2.0**。扩展 ID 已改为 `source-onsight-local.source-onsight`，旧版无法直接升级。
 
@@ -16,6 +16,8 @@ Source Onsight 适用于 Windows x64，要求 VS Code 1.90 或以上。打开扩
 **从 GitHub Releases 升级**。在命令面板运行“Source Onsight: 检查 GitHub 更新”。发现新稳定版后，确认来源并点击“立即升级”，按 VS Code 提示完成安装并重载窗口。GitHub Actions 打包时自动写入构建仓库。自行构建的包首次手动检查会询问仓库，也可以在用户设置的 `source-onsight.updates.repository` 填写可信的公开仓库 `owner/source-onsight`。切勿填写不可信的来源。
 
 配置来源后，插件每 24 小时自动检查一次，可用 `source-onsight.updates.autoCheck` 关闭。下载和安装需要用户点击。只接受匹配的 Windows x64 包及 SHA-256 文件，并复核扩展 ID、版本和 VS Code 兼容性。校验文件与安装包来自同一仓库，不能代替对发布者的信任。此机制独立于 VS Code 的市场自动更新。
+
+如果旧版提示发布页缺少安装包，而发布页已有带版本号的 VSIX，请手动安装一次。新版检查更新时优先使用与发布标签版本一致的文件，也兼容旧的固定文件名。
 
 | 操作 | 快捷键或入口 |
 | --- | --- |
@@ -37,6 +39,7 @@ Source Onsight 适用于 Windows x64，要求 VS Code 1.90 或以上。打开扩
 - 独立窗口获得焦点时，搜索、重建索引、书签和高亮操作沿用最近的源码编辑器。整窗与单独的 Context 或 Relation 浮窗同时打开时，选择“全部停靠”可将它们一起放回底部面板。
 - Context 预览通过轻量语法高亮区分 C/C++ 的 `.` 和 `->` 成员、函数、类型等。颜色随编辑器主题变化；不使用编辑器的完整语义高亮，具体颜色可能不同。
 - 在关系窗口选择“调用者”“被调用”或“双向”。展开节点查看下一层，选择调用位置可在上下文窗口预览，双击跳转。两个窗格可独立锁定。支持前进、后退、弹出、停靠及最多 6 个关系标签，可按行或列排列。
+- 在设置中搜索 `source-onsight.relationMaxNameLength` 可调整 Relation 符号名的显示长度。默认为 64，接受正整数。恰好 64 个字符时完整显示，更长时显示前 64 个字符和 `…`。横向图、纵向图和轮廓列表均即时生效。窄窗口可横向滚动，悬停或复制节点可获取全名。设置不改变符号匹配和跳转。
 - 函数的“引用”视图展示源代码中的使用点。调用视图可沿宏和回调继续追踪，标签会提示宏名称、回调成员、函数指针或候选关系。查看宏本身时可在源文件中选中宏名。
 - 搜索由 Norn 的 `si/search` 处理。试用 `udi` 或 `dma uart` 查找 `uart_dma_init`。此版本不提供全文搜索、搜索结果管理或解析器切换。
 - Source Onsight 的悬停提示默认关闭，可在设置中开启 `source-onsight.hover`，修改后立即生效，不影响其他扩展的悬停。
@@ -111,22 +114,23 @@ npm run package
 
 以含有 `package.json` 和 `engine/` 的 Source Onsight 目录作为 GitHub 仓库根目录。将 `.github/workflows/release.yml`、`scripts/release.py`、两个依赖锁文件及源码一起提交。无需提交 `node_modules/`、`bin/`、`dist/` 或 VSIX。发布任务使用仓库自带的 `GITHUB_TOKEN`，需要仓库策略允许写入 Contents。该流程只发布到 GitHub Releases。
 
-- **自动发布**。推送与 `package.json` 版本一致的标签，例如 `v0.2.0`。兼容 `V0.2.0` 和 `0.2.0`。建议统一用小写 `v`，每次升级使用新版本号。
+- **自动发布**。推送与 `package.json` 版本一致的标签，例如 `v0.2.2`。兼容 `V0.2.2` 和 `0.2.2`。建议统一用小写 `v`，每次升级使用新版本号。
 - **手动试构建**。工作流进入默认分支后，在 Actions → Build and Release Source Onsight → Run workflow 中选择分支。默认只构建和测试，可在运行结果的 Artifacts 下载文件。勾选“发布到 GitHub Releases”会为所选提交发布 `v<版本号>`。若从标签运行，则沿用该标签。
 - **重跑**。已有标签指向其他提交时，工作流会停止。同一标签和提交重跑发布时会替换两个同名附件，保留已有发布说明。开启不可变发布的仓库需要发布新版本。
 
-例如，当前版本为 `0.2.0` 且工作流已推送至远端时，可在已提交的版本上执行以下命令。
+例如，当前版本为 `0.2.2` 且工作流已推送至远端时，可在已提交的版本上执行以下命令。
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.2.2
+git push origin v0.2.2
 ```
 
-构建在 Windows x64 上运行 Rust 测试、编译引擎、运行 CLI 和 LSP 回归测试，并检查 TypeScript 和 VSIX 内容。发布文件为 `source-onsight-win32-x64.vsix` 和 `source-onsight-win32-x64.vsix.sha256`。本地打包后可执行 `python scripts/release.py verify` 复核安装包并生成校验文件。下载这两个附件后，可在同一目录中用 PowerShell 验证，输出 `True` 表示一致。
+构建在 Windows x64 上运行 Rust 测试、编译引擎、运行 CLI 和 LSP 回归测试，并检查 TypeScript 和 VSIX 内容。安装包和校验文件使用 `package.json` 中的数字版本号。上述标签对应的发布文件为 `source-onsight-win32-x64-0.2.2.vsix` 和 `source-onsight-win32-x64-0.2.2.vsix.sha256`。本地打包后可执行 `python scripts/release.py verify` 复核安装包并生成校验文件。下载这两个附件后，在同一目录中按实际版本号运行以下 PowerShell 命令，输出 `True` 表示一致。
 
 ```powershell
-$expected = (Get-Content .\source-onsight-win32-x64.vsix.sha256 -Raw).Split(' ')[0]
-(Get-FileHash .\source-onsight-win32-x64.vsix -Algorithm SHA256).Hash -eq $expected
+$vsix = 'source-onsight-win32-x64-0.2.2.vsix'
+$expected = (Get-Content "$vsix.sha256" -Raw).Split(' ')[0]
+(Get-FileHash $vsix -Algorithm SHA256).Hash -eq $expected
 ```
 
 如需通过 VS Code 自带的自动更新分发版本，需使用可控的发布者 ID 向 [Visual Studio Marketplace](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) 发布兼容的新版本。当前扩展 ID 为 `source-onsight-local.source-onsight`。更改 `publisher` 或 `name` 会改变扩展 ID，已有用户需安装新 ID 对应的扩展。

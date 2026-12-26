@@ -24,7 +24,6 @@ interface BuildState {
   warnings: Set<string>;
   expandedSymbols: Set<string>;
   options: BuildTreeOptions;
-  showLocations: boolean;
 }
 
 export function availableModesFor(symbol: HostSymbol): RelationModeOption[] {
@@ -148,7 +147,6 @@ export class RelationBuilder {
         excludedSymbols: config.excludedSymbols,
         maxNodes: config.maxRelationNodes,
       },
-      showLocations: config.showLocations,
     };
 
     const rootNode = this.createNode(
@@ -297,67 +295,37 @@ export class RelationBuilder {
     if (!node || !node.symbol || node.cycle) {
       return tree;
     }
-    if (node.children.length > 0) {
-      if (levels > 1) {
-        for (const child of node.children) {
-          if (child.symbol && !child.cycle) {
-            await this.expandNode(tree, child.id, levels - 1, isStale);
+    // One expansion can reach hundreds of loaded branches. Scan the tree
+    // once, and keep new nodes private until the entire request succeeds.
+    const state = this.stateForExpansion(tree);
+    const changes: { node: HostNode; children: HostNode[]; expandable: boolean }[] = [];
+    const visit = async (parent: HostNode, remaining: number): Promise<void> => {
+      if (!parent.symbol || parent.cycle || isStale()) { return; }
+      if (parent.children.length) {
+        if (remaining > 1) {
+          for (const child of parent.children) {
+            if (isStale() || state.truncated) { break; }
+            await visit(child, remaining - 1);
           }
         }
+        return;
       }
-      return tree;
+      if (state.nodeCount >= state.options.maxNodes) {
+        state.truncated = true;
+        return;
+      }
+      const mode = this.modeForNode(tree, parent);
+      const children = await this.expansionChildren(parent, mode, remaining, state, isStale);
+      if (children.length) { state.expandedSymbols.add(parent.symbol.key); }
+      changes.push({ node: parent, children, expandable: children.length > 0 || hasExpansionPotential(parent.symbol, mode) });
+    };
+    await visit(node, levels);
+    if (isStale()) { return tree; }
+    for (const {node, children, expandable} of changes) {
+      node.children = children;
+      node.expandable = expandable;
     }
-    const state = this.stateForExpansion(tree);
-    const ancestors = collectAncestorKeys(node);
-    const effectiveMode = this.modeForNode(tree, node);
-    let children: HostNode[] = [];
-    if (effectiveMode === 'contains' || node.role === 'member' || node.role === 'type') {
-      children = await this.buildContainsChildren(
-        node.symbol,
-        levels,
-        ancestors,
-        `${node.id}-c`,
-        node,
-        state,
-        isStale,
-      );
-    } else if (effectiveMode === 'callees' || node.role === 'callee') {
-      children = await this.buildCalleeChildren(
-        node.symbol,
-        levels,
-        ancestors,
-        `${node.id}-c`,
-        node,
-        state,
-        isStale,
-      );
-    } else if (effectiveMode === 'derived' || node.role === 'derived') {
-      children = await this.buildDerivedChildren(
-        node.symbol,
-        levels,
-        ancestors,
-        `${node.id}-c`,
-        node,
-        state,
-        isStale,
-      );
-    } else {
-      children = await this.buildCallerChildren(
-        node.symbol,
-        levels,
-        ancestors,
-        `${node.id}-c`,
-        node,
-        state,
-        isStale,
-        effectiveMode === 'references' ? 'references' : 'callers',
-      );
-    }
-    node.children = children;
-    node.expandable = children.length > 0 || hasExpansionPotential(node.symbol, effectiveMode);
-    for (const child of children) {
-      child.parent = node;
-    }
+    for (const [id, child] of state.nodeMap) { tree.nodeMap.set(id, child); }
     tree.counts = countTree(tree.left, tree.right, tree.nodeMap);
     tree.totalNodes = tree.nodeMap.size;
     if (state.truncated) {
@@ -367,10 +335,27 @@ export class RelationBuilder {
     return tree;
   }
 
+  private expansionChildren(
+    node: HostNode, effectiveMode: RelationMode, levels: number, state: BuildState, isStale: () => boolean,
+  ): Promise<HostNode[]> {
+    const ancestors = collectAncestorKeys(node);
+    const args = [node.symbol!, levels, ancestors, `${node.id}-c`, node, state, isStale] as const;
+    if (effectiveMode === 'contains' || node.role === 'member' || node.role === 'type') {
+      return this.buildContainsChildren(...args);
+    }
+    if (effectiveMode === 'callees' || node.role === 'callee') {
+      return this.buildCalleeChildren(...args);
+    }
+    if (effectiveMode === 'derived' || node.role === 'derived') {
+      return this.buildDerivedChildren(...args);
+    }
+    return this.buildCallerChildren(...args, effectiveMode === 'references' ? 'references' : 'callers');
+  }
+
   private stateForExpansion(tree: HostRelationTree): BuildState {
     const config = this.getConfig();
     return {
-      nodeMap: tree.nodeMap,
+      nodeMap: new Map(),
       nodeCount: tree.nodeMap.size,
       truncated: false,
       warnings: new Set(tree.warnings),
@@ -387,7 +372,6 @@ export class RelationBuilder {
         excludedSymbols: config.excludedSymbols,
         maxNodes: config.maxRelationNodes,
       },
-      showLocations: config.showLocations,
     };
   }
 
@@ -827,9 +811,6 @@ export class RelationBuilder {
         state,
       );
       node.tags = [entry.role === 'definition' ? '定义' : '声明'];
-      node.locationLabel = state.showLocations
-        ? `${fileNameFromUri(entry.symbol.definition.uri)}:${entry.symbol.definition.startLine + 1}`
-        : undefined;
       node.expandable = false;
       nodes.push(node);
     }
@@ -862,9 +843,6 @@ export class RelationBuilder {
       children: [],
       expandable: false,
       cycle: false,
-      locationLabel: state.showLocations
-        ? `${fileNameFromUri(openLocation.uri)}:${openLocation.startLine + 1}`
-        : undefined,
       tags: symbol?.tags ? [...symbol.tags] : undefined,
       depth,
       parent,

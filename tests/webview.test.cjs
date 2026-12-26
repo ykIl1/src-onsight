@@ -5,6 +5,7 @@ const {transformSync} = require('esbuild');
 const {contributes} = require('../package.json');
 const read = file => readFileSync(require.resolve(file),'utf8');
 const script = read('../media/webview.js');
+const graphScript = read('../media/relationGraph.js');
 
 function load(file, vscode, deps={}) {
   const mod = {};
@@ -27,12 +28,131 @@ class Element {
   offsetHeight = 0;
   scrollTop = 0;
   appendChild(child) { this.children.push(child); }
+  scrollTo(x,y) { this.scrollTop=y; }
   addEventListener(type, listener) { this[type] = listener; }
   setAttribute(name, value) { this[name] = String(value); }
   getBoundingClientRect() { return {height:20}; }
   querySelector() { return null; }
   querySelectorAll() { return []; }
 }
+
+function relationGraph() {
+  const window = {requestAnimationFrame(){},cancelAnimationFrame(){}};
+  const create = new Function('window', graphScript+'\nreturn createRelationGraph;')(window);
+  const elements = new Map();
+  const tile = {querySelector(selector) {
+    if (!elements.has(selector)) elements.set(selector, new Element());
+    return elements.get(selector);
+  }};
+  const escape = text => text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
+  const graph = create(tile,'tab',{escapeHtml:escape,escapeAttr:escape,closeNodeMenu(){}});
+  return {graph,tree:tile.querySelector('.tree')};
+}
+
+test('Relation applies the character limit after 64, in every layout and on metadata-only changes',()=>{
+  const setting = contributes.configuration.properties['source-onsight.relationMaxNameLength'];
+  assert.equal(setting.default,64);
+  assert.equal(setting.minimum,1);
+  const full = 'f'.repeat(62)+'中😀';
+  const node = (id,name) => ({id,name,role:'callee',kindLabel:'函数',children:[]});
+  for (const layout of ['horizontal','vertical','outline']) {
+    const {graph,tree} = relationGraph();
+    const relation = {layout,treeId:1,mode:'both',depth:1,counts:{callers:1,callees:1},graph:{},
+      root:node('root',full),declaration:node('decl',full+'D'),
+      left:[node('left',full+'L')],right:[node('right','foo<&"')]};
+    graph.update(relation);
+    assert(tree.innerHTML.includes('>'+full+'</span>'));
+    assert.equal(tree.innerHTML.split('>'+full+'…</span>').length-1,2);
+    assert(tree.innerHTML.includes('title="'+full+'L"'));
+    assert(tree.innerHTML.includes('foo&lt;&amp;&quot;'));
+    graph.update({...relation,graph:{maxNameLength:3}});
+    assert(tree.innerHTML.includes('>fff…</span>'));
+    assert(tree.innerHTML.includes('>foo…</span>'));
+    assert.equal(relation.left[0].name,full+'L');
+    graph.update({...relation,graph:{maxNameLength:65}});
+    assert(tree.innerHTML.includes('>'+full+'L</span>'));
+  }
+});
+
+test('Relation avoids rebuilding nodes for line styles, hides collapsed subtrees and refreshes changed badges',()=>{
+  const {graph,tree} = relationGraph();
+  const root={id:'root',name:'root',kindLabel:'函数',role:'callee',children:[]};
+  const leaf={...root,id:'leaf',name:'child'};
+  const parent={...root,id:'parent',name:'parent',children:[leaf]};
+  const view={treeId:1,nodeScope:1,layout:'horizontal',mode:'callees',root,graph:{},left:[],right:[parent]};
+  graph.update(view);
+  assert(tree.innerHTML.includes('>child</span>'));
+  let renders=0, html=tree.innerHTML;
+  Object.defineProperty(tree,'innerHTML',{get:()=>html,set:value=>{html=value;renders++;}});
+  graph.update({...view,graph:{lineStyle:'curve',spacing:100}});
+  assert.equal(renders,0);
+  graph.collapseAll();
+  assert(!tree.innerHTML.includes('>child</span>'));
+  graph.update({...view,treeId:2,right:[{...parent,tags:['函数指针']}]});
+  assert(tree.innerHTML.includes('函数指针'));
+  assert(!tree.innerHTML.includes('>child</span>'));
+  graph.menuAction({dataset:{menuExpand:'1'}},'parent');
+  assert(tree.innerHTML.includes('>child</span>'));
+  graph.collapseAll();
+  graph.update({...view,treeId:3,nodeScope:2,right:[{...parent,name:'replacement'}]});
+  assert(tree.innerHTML.includes('>replacement</span>'));
+  assert(tree.innerHTML.includes('>child</span>'));
+});
+
+test('delayed Relation actions cannot target reused node IDs after a refresh',async()=>{
+  const {SourceOnsightController}=load('../src/controller.ts',{});
+  const controller=Object.create(SourceOnsightController.prototype);
+  controller.tab={id:'a'};
+  controller.state={relation:{treeId:2}};
+  const opened=[];
+  controller.openNode=async id=>opened.push(id);
+  const click={type:'openNode',fromTab:'a',nodeId:'r0'};
+  await controller.onWebviewMessage({...click,fromTree:1});
+  assert.deepEqual(opened,[]);
+  await controller.onWebviewMessage({...click,fromTree:2});
+  assert.deepEqual(opened,['r0']);
+});
+
+test('one expansion shares its node budget and only publishes a complete, current result',async()=>{
+  const {RelationBuilder}=load('../src/relationBuilder.ts',{},{
+    './core':load('../src/core.ts',{}),'./internal':load('../src/internal.ts',{}),
+  });
+  const symbol=name=>({name,key:name,isFunction:true,kindLabel:'函数',
+    definition:{uri:'file:///a.c',startLine:1},entry:{data:{name}}});
+  const edges={root:['branch'],branch:['a','b'],a:['one','root'],b:['two']};
+  let fail=false, reads=0, limit=20;
+  const calls=[];
+  const builder=new RelationBuilder({async getCallees(s) {
+    calls.push(s.name);
+    if (s.name==='b' && fail) throw Error('unavailable');
+    return edges[s.name].map(name=>({symbol:symbol(name),count:1,sites:[]}));
+  }},()=>{ reads++; return {maxRelationNodes:limit,excludedSymbols:[]}; });
+  const tree=await builder.build(symbol('root'),'callees',2,()=>false);
+  const branch=tree.right[0];
+  assert.equal(tree.nodeMap.size,4);
+  fail=true;
+  await assert.rejects(builder.expandNode(tree,branch.id,2,()=>false),/unavailable/);
+  assert.equal(tree.nodeMap.size,4);
+  assert.equal(branch.children[0].children.length,0);
+  fail=false;
+  calls.length=0;
+  await builder.expandNode(tree,branch.id,2,()=>calls.includes('a'));
+  assert.deepEqual(calls,['a']);
+  assert.equal(tree.nodeMap.size,4);
+  calls.length=reads=0;
+  await builder.expandNode(tree,branch.id,2,()=>false);
+  assert.deepEqual(calls,['a','b']);
+  assert.equal(reads,1);
+  assert.equal(tree.nodeMap.size,7);
+  assert.equal(tree.totalNodes,7);
+  assert(branch.children[0].children[1].cycle);
+  assert.equal(branch.children[1].children[0].parent,branch.children[1]);
+  limit=5;
+  const limited=await builder.build(symbol('root'),'callees',2,()=>false);
+  await builder.expandNode(limited,limited.right[0].id,2,()=>false);
+  assert.equal(limited.nodeMap.size,5);
+  assert(limited.warnings.some(w=>w.includes('上限')));
+});
 
 function page(mode) {
   const html = getWebviewHtml({asWebviewUri:s=>s},'ext',mode);

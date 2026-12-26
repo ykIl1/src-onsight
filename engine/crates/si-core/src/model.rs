@@ -500,6 +500,9 @@ pub struct FileFacts {
     /// order they are declared. They are no part of the graph: a local is
     /// its function's alone, and is looked up in the file it is in.
     pub locals: Vec<Local>,
+    /// Derived on the first position lookup, including for older cached files.
+    #[serde(skip)]
+    locals_sorted: std::sync::OnceLock<bool>,
     /// Each use stores the declaration ID, line and byte column.
     pub local_uses: Vec<(u32, u32, u32)>, // declaration ID, 1-based line, byte column
     /// What a C++ file says that C has no words for (`None`: a C file).
@@ -751,7 +754,17 @@ impl FileFacts {
         let pos = (line, column);
         match self.local_uses.binary_search_by_key(&pos, |&(_, l, c)| (l, c)) {
             Ok(i) => Some(self.local_uses[i].0 as usize),
-            Err(_) => self.locals.iter().rposition(|l| (l.line, l.column) == pos),
+            Err(_) => {
+                // A nonlocal token is the common miss when listing symbols.
+                // Preserve the last declaration at a position, even for facts
+                // collected out of order, without reordering declaration IDs.
+                let key = |l: &Local| (l.line, l.column);
+                if !self.locals_sorted.get_or_init(|| self.locals.is_sorted_by_key(key)) {
+                    return self.locals.iter().rposition(|l| key(l) == pos);
+                }
+                let end = self.locals.partition_point(|l| key(l) <= pos);
+                end.checked_sub(1).filter(|&i| key(&self.locals[i]) == pos)
+            }
         }
     }
 
@@ -986,6 +999,27 @@ pub fn pack_meta(line: u32, ambiguous: bool, kind: u8) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_lookup_preserves_source_order_and_ids() {
+        let local = |line, column| Local {
+            line, column, name: 0, scope: 0, param: false, type_name: NONE, end_line: 99, end_column: 0,
+        };
+        for lines in [[1, 3, 3, 5], [5, 3, 1, 3]] {
+            let facts = FileFacts {
+                locals: lines.map(|line| local(line, 4)).to_vec(),
+                local_uses: vec![(0, 7, 8)],
+                ..Default::default()
+            };
+            let saved = bincode::serialize(&facts).unwrap();
+            for line in 0..=6 {
+                assert_eq!(facts.binding_at(line, 4), lines.iter().rposition(|&l| l == line));
+                assert_eq!(facts.binding_at(line, 3), None);
+            }
+            assert_eq!(facts.binding_at(7, 8), Some(0));
+            assert_eq!(bincode::serialize(&facts).unwrap(), saved);
+        }
+    }
 
     #[test]
     fn refs_read_back_as_written_and_save_as_a_vec() {

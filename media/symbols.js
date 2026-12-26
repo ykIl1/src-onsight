@@ -5,6 +5,7 @@
   const size = 200, height = 23, pages = new Map(), loading = new Set();
   const saved = host.getState();
   let seq=0, count=0, selected=0, frame=0, timer, order=saved?.order || 'name';
+  let words=[], painted;
   q.value=saved?.query || '';
   const kinds={function:'ƒ',macro:'#',global:'𝑥',field:'·',enum:'E',struct:'S',typedef:'T',class:'C',namespace:'N'};
   function request(page,reset=false) {
@@ -12,21 +13,30 @@
     loading.add(page);
     host.postMessage({type:'load',page,reset,order,seq,query:q.value});
   }
-  function reset() {
+  function reset(delay=false) {
     clearTimeout(timer);
+    // Invalidate old pages immediately. A keypress or scroll during debounce
+    // must not open a stale result or fetch a page with the wrong query.
     seq++; count=0; selected=0; pages.clear(); loading.clear();
+    painted=undefined;
     status.textContent='正在查询…';
     space.replaceChildren(); space.style.height='0'; list.scrollTop=0;
-    host.setState({query:q.value,order});
-    for (const b of document.querySelectorAll('button')) b.setAttribute('aria-pressed',b.dataset.sort===order);
-    request(0,true);
+    const load=()=>{
+      words=q.value.trim().slice(0,512).toLowerCase().split(/\s+/).filter(Boolean);
+      host.setState({query:q.value,order});
+      for (const b of document.querySelectorAll('button')) b.setAttribute('aria-pressed',b.dataset.sort===order);
+      request(0,true);
+    };
+    if (delay) timer=setTimeout(load,120);
+    else load();
   }
   function open(i,beside) {
     const page=Math.floor(i/size), row=i%size;
     if (pages.get(page)?.[row]) host.postMessage({type:'open',page,row,beside});
   }
   function fragment(name) {
-    const words=q.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const span=document.createElement('span');
+    if (!words.length) { span.textContent=name; return span; }
     const marks=new Set();
     const lower=name.toLowerCase();
     for (const word of words) {
@@ -37,7 +47,6 @@
         for (const c of word) { prev=lower.indexOf(c,prev+1); if (prev<0) break; marks.add(prev); }
       }
     }
-    const span=document.createElement('span');
     for(let i=0,j;i<name.length;i=j) {
       j=i+1;
       while(j<name.length&&marks.has(j)===marks.has(i)) j++;
@@ -53,9 +62,13 @@
   }
   function render() {
     frame=0;
-    const top=list.scrollTop*scale();
+    const ratio=scale(), top=list.scrollTop*ratio;
     const start=Math.max(0,Math.floor(top/height)-3);
     const end=Math.min(count,Math.ceil((top+list.clientHeight)/height)+3);
+    // At normal scale the browser moves existing rows between row boundaries.
+    // Scaled lists need fractional corrections on every scroll.
+    if (ratio===1 && painted?.start===start && painted.end===end && painted.selected===selected) return;
+    painted=ratio===1 ? {start,end,selected} : undefined;
     const nodes=document.createDocumentFragment();
     for (let i=start;i<end;i++) {
       const page=Math.floor(i/size);
@@ -82,6 +95,7 @@
     if (m.seq!==undefined && m.seq!==seq) return;
     if (m.type==='error') { status.textContent=m.message; status.title=m.message; return; }
     if (m.type!=='rows') return;
+    painted=undefined;
     loading.delete(m.page); pages.set(m.page,m.rows);
     if (pages.size>16) pages.delete(pages.keys().next().value);
     count=m.total;
@@ -89,7 +103,7 @@
     space.style.height=Math.min(15000000,count*height)+'px';
     schedule();
   });
-  q.addEventListener('input',()=>{ clearTimeout(timer); timer=setTimeout(reset,120); });
+  q.addEventListener('input',()=>reset(true));
   for (const button of document.querySelectorAll('button')) button.onclick=()=>{ order=button.dataset.sort; reset(); q.focus(); };
   document.addEventListener('keydown',e=>{
     if (e.isComposing) return;

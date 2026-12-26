@@ -243,7 +243,41 @@ fn display_name(g: &Graph, sym: u32) -> String {
     if g.owner_of(sym).is_none() {
         return g.sym_name(sym).to_string();
     }
-    si_core::graph::Qualifier::new(g).name(g, sym).into_owned()
+    g.qualifier().name(g, sym).into_owned()
+}
+
+/// Keep the line index with the exact text it describes. Many editor changes
+/// are superseded before a lookup, so only index on the first request.
+struct SourceText {
+    text: String,
+    starts: std::cell::OnceCell<Vec<usize>>,
+}
+
+impl SourceText {
+    fn new(text: String) -> Self {
+        Self { text, starts: Default::default() }
+    }
+
+    fn line(&self, index: usize) -> &str {
+        let starts = self.starts.get_or_init(|| {
+            std::iter::once(0).chain(self.text.match_indices('\n').map(|(i, _)| i + 1)).collect()
+        });
+        let Some(&start) = starts.get(index) else { return "" };
+        let Some(&next) = starts.get(index + 1) else { return &self.text[start..] };
+        // Match str::lines: only strip CR when it is followed by LF.
+        let line = &self.text[start..next - 1];
+        line.strip_suffix('\r').unwrap_or(line)
+    }
+}
+
+#[test]
+fn indexed_lines_match_str_lines() {
+    for text in ["", "\n", "one\n\n", "中文😀\r\nx\ry\nz\r", "a\r\r\nb"] {
+        let source = SourceText::new(text.to_owned());
+        for i in (0..text.lines().count() + 2).rev() {
+            assert_eq!(source.line(i), text.lines().nth(i).unwrap_or(""));
+        }
+    }
 }
 
 struct Server {
@@ -252,9 +286,9 @@ struct Server {
     opened: (usize, usize),
     root: PathBuf,
     /// Text of the documents the editor has open, by path.
-    open: HashMap<PathBuf, String>,
-    /// Lines of files read to place results, until the next update.
-    lines: HashMap<String, Vec<String>>,
+    open: HashMap<PathBuf, SourceText>,
+    /// Files read from disk to place results, until the next update.
+    lines: HashMap<String, SourceText>,
     /// Every symbol worth listing, by name without regard to case; made
     /// when first asked for and dropped when the index changes.
     listing: [Option<Vec<u32>>; 2],
@@ -300,13 +334,14 @@ impl Server {
     fn line_text(&mut self, file: &str, line: u32) -> String {
         if line == 0 { return String::new(); }
         let path = self.root.join(file);
-        if let Some(text) = self.open.get(&path) {
-            return text.lines().nth(line as usize - 1).unwrap_or("").to_string();
-        }
-        let lines = self.lines.entry(file.to_string()).or_insert_with(|| {
-            String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).lines().map(str::to_string).collect()
-        });
-        lines.get(line as usize - 1).cloned().unwrap_or_default()
+        let source = match self.open.get(&path) {
+            Some(source) => source,
+            None => self.lines.entry(file.to_owned()).or_insert_with(|| {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                SourceText::new(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+            }),
+        };
+        source.line(line as usize - 1).to_owned()
     }
 
     /// (file, 1-based line, identifier) at a `textDocument` position.
@@ -458,7 +493,7 @@ impl Server {
             out.push(json!({ "function": function, "functionLine": function_line, "name": name, "line": line, "kind": if param { "parameter" } else { "local" },
                              "type": ty, "uri": loc["uri"], "range": loc["range"] }));
         }
-        json!(out)
+        Value::Array(out)
     }
 
     /// `textDocument/hover` on a macro or an enumerator: what it is
@@ -526,7 +561,7 @@ impl Server {
             }
             let path = root.join(p);
             let bytes = std::sync::Arc::new(match open.get(&path) {
-                Some(text) => text.as_bytes().to_vec(),
+                Some(source) => source.text.as_bytes().to_vec(),
                 None => std::fs::read(&path).ok()?,
             });
             read_files.insert(p.to_string(), bytes.clone());
@@ -1317,7 +1352,7 @@ impl Server {
         let path = uri_to_path(params["textDocument"]["uri"].as_str().unwrap_or(""));
         let Some(file) = self.relative(&path) else { return json!([]) };
         let text = match self.open.get(&path) {
-            Some(t) => t.clone(),
+            Some(t) => t.text.clone(),
             None => String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned(),
         };
         let mut found: Vec<(usize, &str, usize, usize)> = Vec::new();
@@ -1576,7 +1611,7 @@ impl Server {
         let Some(f) = g.file_id(&file) else { return json!([]) };
         // (An editor refuses the whole list over one symbol without a name.)
         let syms: Vec<u32> = g.file_syms(f).skip(1).filter(|&s| !g.sym_name(s).trim().is_empty()).collect();
-        json!(syms.into_iter().map(|s| self.symbol_info(s)).collect::<Vec<_>>())
+        Value::Array(syms.into_iter().map(|s| self.symbol_info(s)).collect())
     }
 
     fn workspace_symbols(&mut self, params: &Value) -> Value {
@@ -1661,7 +1696,7 @@ impl Server {
         let limit = params["limit"].as_u64().unwrap_or(100).min(LIMIT as u64) as usize;
         let hits = si_core::search::search(self.g(), params["query"].as_str().unwrap_or(""), limit * 2);
         let hits: Vec<(i32, u32)> = hits.into_iter().filter(|h| self.shown(h.1)).take(limit).collect();
-        json!(hits.into_iter().map(|(score, s)| { let mut v = self.entry(s); v["score"] = json!(score); v }).collect::<Vec<_>>())
+        Value::Array(hits.into_iter().map(|(score, s)| { let mut v = self.entry(s); v["score"] = json!(score); v }).collect())
     }
 
     /// A symbol for the extension's own views.
@@ -1828,7 +1863,7 @@ impl Server {
             if params["sites"] == true {
                 let target = names.0.clone().or_else(|| names.1.clone()).unwrap_or_else(||
                     self.g().sym_name(if incoming { root } else { other }).to_owned());
-                v["sites"] = json!(lines.iter().map(|&l| self.location(&site_file, l, &target)).collect::<Vec<_>>());
+                v["sites"] = Value::Array(lines.iter().map(|&l| self.location(&site_file, l, &target)).collect());
             }
             v["viaMacro"] = json!(names.0);
             v["through"] = json!(names.1);
@@ -1836,7 +1871,8 @@ impl Server {
             v["certain"] = json!(certain);
             entries.push(v);
         }
-        let mut answer = json!({ "root": self.entry(root), "entries": entries });
+        let mut answer = json!({ "root": self.entry(root) });
+        answer["entries"] = Value::Array(entries);
         // Asked for: the callers the conditions in force leave out, which
         // the graph does not have (a `static` function's in its own file).
         if incoming && callable_root && params["excluded"] == true {
@@ -1995,7 +2031,7 @@ impl Server {
         let offset = (params["offset"].as_u64().unwrap_or(0) as usize).min(all.len());
         let limit = params["limit"].as_u64().unwrap_or(200).min(2000) as usize;
         let g = self.g();
-        let q = si_core::graph::Qualifier::new(g);
+        let q = g.qualifier();
         let items: Vec<Value> = all[offset..(offset + limit).min(all.len())]
             .iter()
             .map(|&s| {
@@ -2226,13 +2262,13 @@ impl Server {
         match method {
             "textDocument/didOpen" => {
                 if let (Some(path), Some(text)) = (doc(), params["textDocument"]["text"].as_str()) {
-                    self.open.insert(path, text.to_string());
+                    self.open.insert(path, SourceText::new(text.to_owned()));
                 }
             }
             "textDocument/didChange" => {
                 // The editor batches index updates through source-onsight/buffers.
                 if let (Some(path), Some(text)) = (doc(), params["contentChanges"].as_array().and_then(|c| c.last()).and_then(|c| c["text"].as_str())) {
-                    self.open.insert(path, text.to_string());
+                    self.open.insert(path, SourceText::new(text.to_owned()));
                 }
             }
             "textDocument/didClose" => {
@@ -2255,7 +2291,7 @@ impl Server {
                     let Some(rel) = item["uri"].as_str().map(uri_to_path).and_then(|p| self.relative(&p)) else { continue };
                     let path = self.root.join(&rel);
                     let text = if item["dirty"] == true && self.session.scope().contains(&rel) {
-                        self.open.get(&path).cloned()
+                        self.open.get(&path).map(|s| s.text.clone())
                     } else { None };
                     if self.session.buffer(path.clone(), text) { paths.push(path); }
                 }

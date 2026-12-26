@@ -478,8 +478,8 @@ impl<'a> Tools<'a> {
 
     fn not_found(&self, name: &str) -> String {
         let g = self.g();
-        let q = Qualifier::new(g);
-        let like: Vec<String> = si_core::search::search(g, name, 8).iter().map(|&(_, s)| self.describe(&q, s)).collect();
+        let q = g.qualifier();
+        let like: Vec<String> = si_core::search::search(g, name, 8).iter().map(|&(_, s)| self.describe(q, s)).collect();
         if like.is_empty() {
             format!("No symbol named `{name}` is indexed.")
         } else {
@@ -494,21 +494,21 @@ impl<'a> Tools<'a> {
             return Err("`query` is required.".into());
         }
         let g = self.g();
-        let q = Qualifier::new(g);
+        let q = g.qualifier();
         let hits = si_core::search::search(g, query, limit);
         if hits.is_empty() {
             return Ok(format!("Nothing matches `{query}`."));
         }
         let mut out = format!("{} symbols match `{query}`, best first:\n", hits.len());
         for &(_, s) in &hits {
-            let _ = writeln!(out, "{}", self.describe(&q, s));
+            let _ = writeln!(out, "{}", self.describe(q, s));
         }
         Ok(out)
     }
 
     fn find_definition(&self, name: &str, file: Option<&str>, line: Option<u64>) -> Result<String, String> {
         let g = self.g();
-        let q = Qualifier::new(g);
+        let q = g.qualifier();
         let found = match (file, line) {
             (Some(file), Some(line)) => {
                 let file = self.relative(file);
@@ -524,14 +524,14 @@ impl<'a> Tools<'a> {
         };
         let mut out = String::new();
         for &s in &found {
-            let _ = writeln!(out, "{}", self.describe(&q, s));
+            let _ = writeln!(out, "{}", self.describe(q, s));
         }
         Ok(out)
     }
 
     fn read_symbol(&self, name: &str, file: Option<&str>) -> Result<String, String> {
         let g = self.g();
-        let q = Qualifier::new(g);
+        let q = g.qualifier();
         let found = self.named(name, file)?;
         let shown = self.callable(&found);
         let mut out = String::new();
@@ -539,7 +539,7 @@ impl<'a> Tools<'a> {
             let sym = &g.syms[s as usize];
             let path = g.file_path(sym.file);
             let Ok(text) = std::fs::read(self.root.join(path)) else {
-                let _ = writeln!(out, "{}: the file cannot be read.\n", self.describe(&q, s));
+                let _ = writeln!(out, "{}: the file cannot be read.\n", self.describe(q, s));
                 continue;
             };
             let text = String::from_utf8_lossy(&text);
@@ -556,7 +556,7 @@ impl<'a> Tools<'a> {
                 first -= 1;
             }
             let end = last.min(first + MAX_SOURCE_LINES - 1);
-            let _ = writeln!(out, "{}:", self.describe(&q, s));
+            let _ = writeln!(out, "{}:", self.describe(q, s));
             out.push_str(&listing(&lines, first, end, self.session.facts_of(path), &self.config_name(), false));
             if end < last {
                 let _ = writeln!(out, "        … {} lines more, to line {last}", last - end);
@@ -571,7 +571,7 @@ impl<'a> Tools<'a> {
 
     fn callers(&self, name: &str, file: Option<&str>, limit: usize) -> Result<String, String> {
         let g = self.g();
-        let q = Qualifier::new(g);
+        let q = g.qualifier();
         let targets = self.callable(&self.named(name, file)?);
         let mut out = String::new();
         let (mut listed, mut all) = (0, 0);
@@ -582,7 +582,7 @@ impl<'a> Tools<'a> {
             }
             calls.sort_by_key(|c| (g.file_path(g.syms[c.caller as usize].file), c.line, c.caller));
             all += calls.len();
-            let _ = writeln!(out, "{} of {}:", count(calls.len(), "call", "calls"), self.describe(&q, t));
+            let _ = writeln!(out, "{} of {}:", count(calls.len(), "call", "calls"), self.describe(q, t));
             for c in &calls {
                 if listed == limit {
                     break;
@@ -601,7 +601,7 @@ impl<'a> Tools<'a> {
 
     fn callees(&self, name: &str, file: Option<&str>, limit: usize) -> Result<String, String> {
         let g = self.g();
-        let q = Qualifier::new(g);
+        let q = g.qualifier();
         let targets = self.callable(&self.named(name, file)?);
         let mut out = String::new();
         let (mut listed, mut all) = (0, 0);
@@ -612,14 +612,14 @@ impl<'a> Tools<'a> {
             }
             calls.sort_by_key(|c| (c.line, c.caller));
             all += calls.len();
-            let _ = writeln!(out, "{} made by {}:", count(calls.len(), "call", "calls"), self.describe(&q, t));
+            let _ = writeln!(out, "{} made by {}:", count(calls.len(), "call", "calls"), self.describe(q, t));
             let file = g.file_path(g.syms[t as usize].file);
             for c in &calls {
                 if listed == limit {
                     break;
                 }
                 listed += 1;
-                let _ = writeln!(out, "  {file}:{}  {}{}{}", c.line, self.describe(&q, c.caller), self.how(c, true), self.maybe(g.syms[t as usize].file, c.line));
+                let _ = writeln!(out, "  {file}:{}  {}{}{}", c.line, self.describe(q, c.caller), self.how(c, true), self.maybe(g.syms[t as usize].file, c.line));
             }
             out.push('\n');
         }
@@ -653,12 +653,12 @@ impl<'a> Tools<'a> {
 
     fn references(&self, name: &str, file: Option<&str>, limit: usize) -> Result<String, String> {
         let g = self.g();
-        let q = Qualifier::new(g);
+        let q = g.qualifier();
         let targets = self.named(name, file)?;
         let mut out = String::new();
         let (mut listed, mut all) = (0, 0);
         if targets.iter().all(|&t| g.refs_to(t).is_empty()) {
-            return Ok(format!("Nothing refers to {}.", self.describe(&q, targets[0])));
+            return Ok(format!("Nothing refers to {}.", self.describe(q, targets[0])));
         }
         for &t in &targets {
             let refs = g.refs_to(t);
@@ -666,7 +666,7 @@ impl<'a> Tools<'a> {
                 continue;
             }
             all += refs.len();
-            let _ = writeln!(out, "{} to {}:", count(refs.len(), "reference", "references"), self.describe(&q, t));
+            let _ = writeln!(out, "{} to {}:", count(refs.len(), "reference", "references"), self.describe(q, t));
             for e in refs {
                 if listed == limit {
                     break;
@@ -699,7 +699,7 @@ impl<'a> Tools<'a> {
 
     fn call_tree(&self, name: &str, file: Option<&str>, up: bool, depth: u32, limit: usize) -> Result<String, String> {
         let g = self.g();
-        let q = Qualifier::new(g);
+        let q = g.qualifier();
         let roots = self.callable(&self.named(name, file)?);
         let mut out = String::new();
         let mut seen = std::collections::HashSet::new();
@@ -708,7 +708,7 @@ impl<'a> Tools<'a> {
         // Depth first, so each function is under what calls it (or what it
         // calls); one met again is not followed again.
         for &root in &roots {
-            let _ = writeln!(out, "{}", self.describe(&q, root));
+            let _ = writeln!(out, "{}", self.describe(q, root));
             seen.insert(root);
             // (What is reached, how deep, the call, and the function the call is written in.)
             let mut stack: Vec<(u32, u32, si_core::Caller, u32)> = Vec::new();
@@ -922,7 +922,7 @@ impl<'a> Tools<'a> {
             })
             .collect();
         found.sort_by(|a, b| g.file_path(a.0).cmp(g.file_path(b.0)).then(a.1.cmp(&b.1)));
-        let q = Qualifier::new(g);
+        let q = g.qualifier();
         let (mut shown, mut hidden, mut listed) = (String::new(), 0, 0);
         for (f, line, text) in &found {
             let (mut m, _) = mark(self.session.facts_of(g.file_path(*f)), *line);

@@ -58,6 +58,7 @@ export interface ContextView {
 }
 
 export interface RelationGraphOptions {
+  maxNameLength: number;
   lineStyle: 'elbow' | 'curve' | 'direct';
   spacing: number;
   arrows: boolean;
@@ -66,7 +67,8 @@ export interface RelationGraphOptions {
 
 export interface RelationTabView {
   id: string;
-  label: string;
+  name: string;
+  modeLabel: string;
   active: boolean;
   locked: boolean;
 }
@@ -126,6 +128,7 @@ export interface RelationNodeView {
   sites?: RelationNodeSiteView[];
   /** True when the node can be expanded, either immediately or by loading more. */
   expandable: boolean;
+  cycle?: boolean;
   isFunction?: boolean;
   isContainer?: boolean;
   isVariable?: boolean;
@@ -149,7 +152,10 @@ export interface RelationCounts {
 }
 
 export interface RelationView {
+  /** Version of the serialized nodes, including their labels and badges. */
   treeId: number;
+  /** Node IDs stay valid across expansion and display changes within the same tree. */
+  nodeScope: number;
   layout: LayoutMessage['layout'];
   rootKey: string;
   root: RelationNodeView;

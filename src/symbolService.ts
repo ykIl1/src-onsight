@@ -113,7 +113,9 @@ export class SymbolService {
     const config=readConfig();
     const items:HostReference[]=[];
     if (mode==='callers' && !isLocal(s)) {
-      for (const e of await this.relation(s,'callers')) {
+      const callers=await this.relation(s,'callers');
+      check(stale);
+      for (const e of callers) {
         const caller=toSymbol(e);
         if (config.excludeMacros && e.viaMacro) { continue; }
         for (const site of e.sites??[]) {
@@ -121,15 +123,17 @@ export class SymbolService {
         }
       }
     } else {
-      for (const u of await this.related<Use>(s,'references')) {
+      const uses=await this.related<Use>(s,'references');
+      check(stale);
+      for (const u of uses) {
         const caller=u.owner?toSymbol(u.owner):undefined;
         const l=location(u.site);
         const role=u.call?'call':s.isVariable?roleAt(u.text,l.startCharacter,l.endCharacter):'reference';
         items.push({location:l,role,lineText:u.text,caller,callerName:caller?.name??fileNameFromUri(l.uri)});
       }
     }
-    check(stale);
-    const valid=items.filter(i=>!config.excludedSymbols.includes(i.callerName) && !(config.excludeMacros && i.caller?.isMacro));
+    const excluded=new Set(config.excludedSymbols);
+    const valid=items.filter(i=>!excluded.has(i.callerName) && !(config.excludeMacros && i.caller?.isMacro));
     if (config.sortReferencesByFile) {
       valid.sort((a,b)=>a.location.uri.localeCompare(b.location.uri)||a.location.startLine-b.location.startLine);
     }
@@ -187,7 +191,10 @@ export class SymbolService {
   async getMembers(s:HostSymbol,stale:()=>boolean) {
     const type=s.isVariable?await this.getType(s,stale):s;
     check(stale);
-    return type?(await this.related<Entry>(type,'members')).map(toSymbol):[];
+    if (!type) { return []; }
+    const members=await this.related<Entry>(type,'members');
+    check(stale);
+    return members.map(toSymbol);
   }
   async getDerived(s:HostSymbol,stale:()=>boolean) {
     const list=await this.related<Entry>(s,'derived');
@@ -200,6 +207,10 @@ export class SymbolService {
   }
   async getMemberUses(s:HostSymbol) {
     const fields=await this.getMembers(s,()=>false);
+    const byName=new Map<string,HostSymbol>();
+    for (const field of fields) {
+      if (!byName.has(field.name)) { byName.set(field.name,field); }
+    }
     const refs=await this.related<Use>(s,'references',readConfig().maxReferences+1,true);
     const groups=new Map<string,{member:string;field?:HostSymbol;operator:string;sites:HostNodeSite[]}>();
     const max=readConfig().maxReferences;
@@ -211,7 +222,7 @@ export class SymbolService {
       const key=operator+member;
       const end=l.endCharacter+m[0].length;
       const start=end-member.length;
-      if (!groups.has(key)) { groups.set(key,{member,operator,field:fields.find(f=>f.name===member),sites:[]}); }
+      if (!groups.has(key)) { groups.set(key,{member,operator,field:byName.get(member),sites:[]}); }
       groups.get(key)!.sites.push({location:{...l,startCharacter:start,endCharacter:end},role:roleAt(ref.text,start,end)});
     }
     return {items:[...groups.values()],truncated:refs.length>max};
@@ -316,6 +327,7 @@ export function readConfig(): WorkspaceAnalyzerConfig {
     showLocations: config.get<boolean>('showLocations') ?? false,
     expandDuplicateBranches: config.get<boolean>('expandDuplicateBranches') ?? false,
     contextLineNumbers: config.get<boolean>('contextLineNumbers') ?? true,
+    relationMaxNameLength: clampNumber(config.get<number>('relationMaxNameLength'), 64, 1, Number.MAX_SAFE_INTEGER),
     relationLineStyle: readLineStyle(config.get<string>('relationLineStyle')),
     relationSpacing: clampNumber(config.get<number>('relationSpacing'), 40, 18, 120),
     relationArrows: config.get<boolean>('relationArrows') ?? true,

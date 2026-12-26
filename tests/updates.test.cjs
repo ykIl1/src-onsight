@@ -28,7 +28,7 @@ function fixture(change={}) {
     'sys.stdout.buffer.write(b.getvalue())'
   ].join('\n'), JSON.stringify({publisher:'source-onsight-local',name:'source-onsight',version:update.version,engines:{vscode:'^1.90.0'},...change})]);
 }
-const sum=b=>createHash('sha256').update(b).digest('hex')+'  '+name+'\n';
+const sum=(b,filename=name)=>createHash('sha256').update(b).digest('hex')+'  '+filename+'\n';
 test('only GitHub public repositories and HTTPS asset hosts',()=>{
   assert.equal(repository('https://github.com/sample/source-onsight.git'),'sample/source-onsight');
   for(const bad of ['owner/..','https://example.com/x/y','user/proj/foo','a/b?a','a/@'])assert.throws(()=>repository(bad));
@@ -42,6 +42,30 @@ test('compare numeric versions, skip rollback and reject missing or unstable rel
   for(const tag of ['v0.9.1','v0.8.0']) assert.equal(await latest(update.repo,'0.9.1',signal,response(tag)),undefined);
   for(const extra of [{draft:true},{prerelease:true},{assets:[]},{tag_name:'../trick'}])
     await assert.rejects(latest(update.repo,'0.9.1',signal,response('v0.10.0',extra)));
+});
+test('match the versioned VSIX and its own checksum, preferring them over legacy assets',async()=>{
+  const buf=fixture();
+  const versioned='source-onsight-win32-x64-0.10.0.vsix';
+  const wrong='source-onsight-win32-x64-0.1.0.vsix';
+  const assets=[name,name+'.sha256',versioned,versioned+'.sha256'].map(name=>({name}));
+  for (const tag of ['v0.10.0','V0.10.0','0.10.0']) {
+    const result=await latest(update.repo,'0.9.1',signal,response(tag,{assets}));
+    assert.equal(result.asset,'https://github.com/'+update.repo+'/releases/download/'+tag+'/'+versioned);
+    let installed=false;
+    await installUpdate(result,id,'1.100.3',signal,async()=>{installed=true;},async url=>{
+      if (url===result.asset) return buf;
+      assert.equal(url,result.asset+'.sha256');
+      return Buffer.from(sum(buf,versioned));
+    });
+    assert(installed);
+    for (const other of [name,wrong,'../'+versioned]) {
+      await assert.rejects(verify(buf,sum(buf,other),result,id,'1.100.3'),/SHA-256/);
+    }
+  }
+  for (const files of [[versioned,name+'.sha256'],[wrong,wrong+'.sha256'],[name,versioned+'.sha256']]) {
+    const release=response('v0.10.0',{assets:files.map(name=>({name}))});
+    await assert.rejects(latest(update.repo,'0.9.1',signal,release));
+  }
 });
 test('only verified VSIX reaches installer, including checksum and package identity',async()=>{
   const buf=fixture();

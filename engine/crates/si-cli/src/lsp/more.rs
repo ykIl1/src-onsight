@@ -183,7 +183,7 @@ impl Server {
     pub(super) fn text_of(&self, file: &str) -> Text {
         let path = self.root.join(file);
         Text::new(match self.open.get(&path) {
-            Some(t) => t.clone(),
+            Some(t) => t.text.clone(),
             None => String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned(),
         })
     }
@@ -289,7 +289,8 @@ impl Server {
         // What the file's facts say: lines off, its definitions by line,
         // Local tokens are classified only at their bound positions.
         let mut off = vec![false; t.lines() + 2];
-        let mut here: HashMap<(u32, String), (u8, u8)> = HashMap::new();
+        let hidden = self.hidden();
+        let mut here: HashMap<(u32, &str), (u8, u8)> = HashMap::new();
         let mut locals: HashMap<(u32, u32), (bool, bool)> = HashMap::new();
         if let Some(f) = self.session.facts_of(&file) {
             for &(a, e) in &f.inactive {
@@ -301,10 +302,11 @@ impl Server {
                 if d.kind == kind::FILE {
                     continue;
                 }
-                here.entry((d.line, f.name(d.name as usize).to_string())).or_insert((d.kind, d.flags));
+                let name = f.name(d.name as usize);
+                here.entry((d.line, name)).or_insert((d.kind, d.flags));
                 if d.kind == kind::FUNCTION {
                     // (GNU style: the name on the line after the type's.)
-                    here.entry((d.line + 1, f.name(d.name as usize).to_string())).or_insert((d.kind, d.flags));
+                    here.entry((d.line + 1, name)).or_insert((d.kind, d.flags));
                 }
             }
             for l in &f.locals {
@@ -314,13 +316,12 @@ impl Server {
                 locals.insert((line,col), (f.locals[id as usize].param,false));
             }
         }
-        let hidden = self.hidden();
         let g = self.g();
         // Per name: the kinds the index has it as (a bit each), and
         // whether each function or variable of the name is static.
         let mut known: HashMap<&str, (u32, bool)> = HashMap::new();
         let mut data: Vec<u32> = Vec::new();
-        let (mut last_line, mut last_col) = (0usize, 0usize);
+        let mut last_line = 0;
         let mut define_params: Vec<String> = Vec::new();
         let mut continued = false;
         for l in 0..t.lines() {
@@ -335,6 +336,17 @@ impl Server {
             if off[l + 1] {
                 continue;
             }
+            // Tokens arrive in source order. LSP columns are UTF-16 deltas
+            // from the previous token start, or from the start of a new line.
+            // Only convert each intervening span once, even on generated lines.
+            let mut last_byte = from;
+            let mut emit = |at: usize, len: usize, ty: u32, modifiers: u32| {
+                let delta = t.s[last_byte..at].encode_utf16().count();
+                let units = t.s[at..at + len].encode_utf16().count();
+                data.extend([(l - last_line) as u32, delta as u32, units as u32, ty, modifiers]);
+                last_line = l;
+                last_byte = at;
+            };
             let mut start = from;
             // A directive: its word is no name; an `#include`'s operand
             // neither; a `#define`'s name is a macro's, its parameters
@@ -351,7 +363,7 @@ impl Server {
                         let name_at = start + (rest.len() - rest.trim_start().len());
                         let name: String = t.s[name_at..to].chars().take_while(|&c| c.is_ascii_alphanumeric() || c == '_').collect();
                         if !name.is_empty() {
-                            push(&t, &mut data, &mut last_line, &mut last_col, name_at, name.len(), T_MACRO, M_DECLARATION);
+                            emit(name_at, name.len(), T_MACRO, M_DECLARATION);
                             start = name_at + name.len();
                             if b.get(start) == Some(&b'(') {
                                 let close = t.s[start..to].find(')').map_or(to, |e| start + e);
@@ -376,26 +388,26 @@ impl Server {
                     continue;
                 }
                 if define_params.iter().any(|p| p == name) {
-                    push(&t, &mut data, &mut last_line, &mut last_col, at, name.len(), T_PARAMETER, 0);
+                    emit(at, name.len(), T_PARAMETER, 0);
                     continue;
                 }
                 let before = t.s[from..at].trim_end();
                 let member = before.ends_with("->") || before.ends_with('.') && !before.ends_with("..");
                 if let Some(&(param, declaration)) = locals.get(&(l as u32 + 1,(at-from) as u32)) {
                     let m = if declaration { M_DECLARATION } else { 0 };
-                    push(&t, &mut data, &mut last_line, &mut last_col, at, name.len(), if param { T_PARAMETER } else { T_VARIABLE }, m);
+                    emit(at, name.len(), if param { T_PARAMETER } else { T_VARIABLE }, m);
                     continue;
                 }
                 // Declared here.
-                if let Some(&(k, flags)) = here.get(&(l as u32 + 1, name.to_string())) {
+                if let Some(&(k, flags)) = here.get(&(l as u32 + 1, name)) {
                     if let Some(ty) = token_type(k) {
                         let m = M_DECLARATION | if flags & flag::STATIC != 0 && matches!(k, kind::FUNCTION | kind::GLOBAL) { M_STATIC } else { 0 };
-                        push(&t, &mut data, &mut last_line, &mut last_col, at, name.len(), ty, m);
+                        emit(at, name.len(), ty, m);
                         continue;
                     }
                 }
                 if member {
-                    push(&t, &mut data, &mut last_line, &mut last_col, at, name.len(), T_PROPERTY, 0);
+                    emit(at, name.len(), T_PROPERTY, 0);
                     continue;
                 }
                 let (kinds, statics) = *known.entry(name).or_insert_with(|| {
@@ -445,7 +457,7 @@ impl Server {
                     continue;
                 };
                 let m = if statics && matches!(ty, T_FUNCTION | T_VARIABLE) { M_STATIC } else { 0 };
-                push(&t, &mut data, &mut last_line, &mut last_col, at, name.len(), ty, m);
+                emit(at, name.len(), ty, m);
             }
         }
         json!({ "data": data })
@@ -503,7 +515,7 @@ impl Server {
         let facts = self.session.facts_of(file)?;
         let path = self.root.join(file);
         let text = std::fs::read_to_string(&path).ok()?;
-        if !facts.matches_source(text.as_bytes()) || self.open.get(&path).is_some_and(|s| *s != text) {
+        if !facts.matches_source(text.as_bytes()) || self.open.get(&path).is_some_and(|s| s.text != text) {
             return None;
         }
         Some(Text::new(text))
@@ -805,15 +817,4 @@ impl Server {
         }
         json!(actions)
     }
-}
-
-/// A token of the colouring, as LSP wants it: each from the last.
-#[allow(clippy::too_many_arguments)]
-fn push(t: &Text, data: &mut Vec<u32>, last_line: &mut usize, last_col: &mut usize, at: usize, len: usize, ty: u32, m: u32) {
-    let (l, c) = t.pos(at);
-    let dl = l - *last_line;
-    let dc = if dl == 0 { c - *last_col } else { c };
-    data.extend([dl as u32, dc as u32, t.s[at..at + len].encode_utf16().count() as u32, ty, m]);
-    *last_line = l;
-    *last_col = c;
 }

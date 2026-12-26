@@ -535,8 +535,8 @@ body:not([data-display="none"]) #detached-note {
   flex: 1;
   padding: 3px 6px;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-x: auto;
+  scrollbar-width: thin;
   white-space: nowrap;
   text-align: left;
   color: inherit;
@@ -559,7 +559,6 @@ body:not([data-display="none"]) #detached-note {
   align-items: center;
   gap: 4px;
   height: 26px;
-  max-width: 168px;
   padding: 0 7px;
   border: 1px solid transparent;
   border-bottom: 0;
@@ -580,11 +579,6 @@ body:not([data-display="none"]) #detached-note {
   color: var(--si-fg);
   border-color: var(--si-line);
   background: var(--si-bg);
-}
-
-.relation-tab-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .relation-tab-close {
@@ -644,6 +638,15 @@ body:not([data-display="none"]) #detached-note {
   align-items: baseline;
   gap: 7px;
   min-width: 0;
+}
+
+.relation-head .pane-heading {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.relation-head .pane-title {
+  flex: none;
 }
 
 .pane-kicker {
@@ -1181,7 +1184,8 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 
 .root-card {
   position: relative;
-  width: 252px;
+  width: max-content;
+  min-width: 252px;
   min-height: 52px;
   padding: 10px 12px;
   overflow: hidden;
@@ -1233,22 +1237,15 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   display: flex;
   align-items: center;
   gap: 7px;
-  overflow: hidden;
   color: var(--si-fg);
   font-family: var(--si-font-code);
   font-size: 14.5px;
   font-weight: 600;
   white-space: nowrap;
-  text-overflow: ellipsis;
 }
 
 .root-name .node-glyph {
   flex: 0 0 20px;
-}
-
-.root-name span:last-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .root-kind {
@@ -1290,12 +1287,12 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 .node-card {
   position: relative;
   display: flex;
-  flex: 0 0 252px;
+  flex: none;
+  width: max-content;
   align-items: center;
   gap: 6px;
   min-height: 36px;
-  min-width: 0;
-  max-width: 340px;
+  min-width: 252px;
   padding: 6px 9px 6px 5px;
   border: 1px solid var(--si-border);
   border-left: 2px solid var(--si-line-strong);
@@ -1424,15 +1421,14 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 }
 
 .node-name {
-  overflow: hidden;
   font-family: var(--si-font-code);
   font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
-  text-overflow: ellipsis;
 }
 
 .node-location {
+  max-width: 40ch;
   overflow: hidden;
   margin-top: 1px;
   color: var(--si-muted);
@@ -1578,10 +1574,6 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   border-left-color: var(--si-border);
 }
 
-.tree-node.is-collapsed > .node-children {
-  display: none;
-}
-
 .declaration-card {
   display: flex;
   align-items: center;
@@ -1607,12 +1599,11 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 }
 
 .declaration-name {
-  overflow: hidden;
+  flex: none;
   font-family: var(--si-font-code);
   font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
-  text-overflow: ellipsis;
 }
 
 .declaration-card .mini-badge {
@@ -1645,7 +1636,7 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 
 .vertical-section {
   min-width: 220px;
-  max-width: 460px;
+  flex: none;
 }
 
 .section-heading {
@@ -1667,10 +1658,6 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 
 .tree.vertical-layout .tree-node {
   display: block;
-}
-
-.tree.vertical-layout .node-card {
-  max-width: 340px;
 }
 
 .tree.vertical-layout .node-children {
@@ -1702,7 +1689,8 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 
 .tree.vertical-layout .declaration-card {
   margin-bottom: 7px;
-  max-width: 340px;
+  width: max-content;
+  min-width: 220px;
 }
 
 /* ---------------------------------------------------------------- outline */
@@ -1734,12 +1722,11 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 }
 
 .outline-name {
-  overflow: hidden;
+  flex: none;
   color: var(--si-fg);
   font-family: var(--si-font-code);
   font-size: 12.5px;
   white-space: nowrap;
-  text-overflow: ellipsis;
   cursor: pointer;
 }
 
@@ -2216,12 +2203,11 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   }
 
   .node-card {
-    flex-basis: 214px;
-    max-width: 280px;
+    min-width: 214px;
   }
 
   .root-card {
-    width: 230px;
+    min-width: 230px;
   }
 }
 

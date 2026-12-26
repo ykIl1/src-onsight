@@ -95,9 +95,11 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   private analysisRevision = 0;
   private lastAnalysisKey = '';
   private analyzing?: { key: string; revision: number };
-  private nextTreeId = 0;
-  private readonly treeViews = new WeakMap<HostRelationTree,
-    Pick<RelationView, 'treeId' | 'root' | 'declaration' | 'left' | 'right'>>();
+  private nextRelationId = 0;
+  private readonly treeViews = new WeakMap<HostRelationTree, {
+    nodeScope: number;
+    nodes?: Pick<RelationView, 'treeId' | 'root' | 'declaration' | 'left' | 'right' | 'showLocations'>;
+  }>();
   private lastEditor: vscode.TextEditor | undefined;
   private hoverTarget?: { document: vscode.TextDocument; version: number; selection: vscode.Selection };
   private suppressFollowUntil = 0;
@@ -212,11 +214,19 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         if (!event.affectsConfiguration('source-onsight')) {
           return;
         }
-        this.lastAnalysisKey = '';
-        if (['maxReferences', 'maxRelationNodes', 'excludeMacros', 'excludedSymbols',
-          'expandDuplicateBranches', 'sortReferencesByFile'].some(key => event.affectsConfiguration(`source-onsight.${key}`))) {
+        const affects = (key: string) => event.affectsConfiguration(`source-onsight.${key}`);
+        const rebuild = ['maxReferences', 'maxRelationNodes', 'excludeMacros', 'excludedSymbols',
+          'expandDuplicateBranches', 'sortReferencesByFile'].some(affects);
+        if (rebuild) {
           this.invalidateViews();
         }
+        // Display changes also apply to locked and floating trees. Reuse the
+        // same nodes and selection instead of following the editor again.
+        if (!rebuild && !['followCursor', 'trackingMode', 'autoReveal'].some(affects)) {
+          this.updatePanels();
+          return;
+        }
+        this.lastAnalysisKey = '';
         const configuration = vscode.workspace.getConfiguration('source-onsight');
         this.followCursor = configuration.get<boolean>('followCursor') ?? true;
         this.autoReveal = configuration.get<boolean>('autoReveal') ?? false;
@@ -224,7 +234,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         this.state.followCursor = this.followCursor;
         this.state.trackingMode = this.trackingMode;
         this.state.autoReveal = this.autoReveal;
-        this.postState();
+        this.updatePanels();
         if (this.viewVisible && this.followCursor && this.trackingMode !== 'off') {
           this.scheduleAnalysis(false);
         }
@@ -735,9 +745,9 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   }
 
   async pickRelationTab(): Promise<string | undefined> {
-    const items = this.relationTabsView().map(tab => ({
+    const items = this.relationTabsView().map((tab, index) => ({
       id: tab.id,
-      label: tab.label,
+      label: `${index + 1} · ${tab.name} · ${tab.modeLabel}`,
       description: [tab.active ? '当前' : '', tab.locked ? '已锁定' : ''].filter(Boolean).join(' · '),
     }));
     return (await vscode.window.showQuickPick(items, { title: '选择 Relation 视图' }))?.id;
@@ -1156,7 +1166,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     this.publishSnapshot();
   }
 
-  async onWebviewMessage(message: WebviewMessage & { fromTab?: string }): Promise<void> {
+  async onWebviewMessage(message: WebviewMessage & { fromTab?: string; fromTree?: number }): Promise<void> {
     if (message.type === 'renderTiming') {
       if (['context', 'relation'].includes(message.stage) && Number.isFinite(message.ms) && Number.isFinite(message.rows)) {
         this.timing(`render ${message.stage} rows=${message.rows}`, message.ms);
@@ -1188,7 +1198,10 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         await vscode.commands.executeCommand(`source-onsight.${message.type}`);
         return;
     }
-    // Node ids are only unique inside a tree. Reject delayed actions after a tab change.
+    // An index refresh can reuse a node ID for a different symbol in the same tab.
+    if (message.fromTree !== undefined && message.fromTree !== this.state.relation?.treeId) {
+      return;
+    }
     if (message.fromTab && message.fromTab !== this.tab.id &&
         !['selectRelationTab', 'closeRelationTab', 'maximize', 'dock', 'detach', 'ready', 'rebuildIndex'].includes(message.type)) {
       return;
@@ -1397,21 +1410,27 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   }
 
   private async expandNode(nodeId: string, levels: number): Promise<void> {
-    if (!this.tab.tree) {
-      return;
-    }
+    const previous = this.tab.tree;
+    if (!previous) { return; }
     const revision = ++this.analysisRevision;
-    const stale = () => revision !== this.analysisRevision;
+    const stale = () => revision !== this.analysisRevision || this.tab.tree !== previous;
     const tree = await this.builder.expandNode(
-      this.tab.tree,
+      previous,
       nodeId,
       Math.max(1, Math.min(3, Math.round(levels))),
       stale,
-    );
+    ).catch(error => {
+      if (!stale()) {
+        this.state.loading = false;
+        this.postState(); // Clear the pending chevron so this branch can be retried.
+      }
+      throw error;
+    });
     if (stale()) {
       return;
     }
-    this.treeViews.delete(tree);
+    const cached = this.treeViews.get(tree);
+    if (cached) { cached.nodes = undefined; }
     this.tab.tree = tree;
     this.state = {
       ...this.state,
@@ -1592,33 +1611,35 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   }
 
   private panelStateFields(): Pick<PanelState, 'context' | 'relation' | 'arrangement' | 'maximized' | 'otherRelations'> {
+    const config = readConfig();
+    const tabs = this.relationTabsView();
     return {
-      context: this.contextState ? this.toContextView(this.contextState) : undefined,
-      relation: this.tab.tree ? this.toRelationView(this.tab.tree) : undefined,
+      context: this.contextState ? this.toContextView(this.contextState, config) : undefined,
+      relation: this.tab.tree ? this.toRelationView(this.tab.tree, this.tab, config, tabs) : undefined,
       arrangement: this.arrangement,
       maximized: this.maximized,
       otherRelations: this.arrangement !== 'single' && !this.maximized
-        ? this.relationTabs.flatMap(tab => tab !== this.tab && tab.tree ? [this.toRelationView(tab.tree, tab)] : [])
+        ? this.relationTabs.flatMap(tab => tab !== this.tab && tab.tree ? [this.toRelationView(tab.tree, tab, config, tabs)] : [])
         : undefined,
     };
   }
 
   private relationTabsView(): RelationTabView[] {
-    return this.relationTabs.map((tab, index) => {
+    return this.relationTabs.map(tab => {
       const options = tab.root ? availableModesFor(tab.root) : [];
       const mode = options.find(entry => entry.value === tab.mode)?.label ?? tab.mode;
       return {
         id: tab.id,
-        label: `${index + 1} · ${tab.root?.name ?? '未选择'} · ${mode}`,
+        name: tab.root?.name ?? '未选择',
+        modeLabel: mode,
         active: tab === this.tab,
         locked: tab.locked,
       };
     });
   }
 
-  private toContextView(state: ContextPaneState): ContextView {
+  private toContextView(state: ContextPaneState, config: WorkspaceAnalyzerConfig): ContextView {
     const context = state.context;
-    const config = readConfig();
     const filePath = vscode.Uri.parse(context.fileUri).fsPath;
     return {
       symbolName: context.symbol.name,
@@ -1653,27 +1674,32 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     };
   }
 
-  private toRelationView(tree: HostRelationTree, tab = this.tab): RelationView {
+  private toRelationView(tree: HostRelationTree, tab: RelationTabState, config: WorkspaceAnalyzerConfig, tabs: RelationTabView[]): RelationView {
     const relationRoot = tree.root.symbol ?? tab.root;
     const available = relationRoot
       ? availableModesFor(relationRoot)
       : [{ value: tree.mode, label: '引用' }];
-    const config = readConfig();
-    let nodes = this.treeViews.get(tree);
-    if (!nodes) {
-      nodes = {
-        treeId: ++this.nextTreeId,
-        root: this.toNodeView(tree.root),
-        declaration: tree.declaration ? this.toNodeView(tree.declaration) : undefined,
-        left: tree.left.map(node => this.toNodeView(node)),
-        right: tree.right.map(node => this.toNodeView(node)),
+    let view = this.treeViews.get(tree);
+    if (!view) {
+      view = { nodeScope: ++this.nextRelationId };
+      this.treeViews.set(tree, view);
+    }
+    if (!view.nodes || view.nodes.showLocations !== config.showLocations) {
+      const project = (node: HostNode) => this.toNodeView(node, config.showLocations);
+      view.nodes = {
+        treeId: ++this.nextRelationId,
+        showLocations: config.showLocations,
+        root: project(tree.root),
+        declaration: tree.declaration ? project(tree.declaration) : undefined,
+        left: tree.left.map(project),
+        right: tree.right.map(project),
       };
-      this.treeViews.set(tree, nodes);
     }
     return {
       layout: tab.layout,
       rootKey: relationRoot?.key ?? tree.root.name,
-      ...nodes,
+      nodeScope: view.nodeScope,
+      ...view.nodes,
       mode: tree.mode,
       modeLabel: available.find((entry) => entry.value === tree.mode)?.label ?? '关系',
       availableModes: available,
@@ -1689,19 +1715,19 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       refreshing: Boolean(tab.refreshToken),
       canGoBack: tab.historyIndex > 0,
       canGoForward: tab.historyIndex >= 0 && tab.historyIndex < tab.history.length - 1,
-      showLocations: config.showLocations,
       graph: {
+        maxNameLength: config.relationMaxNameLength,
         lineStyle: config.relationLineStyle,
         spacing: config.relationSpacing,
         arrows: config.relationArrows,
         shadow: config.relationNodeShadow,
       },
-      tabs: this.relationTabsView(),
+      tabs,
       activeTabId: tab.id,
     };
   }
 
-  private toNodeView(node: HostNode): RelationNodeView {
+  private toNodeView(node: HostNode, showLocations: boolean): RelationNodeView {
     return {
       id: node.id,
       name: node.name,
@@ -1717,13 +1743,16 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
           }))
         : undefined,
       expandable: node.expandable || node.children.length > 0,
+      cycle: node.cycle || undefined,
       isFunction: node.symbol?.isFunction,
       isContainer: node.symbol?.isContainer,
       isVariable: node.symbol?.isVariable,
       tags: node.tags && node.tags.length > 0 ? node.tags : undefined,
       hasSymbol: Boolean(node.symbol),
-      locationLabel: node.locationLabel,
-      children: node.children.map((child) => this.toNodeView(child)),
+      locationLabel: showLocations
+        ? `${fileNameFromUri(node.openLocation.uri)}:${node.openLocation.startLine + 1}`
+        : undefined,
+      children: node.children.map(child => this.toNodeView(child, showLocations)),
     };
   }
 

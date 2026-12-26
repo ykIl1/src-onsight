@@ -1,6 +1,18 @@
 // Source Onsight adaptation of prvlI (MIT). See licenses/prvlI.txt.
 'use strict';
 
+// Keep the full name in the model for tooltips, navigation and copying.
+// Iterate by code point so a boundary never splits a UTF-16 surrogate pair.
+function relationName(name, limit = 64) {
+  if (name.length <= limit) { return name; }
+  let end = 0;
+  for (const ch of name) {
+    if (limit-- === 0) { return name.slice(0, end) + '…'; }
+    end += ch.length;
+  }
+  return name;
+}
+
 // Each tile owns its own DOM, node IDs, scroll position and expansion state.
 function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNodeMenu, closeNodeMenu }) {
   const els = {
@@ -9,38 +21,43 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     connectors: tile.querySelector('.connectors'),
     tree: tile.querySelector('.tree'),
   };
-  const post = message => send({ ...message, fromTab: tabId });
+  const post = message => send({ ...message, fromTab: tabId, fromTree: current.treeId });
   const collapsedNodes = new Set();
   const deferredLoading = new Set();
   let selectedNodeId = '';
   let lastRelationIdentity = '';
-  let lastRelationKey = '';
   let layout;
   let current;
-  let nodeMap = new Map();
+  const nodeMap = new Map();
   let connectorFrame = 0;
   let resizeObserver = null;
 
   function update(relation) {
+    const previous = current;
+    const newTree = relation.treeId == null || relation.treeId !== previous?.treeId;
+    const wasLoading = deferredLoading.size > 0;
+    deferredLoading.clear();
     current = relation;
     layout = relation.layout;
     const identity = [relation.rootKey, relation.mode, relation.depth].join(':');
     const graph = relation.graph || {};
-    els.tree.style.setProperty('--si-tree-gap', `${Number(graph.spacing) || 40}px`);
-    els.tree.classList.toggle('no-shadow', graph.shadow === false);
+    if (!previous || graph.spacing !== previous.graph?.spacing) {
+      els.tree.style.setProperty('--si-tree-gap', `${Number(graph.spacing) || 40}px`);
+    }
 
+    // Rebuilding the same root can assign an old ID to a different branch.
+    if (identity !== lastRelationIdentity || relation.nodeScope !== previous?.nodeScope) {
+      collapsedNodes.clear();
+      selectedNodeId = '';
+    }
     if (identity !== lastRelationIdentity) {
       lastRelationIdentity = identity;
-      collapsedNodes.clear();
-      deferredLoading.clear();
-      selectedNodeId = '';
       els.graphScroll.scrollTo(0, 0);
     }
 
-    const fingerprint = relationFingerprint(relation);
-    if (fingerprint !== lastRelationKey) {
-      lastRelationKey = fingerprint;
-      nodeMap = new Map();
+    // Each tree ID covers all node data, including badges and declarations.
+    if (newTree) {
+      nodeMap.clear();
       nodeMap.set(relation.root.id, relation.root);
       if (relation.declaration) {
         nodeMap.set(relation.declaration.id, relation.declaration);
@@ -51,42 +68,23 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       for (const node of relation.right) {
         indexNodes(node);
       }
+    }
+    if (newTree || wasLoading || layout !== previous.layout || relation.showLocations !== previous.showLocations ||
+        graph.maxNameLength !== previous.graph?.maxNameLength) {
       renderRelationTree(relation);
+    } else {
+      if (graph.shadow !== previous.graph?.shadow) {
+        els.tree.classList.toggle('no-shadow', graph.shadow === false);
+      }
+      if (graph.lineStyle !== previous.graph?.lineStyle || graph.arrows !== previous.graph?.arrows ||
+          graph.spacing !== previous.graph?.spacing) {
+        scheduleConnectors();
+      }
     }
   }
 
-  function relationFingerprint(relation) {
-    const parts = [
-      layout,
-      relation.rootKey,
-      relation.graph?.lineStyle,
-      relation.graph?.arrows,
-      relation.graph?.spacing,
-      relation.showLocations,
-      relation.mode,
-      relation.depth,
-      relation.root.id,
-      [...collapsedNodes].sort().join(','),
-      [...deferredLoading].sort().join(','),
-    ];
-    const walk = (node) => {
-      parts.push(node.id, node.name, node.count || 0, node.children.length, node.locationLabel);
-      for (const site of node.sites ?? []) { parts.push(site.line, site.role); }
-      for (const child of node.children) {
-        walk(child);
-      }
-    };
-    walk(relation.root);
-    if (relation.declaration) {
-      parts.push(relation.declaration.id);
-    }
-    for (const node of relation.left) {
-      walk(node);
-    }
-    for (const node of relation.right) {
-      walk(node);
-    }
-    return parts.join('|');
+  function nameHtml(node) {
+    return escapeHtml(relationName(node.name, current.graph?.maxNameLength));
   }
 
   function indexNodes(node) {
@@ -121,6 +119,18 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     const declaration = relation.declaration ? declarationCard(relation.declaration) : '';
     const right = `<div class="forest-col is-right" data-parent-id="root" data-side="right">${declaration}${renderForest(relation.right, 'right')}</div>`;
     return `${left}<div class="root-col">${rootCard(relation.root)}</div>${right}`;
+  }
+
+  // A graph branch has a single wrapper. Outline descendants are sibling rows.
+  function renderBranch(node) {
+    const wrapper = layout !== 'outline' && els.tree.querySelector(`[data-wrap-id="${cssEscape(node.id)}"]`);
+    if (!wrapper) {
+      renderRelationTree(current);
+      return;
+    }
+    wrapper.outerHTML = renderTreeNode(node, wrapper.parentElement.dataset.side || 'right');
+    restoreSelection();
+    scheduleConnectors();
   }
 
   function renderVertical(relation) {
@@ -175,7 +185,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     return (
       `<div class="outline-root-row" data-node-id="${escapeAttr(root.id)}" tabindex="0">` +
         '<span class="outline-glyph">◆</span>' +
-        `<span class="outline-name">${escapeHtml(root.name)}</span>` +
+        `<span class="outline-name" title="${escapeAttr(root.name)}">${nameHtml(root)}</span>` +
         `<span class="outline-kind">${escapeHtml(root.kindLabel)}</span>` +
       '</div>'
     );
@@ -193,7 +203,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       `<div class="outline-row ${extraClass}${collapsed ? ' is-collapsed' : ''}" style="--outline-depth:${depth}" data-wrap-id="${escapeAttr(node.id)}" data-node-id="${escapeAttr(node.id)}" tabindex="0">` +
         `<span class="outline-indent"></span>${chevron}` +
         `<span class="outline-glyph">${nodeGlyph(node)}</span>` +
-        `<span class="outline-name">${escapeHtml(node.name)}</span>` +
+        `<span class="outline-name" title="${escapeAttr(node.name)}">${nameHtml(node)}</span>` +
         badges +
       '</div>' +
       (sites
@@ -212,7 +222,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     return (
       `<div class="root-card" data-node-id="${escapeAttr(root.id)}" tabindex="0" role="button" title="${escapeAttr(root.name)}">` +
         '<div class="root-eyebrow"><span class="root-role">定义</span></div>' +
-        `<div class="root-name">${nodeGlyph(root)}<span>${escapeHtml(root.name)}</span></div>` +
+        `<div class="root-name">${nodeGlyph(root)}<span>${nameHtml(root)}</span></div>` +
         `<div class="root-kind">${escapeHtml(root.kindLabel)}${tags ? `<span class="root-tags">${tags}</span>` : ''}</div>` +
       '</div>'
     );
@@ -222,7 +232,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     return (
       `<div class="declaration-card" data-node-id="${escapeAttr(node.id)}" tabindex="0" role="button" title="${escapeAttr(node.name)}">` +
         '<span class="declaration-glyph">◇</span>' +
-        `<span class="declaration-name">${escapeHtml(node.name)}</span>` +
+        `<span class="declaration-name">${nameHtml(node)}</span>` +
         '<span class="mini-badge">声明</span>' +
       '</div>'
     );
@@ -241,7 +251,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       const glyph = loading ? '…' : collapsed ? '▸' : hasChildren ? '▾' : '+';
       chevron = `<button class="chevron${collapsed ? ' is-collapsed' : ''}${loading ? ' is-loading' : ''}" data-chevron-id="${escapeAttr(node.id)}" type="button" title="${collapsed ? '展开' : hasChildren ? '收起' : '展开'}">${glyph}</button>`;
     }
-    const children = hasChildren
+    const children = hasChildren && !collapsed
       ? `<div class="node-children" data-parent-id="${escapeAttr(node.id)}" data-side="${escapeAttr(side)}">${renderForest(node.children, side)}</div>`
       : '';
     return (
@@ -250,8 +260,8 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
           chevron +
           `<span class="node-glyph">${nodeGlyph(node)}</span>` +
           `<span class="node-main">` +
-            `<span class="node-name">${escapeHtml(node.name)}</span>` +
-            (node.locationLabel ? `<span class="node-location">${escapeHtml(node.locationLabel)}</span>` : '') +
+            `<span class="node-name">${nameHtml(node)}</span>` +
+            (current.showLocations && node.locationLabel ? `<span class="node-location">${escapeHtml(node.locationLabel)}</span>` : '') +
             renderNodeSites(node) +
           '</span>' +
           nodeBadges(node, true) +
@@ -381,14 +391,8 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
   function scheduleConnectors() {
     window.cancelAnimationFrame(connectorFrame);
     connectorFrame = window.requestAnimationFrame(drawConnectors);
-    if (resizeObserver) {
-      resizeObserver.disconnect();
-    }
-    if (typeof ResizeObserver === 'function') {
-      resizeObserver = new ResizeObserver(() => {
-        window.cancelAnimationFrame(connectorFrame);
-        connectorFrame = window.requestAnimationFrame(drawConnectors);
-      });
+    if (!resizeObserver && typeof ResizeObserver === 'function') {
+      resizeObserver = new ResizeObserver(scheduleConnectors);
       resizeObserver.observe(els.tree);
       resizeObserver.observe(els.graphScroll);
     }
@@ -402,16 +406,9 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     const graph = (current && current.graph) || {};
     const lineStyle = graph.lineStyle || 'elbow';
     const arrows = graph.arrows !== false;
-    els.connectors.style.width = '0';
-    els.connectors.style.height = '0';
+    // The stage sizes to its tree (max-content) and the viewport. Its border
+    // box excludes the old absolute SVG, even when a branch just shrank.
     const stageRect = els.graphStage.getBoundingClientRect();
-    const width = Math.max(els.graphStage.scrollWidth, els.graphScroll.clientWidth);
-    const height = Math.max(els.graphStage.scrollHeight, els.graphScroll.clientHeight);
-    els.connectors.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    els.connectors.setAttribute('width', String(width));
-    els.connectors.setAttribute('height', String(height));
-    els.connectors.style.width = `${width}px`;
-    els.connectors.style.height = `${height}px`;
     const parts = [];
     if (arrows) {
       parts.push(
@@ -422,28 +419,20 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     }
     const marker = arrows ? ` marker-end="url(#si-arrow-${tabId})"` : '';
 
+    // Nested wrappers immediately follow their parent card. Avoid searching
+    // the whole tree once per branch when drawing a large graph.
+    const root = els.tree.querySelector('.root-card');
     const wrappers = els.tree.querySelectorAll('[data-parent-id]');
     for (const wrapper of wrappers) {
-      const parentId = wrapper.dataset.parentId;
-      const parent = els.tree.querySelector(`[data-node-id="${cssEscape(parentId)}"]`);
+      const parent = wrapper.dataset.parentId === 'root' ? root : wrapper.previousElementSibling;
       if (!parent) {
         continue;
       }
       const side = wrapper.dataset.side || 'right';
       const parentRect = parent.getBoundingClientRect();
-      const children = [...wrapper.children].filter((child) =>
-        child.classList.contains('tree-node') || child.classList.contains('declaration-card'),
-      );
-      for (const child of children) {
-        if (child.classList.contains('is-collapsed')) {
-          continue;
-        }
-        const card = child.classList.contains('tree-node')
-          ? child.querySelector(':scope > .node-card')
-          : child;
-        if (!card) {
-          continue;
-        }
+      for (const child of wrapper.children) {
+        const card = child.classList.contains('tree-node') ? child.firstElementChild : child;
+        if (!card) { continue; }
         const childRect = card.getBoundingClientRect();
         if (childRect.width === 0 || childRect.height === 0) {
           continue;
@@ -488,6 +477,10 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
         }
       }
     }
+    const { width, height } = stageRect;
+    els.connectors.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    els.connectors.setAttribute('width', String(width));
+    els.connectors.setAttribute('height', String(height));
     els.connectors.innerHTML = parts.join('');
   }
 
@@ -522,11 +515,10 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
         return;
       }
       if (node.children.length === 0 && node.expandable) {
+        if (deferredLoading.has(id)) { return; }
         deferredLoading.add(id);
         post({ type: 'requestExpand', nodeId: id, levels: 1 });
-        if (current) {
-          update(current);
-        }
+        renderBranch(node);
         return;
       }
       if (collapsedNodes.has(id)) {
@@ -534,9 +526,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       } else {
         collapsedNodes.add(id);
       }
-      if (current) {
-        update(current);
-      }
+      renderBranch(node);
       return;
     }
     const card = event.target.closest('[data-node-id]');
@@ -588,7 +578,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       selected.classList.remove('is-selected');
     }
     card.classList.add('is-selected');
-    openNodeMenu(node, event.clientX, event.clientY);
+    openNodeMenu(node, event.clientX, event.clientY, current.treeId);
   });
 
   els.tree.addEventListener('keydown', (event) => {
@@ -604,7 +594,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       const node = nodeMap.get(card.dataset.nodeId || '');
       const rect = card.getBoundingClientRect();
       if (node) {
-        openNodeMenu(node, rect.left + 12, rect.top + 12);
+        openNodeMenu(node, rect.left + 12, rect.top + 12, current.treeId);
       }
     }
   });
@@ -616,9 +606,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       const levels = Number(button.dataset.menuExpand);
       if (node && levels <= 1 && node.children.length > 0) {
         collapsedNodes.delete(menuNodeId);
-        if (current) {
-          update(current);
-        }
+        renderBranch(node);
       } else {
         collapsedNodes.delete(menuNodeId);
         post({
@@ -641,21 +629,12 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
   return {
     tile,
     menuAction,
-    update(relation) {
-      if (!deferredLoading.size && relation.treeId != null && current?.treeId === relation.treeId &&
-          current.layout === relation.layout && current.showLocations === relation.showLocations &&
-          JSON.stringify(current.graph) === JSON.stringify(relation.graph)) {
-        current = relation;
-        return;
-      }
-      deferredLoading.clear();
-      update(relation);
-    },
+    update,
     collapseAll() {
       for (const node of nodeMap.values()) {
         if (node.children.length) { collapsedNodes.add(node.id); }
       }
-      update(current);
+      renderRelationTree(current);
     },
     expandAll() {
       collapsedNodes.clear();

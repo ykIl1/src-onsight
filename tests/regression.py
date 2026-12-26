@@ -152,6 +152,17 @@ def extended(root):
         assert [r['range']['start'] for r in global_refs]==[spot(3,'g',2)['position']],global_refs
         assert not send('source-onsight/resolve',{**c,'position':dict(line=2**32-1,character=1)})
         doc = {'uri':file.as_uri()}
+        tokens=send('textDocument/semanticTokens/full',{'textDocument':doc})['data']
+        line=column=0
+        positions=set()
+        for i in range(0,len(tokens),5):
+            dl,dc,length,_,_=tokens[i:i+5]
+            line+=dl
+            column=dc if dl else column+dc
+            positions.add((line,column,length))
+        for point in [a,b,c,d,e,spot(3,'g',2),spot(6,'take')]:
+            pos=point['position']
+            assert (pos['line'],pos['character'],4 if pos['line']==5 else 1) in positions,point
         entries=send('source-onsight/fileSymbols',{'textDocument':doc})
         assert {e['name'] for e in entries} >= {'read','after','take','g'}
         locals_=send('si/locals',{'textDocument':doc})
@@ -162,9 +173,15 @@ def extended(root):
             assert [u['site']['range']['start'] for u in uses]==[t['position'] for t in ([d,e] if x['kind']=='parameter' else [c])],uses
         print('File symbol tree and shadowed parameter/local use positions passed.')
         send('textDocument/didOpen',{'textDocument':{**doc,'text':source,'version':1}},notify=True)
-        send('textDocument/didChange',{'textDocument':{**doc,'version':2},'contentChanges':[{'text':source+'/* dirty */'}]},notify=True)
+        def place():
+            return send('si/place',dict(file='mixed.c',line=6,name='take'))['range']['start']
+        assert place()==spot(6,'take')['position']
+        dirty='/* 中文😀 */ '+source.replace('\n','\r\n').replace('int take(', '/* 😀 */ int take(')
+        send('textDocument/didChange',{'textDocument':{**doc,'version':2},'contentChanges':[{'text':dirty}]},notify=True)
+        assert place()==dict(line=5,character=len('/* 😀 */ int '.encode('utf-16le'))//2)
         assert send('textDocument/rename',{**c,'newName':'unsafe'}) is None
         send('textDocument/didClose',{'textDocument':doc},notify=True)
+        assert place()==spot(6,'take')['position']
         global_edit=send('textDocument/rename',{**spot(1,'g'),'newName':'renamed'})['changes']
         assert [edit['range']['start'] for edit in next(iter(global_edit.values()))]==[spot(1,'g')['position'],spot(3,'g',2)['position']]
         print('UTF-16 columns, references, highlights, rename and adjacent scopes passed.')

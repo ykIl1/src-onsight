@@ -71,16 +71,24 @@ impl Server {
             let g = self.g();
             let name = g.sym_name(id).to_owned();
             names.insert(name.clone());
-            let mut candidates = std::collections::BTreeSet::new();
+            // A widely used type can have many references in one file.
+            // Scan its declarations once per file, preserving symbol order.
+            let mut uses = std::collections::BTreeMap::<u32, Vec<u32>>::new();
             for edge in g.refs_to(id) {
                 let from = g.syms[edge.other as usize];
                 if hidden[from.file as usize] || edge.kind() != refkind::USE ||
                    !matches!(from.kind, kind::FILE | kind::TYPEDEF) { continue; }
-                for alias in g.file_syms(from.file) {
+                uses.entry(from.file).or_default().push(edge.line());
+            }
+            let mut candidates = Vec::new();
+            for (file, mut lines) in uses {
+                lines.sort_unstable();
+                for alias in g.file_syms(file) {
                     let def = g.syms[alias as usize];
-                    if def.kind == kind::TYPEDEF && def.flags & flag::CALLABLE == 0
-                        && def.line <= edge.line() && edge.line() <= def.end_line.max(def.line) {
-                        candidates.insert(alias);
+                    if def.kind != kind::TYPEDEF || def.flags & flag::CALLABLE != 0 { continue; }
+                    let first = lines.partition_point(|&line| line < def.line);
+                    if lines.get(first).is_some_and(|&line| line <= def.end_line.max(def.line)) {
+                        candidates.push(alias);
                     }
                 }
             }
@@ -111,7 +119,7 @@ impl Server {
                     sites.push(json!({"owner":owner,"site":site,"text":text}));
                     if sites.len() == limit { break; }
                 }
-                return json!(sites);
+                return Value::Array(sites);
             }
         }
         let Some(id) = self.item_symbol(&json!({"data":p["item"]})) else {
@@ -199,10 +207,10 @@ impl Server {
         }
         ids.sort_unstable();
         ids.dedup();
-        json!(ids
+        Value::Array(ids
             .into_iter()
             .take(limit)
             .map(|i| self.entry(i))
-            .collect::<Vec<_>>())
+            .collect())
     }
 }

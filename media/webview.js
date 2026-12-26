@@ -100,6 +100,7 @@
   els.codeScroll.appendChild(lineMeasure);
   let menuNodeId = '';
   let menuTabId = '';
+  let menuTreeId;
   const graphs = new Map();
   let toastTimer = 0;
   const ROLE_LABEL = {
@@ -539,8 +540,9 @@
     $('relation-grid').appendChild(tile);
     return createRelationGraph(tile, tabId, {
       escapeAttr, escapeHtml, send: post, closeNodeMenu,
-      openNodeMenu(node, x, y) {
+      openNodeMenu(node, x, y, treeId) {
         menuTabId = tabId;
+        menuTreeId = treeId;
         openNodeMenu(node, x, y);
       },
     });
@@ -553,6 +555,11 @@
       ? '用代码区新选中、光标所在或悬停的符号更新此图，保持锁定；无有效符号时重查原图'
       : `刷新 ${view.rootName} 的关系图 · 保存代码后自动刷新`;
     button.setAttribute('aria-label', button.title);
+  }
+
+  function tabLabel(tab, index, limit) {
+    const name = limit == null ? tab.name : relationName(tab.name, limit);
+    return `${index + 1} · ${name} · ${tab.modeLabel}`;
   }
 
   function renderGrid(relation) {
@@ -581,7 +588,7 @@
         graph.tile.hidden = !visible.has(id);
       }
     }
-    if (menuTabId && menuTabId !== relation.activeTabId) { closeNodeMenu(); }
+    if (menuTabId && (menuTabId !== relation.activeTabId || menuTreeId !== relation.treeId)) { closeNodeMenu(); }
     relation.tabs.forEach((tab, index) => {
       const view = visible.get(tab.id);
       if (!view) { return; }
@@ -591,15 +598,15 @@
       tile.style.order = String(index);
       tile.classList.toggle('is-active', tab.active);
       const name = tile.querySelector('.tile-name');
-      name.textContent = tab.label;
-      name.title = `${tab.label} · ${view.depth} 层 · ${countSummary(view)}`;
+      name.textContent = tabLabel(tab, index, view.graph.maxNameLength);
+      name.title = `${tabLabel(tab, index)} · ${view.depth} 层 · ${countSummary(view)}`;
       const lock = tile.querySelector('.tile-lock');
       lock.textContent = tab.locked ? '🔒' : '🔓';
       lock.title = tab.locked ? '解锁此视图，恢复自动刷新' : '锁定此视图，仅手动刷新';
       lock.setAttribute('aria-label', lock.title);
       lock.setAttribute('aria-pressed', String(tab.locked));
       renderRefresh(tile.querySelector('.relation-refresh'), view);
-      // The graph replaces the tree's children only when its fingerprint changes.
+      // Count only views whose tree was actually rendered.
       const tree = state.performanceLogging && tile.querySelector('.tree');
       const before = tree && tree.firstElementChild;
       graph.update(view);
@@ -610,11 +617,10 @@
 
   function renderRelationTabs(relation) {
     const tabs = relation.tabs || [];
-    const changed = els.relationTabList.querySelector('.is-active')?.dataset.tabId !== relation.activeTabId;
-    const html = tabs.map((tab) => (
-      `<button class="relation-tab${tab.active ? ' is-active' : ''}" type="button" role="tab" aria-selected="${tab.active}" data-tab-id="${escapeAttr(tab.id)}" title="${escapeAttr(tab.label)}">` +
+    const html = tabs.map((tab, index) => (
+      `<button class="relation-tab${tab.active ? ' is-active' : ''}" type="button" role="tab" aria-selected="${tab.active}" data-tab-id="${escapeAttr(tab.id)}" title="${escapeAttr(tabLabel(tab, index))}">` +
         (tab.locked ? '<span aria-label="已锁定" title="已锁定">🔒</span>' : '') +
-        `<span class="relation-tab-label">${escapeHtml(tab.label)}</span>` +
+        `<span class="relation-tab-label">${escapeHtml(tabLabel(tab, index, relation.graph.maxNameLength))}</span>` +
         (tabs.length > 1
           ? `<span class="relation-tab-close" data-close-tab="${escapeAttr(tab.id)}" title="关闭此视图">×</span>`
           : '') +
@@ -623,8 +629,6 @@
     if (els.relationTabList.dataset.html !== html) {
       els.relationTabList.innerHTML = html;
       els.relationTabList.dataset.html = html;
-    }
-    if (changed) {
       els.relationTabList.querySelector('.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
     els.newRelationTab.disabled = tabs.length >= 6;
@@ -632,7 +636,7 @@
 
   function renderRelation(relation) {
     renderRelationTabs(relation);
-    els.relationTitle.textContent = relation.rootName;
+    els.relationTitle.textContent = relationName(relation.rootName, relation.graph.maxNameLength);
     els.relationTitle.title = relation.rootName;
     els.relationKindBadge.hidden = false;
     els.relationKindBadge.textContent = relation.rootKindLabel;
@@ -714,6 +718,7 @@
   function openNodeMenu(node, clientX, clientY) {
     menuNodeId = node.id;
     els.nodeMenuTitle.textContent = node.name;
+    els.nodeMenuTitle.title = node.name;
     const items = [];
     const add = (action, label, icon = '') => {
       items.push(`<button class="menu-item" type="button" data-menu-action="${action}" role="menuitem">${icon ? `<span class="menu-icon">${icon}</span>` : ''}<span>${label}</span></button>`);
@@ -787,6 +792,7 @@
     els.nodeMenu.hidden = true;
     menuNodeId = '';
     menuTabId = '';
+    menuTreeId = undefined;
   }
 
   /* ------------------------------------------------------------- syntax */

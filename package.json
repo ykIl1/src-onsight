@@ -749,6 +749,13 @@
           "default": false,
           "description": "在关系节点中显示文件名/行号列。默认关闭，只显示函数或变量名称。"
         },
+        "source-onsight.relationMaxNameLength": {
+          "order": 1,
+          "type": "integer",
+          "default": 64,
+          "minimum": 1,
+          "description": "Relation 中完整显示的符号名字符数上限。超过时显示前 N 个字符和省略号，悬停可查看全名。"
+        },
         "source-onsight.relationLineStyle": {
           "order": 1,
           "type": "string",
@@ -841,7 +848,7 @@
     "vscode:prepublish": "npm run check && npm run compile",
     "test": "python tests/regression.py && node --test \"tests/*.test.cjs\"",
     "test:host": "pwsh -NoProfile -File tests/host.ps1",
-    "package": "vsce package --target win32-x64 --no-dependencies --allow-missing-repository --no-rewrite-relative-links --out source-onsight-win32-x64.vsix",
+    "package": "vsce package --target win32-x64 --no-dependencies --allow-missing-repository --no-rewrite-relative-links",
     "test:updates": "node --test tests/updates.test.cjs"
   },
   "devDependencies": {
