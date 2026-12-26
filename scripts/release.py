@@ -72,7 +72,10 @@ if __name__ == "__main__":
                 json.dumps(package, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
             )
             commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            notes = f"releases/v{package['version']}.md"
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 print(f"tag={tag}", f"commit={commit}", f"artifact={artifact}", sep="\n", file=output)
+                if (ROOT / notes).is_file():
+                    print(f"notes={notes}", file=output)
     else:
         verify(package, ROOT / f"{artifact}.vsix")

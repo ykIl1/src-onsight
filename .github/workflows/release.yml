@@ -28,6 +28,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       commit: ${{ steps.version.outputs.commit }}
       artifact: ${{ steps.version.outputs.artifact }}
+      notes: ${{ steps.version.outputs.notes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,6 +65,7 @@ jobs:
           path: |
             ${{ steps.version.outputs.artifact }}.vsix
             ${{ steps.version.outputs.artifact }}.vsix.sha256
+            ${{ steps.version.outputs.notes }}
           if-no-files-found: error
           compression-level: 0
 
@@ -94,6 +96,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.build.outputs.tag }}
           COMMIT: ${{ needs.build.outputs.commit }}
+          RELEASE_NOTES: ${{ needs.build.outputs.notes }}
         run: |
           set -euo pipefail
           assets=("$ARTIFACT.vsix" "$ARTIFACT.vsix.sha256")
@@ -115,5 +118,10 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" "${assets[@]}" --verify-tag --title "Source Onsight $TAG" --generate-notes
+            notes=(--generate-notes)
+            if [[ -n "$RELEASE_NOTES" ]]; then
+              test -s "$RELEASE_NOTES"
+              notes=(--notes-file "$RELEASE_NOTES")
+            fi
+            gh release create "$TAG" "${assets[@]}" --verify-tag --title "Source Onsight $TAG" "${notes[@]}"
           fi

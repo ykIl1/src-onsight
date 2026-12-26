@@ -4,7 +4,7 @@
 
 ## 安装与使用
 
-Source Onsight 适用于 Windows x64，要求 VS Code 1.90 或以上。打开扩展视图，点击右上角的“…”并选择“从 VSIX 安装”，选中下载的安装包，例如 `source-onsight-win32-x64-0.2.2.vsix`。用 VS Code 打开一个受信任的本地工程文件夹，首次加载时可在“输出 → Source Onsight”查看索引状态。内置的可执行文件随安装包一起提供，使用时无需另装 Rust、Norn 或其他语言服务。
+Source Onsight 适用于 Windows x64，要求 VS Code 1.90 或以上。打开扩展视图，点击右上角的“…”并选择“从 VSIX 安装”，选中下载的安装包，例如 `source-onsight-win32-x64-0.2.3.vsix`。用 VS Code 打开一个受信任的本地工程文件夹，首次加载时可在“输出 → Source Onsight”查看索引状态。内置的可执行文件随安装包一起提供，使用时无需另装 Rust、Norn 或其他语言服务。
 
 **从 0.1.x 迁移到 0.2.0**。扩展 ID 已改为 `source-onsight-local.source-onsight`，旧版无法直接升级。
 
@@ -114,21 +114,22 @@ npm run package
 
 以含有 `package.json` 和 `engine/` 的 Source Onsight 目录作为 GitHub 仓库根目录。将 `.github/workflows/release.yml`、`scripts/release.py`、两个依赖锁文件及源码一起提交。无需提交 `node_modules/`、`bin/`、`dist/` 或 VSIX。发布任务使用仓库自带的 `GITHUB_TOKEN`，需要仓库策略允许写入 Contents。该流程只发布到 GitHub Releases。
 
-- **自动发布**。推送与 `package.json` 版本一致的标签，例如 `v0.2.2`。兼容 `V0.2.2` 和 `0.2.2`。建议统一用小写 `v`，每次升级使用新版本号。
+- **自动发布**。推送与 `package.json` 版本一致的标签，例如 `v0.2.3`。兼容 `V0.2.3` 和 `0.2.3`。建议统一用小写 `v`，每次升级使用新版本号。
 - **手动试构建**。工作流进入默认分支后，在 Actions → Build and Release Source Onsight → Run workflow 中选择分支。默认只构建和测试，可在运行结果的 Artifacts 下载文件。勾选“发布到 GitHub Releases”会为所选提交发布 `v<版本号>`。若从标签运行，则沿用该标签。
+- **发布说明**。在打标签前将本版说明保存为 `releases/v0.2.3.md`（按实际版本号命名）并随源码提交。首次发布会使用该文件作为 Release 正文，缺少对应文件时由 GitHub 自动生成。
 - **重跑**。已有标签指向其他提交时，工作流会停止。同一标签和提交重跑发布时会替换两个同名附件，保留已有发布说明。开启不可变发布的仓库需要发布新版本。
 
-例如，当前版本为 `0.2.2` 且工作流已推送至远端时，可在已提交的版本上执行以下命令。
+例如，当前版本为 `0.2.3` 且工作流已推送至远端时，可在已提交的版本上执行以下命令。
 
 ```powershell
-git tag v0.2.2
-git push origin v0.2.2
+git tag v0.2.3
+git push origin v0.2.3
 ```
 
-构建在 Windows x64 上运行 Rust 测试、编译引擎、运行 CLI 和 LSP 回归测试，并检查 TypeScript 和 VSIX 内容。安装包和校验文件使用 `package.json` 中的数字版本号。上述标签对应的发布文件为 `source-onsight-win32-x64-0.2.2.vsix` 和 `source-onsight-win32-x64-0.2.2.vsix.sha256`。本地打包后可执行 `python scripts/release.py verify` 复核安装包并生成校验文件。下载这两个附件后，在同一目录中按实际版本号运行以下 PowerShell 命令，输出 `True` 表示一致。
+构建在 Windows x64 上运行 Rust 测试、编译引擎、运行 CLI 和 LSP 回归测试，并检查 TypeScript 和 VSIX 内容。安装包和校验文件使用 `package.json` 中的数字版本号。上述标签对应的发布文件为 `source-onsight-win32-x64-0.2.3.vsix` 和 `source-onsight-win32-x64-0.2.3.vsix.sha256`。本地打包后可执行 `python scripts/release.py verify` 复核安装包并生成校验文件。下载这两个附件后，在同一目录中按实际版本号运行以下 PowerShell 命令，输出 `True` 表示一致。
 
 ```powershell
-$vsix = 'source-onsight-win32-x64-0.2.2.vsix'
+$vsix = 'source-onsight-win32-x64-0.2.3.vsix'
 $expected = (Get-Content "$vsix.sha256" -Raw).Split(' ')[0]
 (Get-FileHash $vsix -Algorithm SHA256).Hash -eq $expected
 ```
