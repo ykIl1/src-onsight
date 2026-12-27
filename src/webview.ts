@@ -89,13 +89,14 @@ export function getWebviewHtml(
       <div class="topbar-right">
         <span class="tracking-state" id="tracking-state" title="自动符号跟踪"></span>
         <div class="provider-state" id="provider-state" title="当前符号"></div>
-        <div class="engine-switch" role="group" aria-label="当前引擎">
-          <span class="engine-label" aria-hidden="true">当前引擎</span>
-          <div class="segmented">
-            <button class="seg-button" id="engine-norn" type="button" aria-pressed="true">Norn</button>
-            <button class="seg-button" id="engine-clangd" type="button" aria-pressed="false" disabled>clangd</button>
-          </div>
-        </div>
+        <label class="select-wrap navigation-mode">
+          <span class="option-label">导航</span>
+          <select id="navigation-mode" aria-label="导航模式" disabled>
+            <option value="offline" hidden disabled>仅 Norn（校验暂停）</option>
+            <option value="norn" selected>仅 Norn</option>
+            <option id="verify-clangd" value="clangd" disabled>Norn + clangd 校验</option>
+          </select>
+        </label>
         <button class="tool-button" id="follow-button" type="button" title="跟随编辑器光标" aria-label="跟随编辑器光标" aria-pressed="true">
           <span class="tool-icon" aria-hidden="true">
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2">

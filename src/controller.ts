@@ -1,6 +1,6 @@
 // Source Onsight adaptation of prvlI (MIT). See licenses/prvlI.txt.
 import * as vscode from 'vscode';
-import { engineState } from './clangd';
+import { verificationState } from './clangd';
 import type {
   Arrangement,
   ContextMatchView,
@@ -101,8 +101,9 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   private pendingFocus: 'context' | 'relation' | undefined;
   private debounceTimer: NodeJS.Timeout | undefined;
   private refreshTimer?: NodeJS.Timeout;
-  private engineTimer?: NodeJS.Timeout;
-  private lastEngine?: PanelState['engine'];
+  private verificationTimer?: NodeJS.Timeout;
+  private lastVerification?: PanelState['verification'];
+  private verificationDocument?: vscode.TextDocument;
   private disposed=false;
   private analysisRevision = 0;
   private lastAnalysisKey = '';
@@ -151,6 +152,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     this.tab = new RelationTabState('relation-1', clampDepth(configuration.get<number>('defaultDepth') ?? 1));
     this.relationTabs = [this.tab];
     this.lastEditor = vscode.window.activeTextEditor;
+    this.verificationDocument = this.lastEditor?.document;
 
     this.log = vscode.window.createOutputChannel('Source Onsight');
     this.projectIndex = new ProjectIndex(context, this.log);
@@ -212,10 +214,13 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         },
       }),
       vscode.window.onDidChangeActiveTextEditor((editor) => {
+        // Navigation can retain a previous source file. Configuration must
+        // follow the most recent editor, even when a webview takes focus.
+        if (editor) { this.verificationDocument = editor.document; }
+        this.checkVerification();
         if (editor && this.isSupportedDocument(editor.document)) {
           if (editor !== this.lastEditor) { this.hoverTarget = undefined; }
           this.lastEditor = editor;
-          this.checkEngine();
           this.onEditorMoved();
         }
       }),
@@ -230,11 +235,11 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         // Replacing a qualifier need not move the selection at all.
         if (contentChanges.length && document===this.activeEditor()?.document) { this.onEditorMoved(); }
       }),
-      vscode.workspace.onDidChangeWorkspaceFolders(()=>this.checkEngine()),
-      vscode.extensions.onDidChange(()=>this.checkEngine()),
+      vscode.workspace.onDidChangeWorkspaceFolders(()=>this.checkVerification()),
+      vscode.extensions.onDidChange(()=>this.checkVerification()),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration('clangd.enable') || event.affectsConfiguration('source-onsight.clangd')) {
-          this.checkEngine();
+          this.checkVerification();
         }
         if (!event.affectsConfiguration('source-onsight')) {
           return;
@@ -276,6 +281,10 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       vscode.workspace.onDidCloseTextDocument((document) => {
         this.service.releaseDocument(document);
         if (this.hoverTarget?.document === document) { this.hoverTarget = undefined; }
+        if (this.verificationDocument === document) {
+          this.verificationDocument = undefined;
+          this.checkVerification();
+        }
         if (this.lastEditor?.document === document) {
           this.lastEditor = undefined;
           this.lastAnalysisKey = '';
@@ -1242,17 +1251,15 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       }
       return;
     }
-    if (message.type === 'setEngine') {
-      const {folder,engine}=this.panelEngine();
-      // A delayed click from a floating window must not change another
-      // workspace, or enable a provider that has since stopped.
-      if (folder && message.root===engine.root &&
-          (message.engine==='norn' || (message.engine==='clangd' && engine.available))) {
-        const enabled=message.engine==='clangd';
-        if (enabled!==engine.enabled) {
-          const scope=vscode.workspace.workspaceFile ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Workspace;
-          await vscode.workspace.getConfiguration('source-onsight.clangd',folder.uri).update('enabled',enabled,scope);
-        }
+    if (message.type === 'setVerification') {
+      const {folder,verification}=this.panelVerification();
+      const {enabled,root}=message;
+      // Recheck delayed messages from floating panels. Turning off the
+      // preference must remain possible even after clangd has stopped.
+      if (folder && root===verification.root && typeof enabled==='boolean' &&
+          enabled!==verification.enabled && (!enabled || verification.available)) {
+        const scope=vscode.workspace.workspaceFile ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Workspace;
+        await vscode.workspace.getConfiguration('source-onsight.clangd',folder.uri).update('enabled',enabled,scope);
       }
       this.postState();
       return;
@@ -1883,39 +1890,46 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     if (this.state.performanceLogging) { this.log.appendLine(`[perf] ${stage} ${ms.toFixed(1)}ms`); }
   }
 
-  private panelEngine() {
-    const doc=this.activeEditor()?.document;
-    const document=doc && !doc.isClosed && this.isSupportedDocument(doc) ? doc : undefined;
-    const roots=vscode.workspace.workspaceFolders?.filter(f=>f.uri.scheme==='file');
-    const folder=document ? vscode.workspace.getWorkspaceFolder(document.uri) : roots?.length===1 ? roots[0] : undefined;
-    return {folder,engine:engineState(folder,document)};
+  private panelVerification() {
+    const doc=vscode.window.activeTextEditor?.document ?? this.verificationDocument;
+    const document=doc && !doc.isClosed ? doc : undefined;
+    let folder: vscode.WorkspaceFolder | undefined;
+    if (document) {
+      if (document.uri.scheme==='file') { folder=vscode.workspace.getWorkspaceFolder(document.uri); }
+    } else {
+      const roots=vscode.workspace.workspaceFolders?.filter(f=>f.uri.scheme==='file');
+      if (roots?.length===1) { folder=roots[0]; }
+    }
+    const inScope=!document || this.isSupportedDocument(document);
+    return {folder,verification:verificationState(folder,document,inScope)};
   }
 
-  private checkEngine() {
+  private checkVerification() {
     if (!this.disposed && (this.view?.visible || this.windows.visible) &&
-        JSON.stringify(this.lastEngine)!==JSON.stringify(this.panelEngine().engine)) {
+        JSON.stringify(this.lastVerification)!==JSON.stringify(this.panelVerification().verification)) {
       this.postState();
     }
   }
 
-  private watchEngine() {
+  private watchVerification() {
     // vscode-clangd can replace its client without an extension/config event.
     // Passively check only while a panel is visible. Never activate it here.
-    if (this.engineTimer || this.disposed || !(this.view?.visible || this.windows.visible)) { return; }
-    this.engineTimer=setTimeout(()=>{
-      this.engineTimer=undefined;
-      this.checkEngine();
-      this.watchEngine();
+    if (this.verificationTimer || this.disposed || !(this.view?.visible || this.windows.visible)) { return; }
+    this.verificationTimer=setTimeout(()=>{
+      this.verificationTimer=undefined;
+      this.checkVerification();
+      this.watchVerification();
     },1500);
   }
 
   private postState(startingAnalysis = false): void {
     if (this.disposed) { return; }
-    const previous=this.lastEngine;
-    const engine=this.lastEngine=this.panelEngine().engine;
-    this.state.engine=engine;
-    this.watchEngine();
-    if (previous && previous.root===engine.root && previous.current!==engine.current) {
+    const previous=this.lastVerification;
+    const verification=this.lastVerification=this.panelVerification().verification;
+    this.state.verification=verification;
+    this.watchVerification();
+    if (previous && previous.root===verification.root &&
+        (previous.enabled && previous.available)!==(verification.enabled && verification.available)) {
       this.lastAnalysisKey='';
       this.invalidateViews();
       // A manual query can be the first observer of a newly available
@@ -2036,7 +2050,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
 
   dispose(): void {
     this.disposed=true;
-    clearTimeout(this.engineTimer);
+    clearTimeout(this.verificationTimer);
     this.analyzing?.cancel.cancel();
     this.analysisRevision += 1;
     clearTimeout(this.refreshTimer);

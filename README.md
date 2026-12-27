@@ -77,11 +77,11 @@ Source Onsight 适用于 Windows x64，要求 VS Code 1.90 或以上。打开扩
 
 ## 可选的 clangd 语义校验
 
-**默认选中 Norn，clangd 校验关闭。** 工具栏的“当前引擎”可在 Norn 和 clangd 之间切换。选中 clangd 会为当前工程文件夹启用 `source-onsight.clangd.enabled`，切回 Norn 会关闭它。也可在 Source Onsight 设置中修改同一个选项。
+**Norn 始终负责工程索引，clangd 校验默认关闭。** 在面板工具栏的“导航”下拉框中选择“仅 Norn”或“Norn + clangd 校验”。选择会写入当前工程文件夹的 `source-onsight.clangd.enabled`，也可以在 Source Onsight 设置中修改。
 
-- 使用 clangd 时，请在受信任的工作区中安装并启用[官方 clangd 扩展](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.vscode-clangd)，打开 C/C++ 文件并等待服务就绪。服务不可用或当前文档不受支持时，clangd 按钮置灰，悬停可查看原因。若已开启校验，服务恢复后会自动重新连接。需要持续只用 Norn 时可点击 Norn。
+- 要使用校验，请在受信任的工作区中安装并启用[官方 clangd 扩展](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.vscode-clangd)，打开 C/C++ 文件并等待服务就绪。服务不可用或当前文档不受支持时，校验选项置灰，悬停可查看原因。若此前已启用校验，下拉框显示“仅 Norn（校验暂停）”。服务恢复后自动继续校验，选择“仅 Norn”可关闭它。
 - Source Onsight 通过[官方扩展接口](https://github.com/clangd/vscode-clangd/blob/master/api/README.md)共享语言服务。编译参数、索引和未保存文档的同步由官方扩展管理。Source Onsight 无需配置可执行文件路径，不会另起或关闭 clangd 进程。旧版的路径设置已移除。
-- 选中 clangd 后，Norn 继续负责工程索引、搜索、关系图、汇编和条件分支浏览。Source Onsight 会用 clangd 校验打开的 C/C++ 文档的定义跳转和光标跟随结果，优先显示双方确认的定义和引用。若服务暂时不可用，保留 Norn 的导航结果。
+- 开启后，clangd 对已打开的 C/C++ 文档辅助校验光标处的定义和跳转候选。标准引用查询会把双方都找到的位置排在前面。若 Norn 没有找到候选，当前不会追加 clangd 的独有结果。工程搜索、文件符号、关系树中的引用与调用、汇编和条件分支浏览仍由 Norn 提供。
 - 开启校验时，Source Onsight 只在双方返回的重命名文件、范围和替换文本完全一致时提供编辑。服务不可用、校验期间文档发生变化或结果不一致时，停止该次编辑。详情可查看输出面板的 Source Onsight 通道。其他扩展独立提供的导航和重命名由各自处理。
 
 ## 索引与边界
@@ -121,7 +121,7 @@ npm run package
 
 `npm run engine` 构建 Rust 后端并生成依赖许可清单。`npm test` 使用临时样例目录验证 CLI 与 LSP。宿主测试也使用独立的用户数据目录和扩展目录。可运行 `pwsh -File tests/host.ps1 -CodePath "D:\tools\VSCode\Code.exe"` 指定便携版本。调试时可在源码目录按 F5 启动扩展开发宿主。
 
-默认宿主测试覆盖未安装官方扩展的情形。验证共享服务时，指定已有的官方扩展目录，在隔离的 VS Code 用户配置中运行以下命令。测试用的 `-ClangdPath` 只传给官方扩展，若 `clangd.exe` 在 PATH 中可省略。测试覆盖面板切换、未保存编辑、重命名预览、停服和重启恢复。
+默认宿主测试覆盖未安装官方扩展的情形。验证共享服务时，指定已有的官方扩展目录，在隔离的 VS Code 用户配置中运行以下命令。测试用的 `-ClangdPath` 只传给官方扩展，若 `clangd.exe` 在 PATH 中可省略。测试覆盖校验开关、未保存编辑、重命名预览、停服和重启恢复。
 
 ```powershell
 pwsh -File tests/host.ps1 -ClangdExtensionPath "C:\path\to\llvm-vs-code-extensions.vscode-clangd-0.6.0" -ClangdPath "C:\LLVM\bin\clangd.exe"

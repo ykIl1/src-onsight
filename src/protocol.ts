@@ -188,16 +188,17 @@ export interface RelationView {
 export type PanelStatus = 'empty' | 'loading' | 'ready' | 'error';
 export type TrackingMode = 'symbol' | 'enclosing' | 'off';
 
-export interface EngineState {
+// Norn always owns the project index. A saved opt-in can outlive the
+// shared service, or be inactive for the document currently in focus.
+export interface VerificationState {
   root?: string;
-  current: 'norn' | 'clangd';
   enabled: boolean;
   available: boolean;
   reason?: string;
 }
 
 export interface PanelState {
-  engine?: EngineState;
+  verification?: VerificationState;
   performanceLogging?: boolean;
   indexStatus?: import('./indexCoverage').IndexStatus;
   shortcuts?: import('./shortcuts').ShortcutLabels;
@@ -355,7 +356,7 @@ export interface ReadyMessage {
 }
 
 export type WebviewMessage =
-  | { type: 'setEngine'; engine: EngineState['current']; root?: string }
+  | { type: 'setVerification'; enabled: boolean; root?: string }
   | { type: 'renderTiming'; stage: 'context' | 'relation'; ms: number; rows: number }
   | { type: 'setPaneVisible'; pane: Pane; visible: boolean }
   | { type: 'arrange'; arrangement: Arrangement }

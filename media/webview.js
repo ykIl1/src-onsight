@@ -11,8 +11,8 @@
     loadingBar: $('loading-bar'),
     providerState: $('provider-state'),
     trackingState: $('tracking-state'),
-    engineNorn: $('engine-norn'),
-    engineClangd: $('engine-clangd'),
+    navigationMode: $('navigation-mode'),
+    verifyClangd: $('verify-clangd'),
     followButton: $('follow-button'),
     indexButton: $('index-button'),
     settingsButton: $('settings-button'),
@@ -216,21 +216,27 @@
     els.indexButton.disabled = busy;
   }
 
-  function renderEngine(engine) {
-    const available = Boolean(engine?.available && engine.root);
-    const shared = available && engine.current === 'clangd';
-    els.engineNorn.setAttribute('aria-pressed', String(!shared));
-    els.engineClangd.setAttribute('aria-pressed', String(shared));
-    els.engineNorn.title = engine?.enabled ? '只使用 Norn，关闭此工程的 clangd 校验' : '当前使用 Norn 索引和导航';
-    els.engineClangd.disabled = !available;
-    els.engineClangd.title = available
-      ? (shared ? '当前使用 Norn 索引和共享 clangd 语义校验' : '保留 Norn 索引，启用共享 clangd 语义校验')
-      : engine?.reason || '未检测到可用的共享 clangd 服务';
+  function renderVerification(verification) {
+    const available = Boolean(verification?.available && verification.root);
+    const mode = els.navigationMode;
+    mode.disabled = !verification?.root;
+    els.verifyClangd.disabled = !available;
+    // Keep "仅 Norn" selectable so users can opt out during an outage.
+    // The offline summary is never offered as a third preference.
+    const value = !verification?.enabled ? 'norn' : available ? 'clangd' : 'offline';
+    if (mode.value !== value) { mode.value = value; }
+    mode.title = [
+      'Norn 始终负责工程索引和关系树。',
+      available ? `${verification.enabled ? '已启用' : '可启用'}共享 clangd 服务，校验 C/C++ 定义、标准引用查询和重命名。`
+        : verification?.reason || '未检测到可用的共享 clangd 服务。',
+      value === 'offline' && '当前仅使用 Norn。选择“仅 Norn”可关闭自动恢复校验。',
+    ].filter(Boolean).join('\n');
+    mode.setAttribute('aria-description', mode.title);
   }
 
   function render() {
     renderIndex(state.indexStatus);
-    renderEngine(state.engine);
+    renderVerification(state.verification);
     const display = renderPanes();
     const data = display === 'context' ? Boolean(state.context)
       : display === 'relation' ? Boolean(state.relation) : hasData();
@@ -1185,17 +1191,15 @@
     }
   }
 
-  // The host owns the workspace setting and publishes the actual active
-  // engine after a switch. Never flip the indicator optimistically.
-  els.engineNorn.addEventListener('click', () => {
-    if (state.engine?.enabled && state.engine.root) {
-      post({ type: 'setEngine', engine: 'norn', root: state.engine.root });
-    }
-  });
-  els.engineClangd.addEventListener('click', () => {
-    if (!els.engineClangd.disabled && state.engine?.current !== 'clangd') {
-      post({ type: 'setEngine', engine: 'clangd', root: state.engine.root });
-    }
+  els.navigationMode.addEventListener('change', () => {
+    const { verification } = state;
+    const value = els.navigationMode.value;
+    // Wait for confirmation from the host before showing a changed setting.
+    renderVerification(verification);
+    if (!verification?.root || (value !== 'norn' && value !== 'clangd')) { return; }
+    const enabled = value === 'clangd';
+    if (enabled === verification.enabled || (enabled && !verification.available)) { return; }
+    post({ type: 'setVerification', enabled, root: verification.root });
   });
   els.indexButton.addEventListener('click', () => post({ type: 'rebuildIndex' }));
   els.settingsButton.addEventListener('click', () => post({ type: 'openSettings' }));

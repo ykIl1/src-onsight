@@ -817,36 +817,6 @@ body:not([data-display="none"]) #detached-note {
   background: var(--si-accent-soft);
 }
 
-.engine-switch {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-  color: var(--si-muted);
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-.engine-switch .seg-button {
-  height: 23px;
-  min-width: 48px;
-  padding: 0 7px;
-  font-size: 12px;
-}
-
-.engine-switch [aria-pressed="true"] {
-  font-weight: 600;
-  color: var(--vscode-button-foreground, white);
-  background: var(--vscode-button-background, #0e639c);
-}
-
-.engine-switch :disabled {
-  cursor: not-allowed;
-  color: var(--vscode-disabledForeground, color-mix(in srgb, var(--si-fg) 46%, transparent));
-  background: transparent;
-  opacity: 1;
-}
-
 .type-name {
   overflow: hidden;
   color: var(--si-muted);
@@ -892,6 +862,28 @@ body:not([data-display="none"]) #detached-note {
   font-family: inherit;
   font-size: 12px;
   outline: none;
+}
+
+.navigation-mode {
+  flex: none;
+  white-space: nowrap;
+}
+
+.navigation-mode select {
+  field-sizing: content;
+  min-width: 7em;
+  height: 24px;
+  padding-inline: 5px 2px;
+  border-color: var(--vscode-dropdown-border, var(--si-line));
+  color: var(--vscode-dropdown-foreground, var(--si-fg));
+}
+
+.navigation-mode select:focus-visible {
+  outline: 1px solid var(--si-accent);
+}
+
+.navigation-mode option:disabled {
+  color: var(--vscode-disabledForeground, GrayText);
 }
 
 .depth-control {
@@ -2207,13 +2199,13 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 }
 
 @media (max-width: 1220px) {
-  .engine-label,
   .symbol-nav kbd {
     display: none;
   }
 }
 
-@media (max-width: 980px) {
+@media (max-width: 1024px) {
+  .navigation-mode .option-label,
   .symbol-nav span {
     display: none;
   }
@@ -2262,9 +2254,9 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 }
 
 @media (max-width: 350px) {
-  .engine-switch .seg-button {
-    min-width: 42px;
-    padding-inline: 4px;
+  .navigation-mode select {
+    padding-inline: 1px;
+    font-size: 11px;
   }
 
   .symbol-nav {
@@ -2311,7 +2303,7 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   }
 }
 
-/* Keep the engine selector and the overflow trigger visible in sidebars. */
+/* Keep the navigation selector and the overflow trigger visible in sidebars. */
 @media (max-width: 470px) {
   .topbar {
     flex-wrap: wrap;
@@ -2326,10 +2318,28 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   }
 }
 
-@media (max-width: 310px) {
-  #toolbar-extras:popover-open {
-    top: 62px;
-    max-height: calc(100vh - 66px);
+@media (max-width: 320px) {
+  .pane-switches .tool-button {
+    padding-inline: 1px;
+    font-size: 11px;
+  }
+
+  .topbar-right {
+    display: contents;
+  }
+
+  .navigation-mode {
+    order: 1;
+    flex-basis: 100%;
+    justify-content: center;
+  }
+
+  .navigation-mode .option-label {
+    display: inline;
+  }
+
+  .symbol-nav {
+    order: 2;
   }
 }
 

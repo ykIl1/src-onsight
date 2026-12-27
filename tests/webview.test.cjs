@@ -380,52 +380,86 @@ test('overlapping and independent floating windows advertise and perform the rig
   }
 });
 
-test('engine switch follows its root, gates unavailable clangd and waits for host confirmation in every layout',()=>{
+test('navigation dropdown gates shared verification and waits for host confirmation in every layout',()=>{
   for (const mode of [undefined,'both','context','relation']) {
-    const p=page(mode), norn=p.node('engine-norn'), clangd=p.node('engine-clangd');
-    assert.match(p.html,/aria-label="当前引擎"/);
-    assert(p.html.indexOf('id="engine-clangd"') < p.html.indexOf('id="toolbar-extras"'));
-    assert.match(p.html,/<button [^>]*id="engine-clangd"[^>]*disabled[^>]*>clangd<\/button>/);
-    const send=engine=>p.receive({type:'state',display:mode,state:{engine}});
-    const selected=shared=>{
-      assert.equal(norn['aria-pressed'],String(!shared));
-      assert.equal(clangd['aria-pressed'],String(shared));
-    };
-    const root='file:///first', second='file:///second', reason='官方 clangd 服务未就绪';
-    const active={root,current:'norn',enabled:false,available:true};
-    selected(false);
+    const p=page(mode), select=p.node('navigation-mode'), clangd=p.node('verify-clangd');
+    assert.match(p.html,/<select id="navigation-mode" aria-label="导航模式" disabled>/);
+    assert(p.html.indexOf('id="navigation-mode"') < p.html.indexOf('id="toolbar-extras"'));
+    assert.match(p.html,/<option value="norn" selected>仅 Norn<\/option>/);
+    assert.match(p.html,/<option [^>]*id="verify-clangd"[^>]*disabled>Norn \+ clangd 校验<\/option>/);
+    assert.match(p.html,/<option value="offline" hidden disabled>仅 Norn（校验暂停）<\/option>/);
+    const send=verification=>p.receive({type:'state',display:mode,state:{verification}});
+    const choose=value=>{select.value=value; select.change();};
+    const root='file:///first', reason='官方 clangd 服务未就绪';
+    const ready={root,enabled:false,available:true};
+    assert.equal(select.disabled,true);
+    assert.equal(select.value,'norn');
     assert.equal(clangd.disabled,true);
-    clangd.click();
-    norn.click();
+    choose('clangd');
     assert.equal(p.sent.length,0);
     for (const compact of [true,false]) {
       p.media.matches=compact;
       p.media.change();
-      send({...active,available:false,reason});
-      selected(false);
+      send({...ready,available:false,reason});
+      assert.equal(select.value,'norn');
       assert.equal(clangd.disabled,true);
-      assert.equal(clangd.title,reason);
-      clangd.click();
+      assert(select.title.includes(reason));
+      assert.equal(select['aria-description'],select.title);
+      choose('clangd');
+      assert.equal(select.value,'norn');
       assert.equal(p.sent.length,0);
-      send(active);
+      send(ready);
+      assert.equal(select.disabled,false);
       assert.equal(clangd.disabled,false);
-      assert.match(clangd.title,/Norn.*clangd/);
-      clangd.click();
-      selected(false);
-      assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setEngine',engine:'clangd',root}]);
-      send({...active,enabled:true,current:'clangd'});
-      selected(true);
-      clangd.click();
-      norn.click();
-      assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setEngine',engine:'norn',root}]);
-      send({...active,root:second,enabled:true,available:false,reason});
-      selected(false);
-      assert.equal(clangd.disabled,true);
-      clangd.click();
-      norn.click();
-      assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setEngine',engine:'norn',root:second}]);
+      assert.match(select.title,/Norn 始终负责工程索引和关系树/);
+      assert.match(select.title,/可启用共享 clangd.*标准引用查询/);
+      assert(!select.title.includes(reason));
+      choose('norn');
+      choose('clangd');
+      assert.equal(select.value,'norn');
+      assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setVerification',enabled:true,root}]);
+      send({...ready,enabled:true});
+      assert.equal(select.value,'clangd');
+      assert.match(select.title,/已启用共享 clangd/);
+      choose('clangd');
+      choose('norn');
+      assert.equal(select.value,'clangd');
+      assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setVerification',enabled:false,root}]);
     }
   }
+});
+
+test('navigation can disable a paused verification preference and follow recovery or workspace changes',()=>{
+  const p=page(), select=p.node('navigation-mode'), clangd=p.node('verify-clangd');
+  const root='file:///new';
+  const send=verification=>p.receive({type:'state',state:{verification}});
+  const offline={root,enabled:true,available:false,reason:'共享服务暂不可用'};
+  send({...offline,root:'file:///previous',available:true});
+  send(offline);
+  assert.equal(select.disabled,false);
+  assert.equal(select.value,'offline');
+  assert.equal(clangd.disabled,true);
+  assert(select.title.includes(offline.reason));
+  assert.match(select.title,/选择“仅 Norn”/);
+  for(const value of ['clangd','offline','unknown']) {
+    select.value=value;
+    select.change();
+    assert.equal(select.value,'offline');
+  }
+  assert.equal(p.sent.length,0);
+  select.value='norn';
+  select.change();
+  assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setVerification',enabled:false,root}]);
+  send({...offline,enabled:false});
+  assert.equal(select.value,'norn');
+  send(offline);
+  send({root,enabled:true,available:true});
+  assert.equal(select.value,'clangd');
+  assert.equal(clangd.disabled,false);
+  send({enabled:false,available:true});
+  assert.equal(select.value,'norn');
+  assert(select.disabled && clangd.disabled);
+  assert.equal(p.sent.length,0);
 });
 
 test('narrow layout moves the same controls into More and restores them on resize',()=>{

@@ -13,7 +13,7 @@ async function until(f) {
     if(f(data)) return data;
     await wait(100);
   }
-  throw Error('View timed out '+ JSON.stringify({debug:data?.debug,engine:data?.state.engine,err:data?.state.error,notice:data?.state.notice,status:data?.state.status,mode:data?.state.relation?.mode}));
+  throw Error('View timed out '+ JSON.stringify({debug:data?.debug,verification:data?.state.verification,err:data?.state.error,notice:data?.state.notice,status:data?.state.status,mode:data?.state.relation?.mode}));
 }
 async function show(file,line,col) {
   const uri=v.Uri.joinPath(v.workspace.workspaceFolders[0].uri,file);
@@ -144,25 +144,24 @@ async function testClangd(){
   const client=()=>api?.getApi(1).languageClient;
   await cmd('focusContext');
   const root=v.workspace.getWorkspaceFolder(editor.document.uri).uri.toString();
-  const ready=(await until(d=>d.webviewReady && d.state.engine?.root===root &&
-    d.state.engine.available===sharing)).state.engine;
-  assert.equal(ready.current,'norn');
+  const ready=(await until(d=>d.webviewReady && d.state.verification?.root===root &&
+    d.state.verification.available===sharing)).state.verification;
   assert.equal(ready.enabled,false);
   const initial=client();
   if (sharing) { assert(initial?.isRunning(),'Official clangd client did not start'); }
   try {
-    await cmd('__setEngine','clangd',root+'/stale');
+    await cmd('__setVerification',true,root+'/stale');
     assert.equal((await status()).enabled,false,'stale root changed configuration');
-    await cmd('__setEngine','clangd',root);
+    await cmd('__setVerification',true,root);
     if (sharing) {
-      await until(d=>d.state.engine?.current==='clangd');
+      await until(d=>d.state.verification?.enabled && d.state.verification.available);
       assert.equal(v.workspace.getConfiguration('source-onsight.clangd',editor.document.uri).get('enabled'),true);
     } else {
       assert.equal((await status()).enabled,false,'unavailable service enabled by stale click');
       assert(ready.reason);
       // A user can still opt in via settings when the extension is absent.
       await config.update('enabled',true,v.ConfigurationTarget.Workspace);
-      await until(d=>d.state.engine?.enabled && !d.state.engine.available && d.state.engine.current==='norn');
+      await until(d=>d.state.verification?.enabled && !d.state.verification.available);
     }
     const before=await status();
     assert(before.enabled);
@@ -172,9 +171,9 @@ async function testClangd(){
       assert.equal(await ask('textDocument/rename',{newName:'renamed_leaf'}),null);
       const unavailable=await status();
       assert(unavailable.failed && !unavailable.checked);
-      await cmd('__setEngine','norn',root);
+      await cmd('__setVerification',false,root);
       assert.equal((await status()).enabled,false);
-      log('Unavailable button blocked, Norn navigation and guarded rename OK');
+      log('Unavailable option blocked, Norn navigation and guarded rename OK');
       return;
     }
     const resolved=await ask('source-onsight/resolve');
@@ -198,15 +197,15 @@ async function testClangd(){
     // A restart by the owner invalidates its old LanguageClient. The next
     // request should discover the new one without toggling Source Onsight.
     await v.commands.executeCommand('clangd.shutdown');
-    await until(d=>d.state.engine?.current==='norn' && d.state.engine.enabled && !d.state.engine.available);
+    await until(d=>d.state.verification?.enabled && !d.state.verification.available);
     assert.equal((await ask('source-onsight/resolve'))[0]?.clangd,undefined);
     await v.commands.executeCommand('clangd.restart');
-    await until(d=>d.state.engine?.current==='clangd' && d.state.engine.available);
+    await until(d=>d.state.verification?.enabled && d.state.verification.available);
     const replacement=client();
     assert(replacement && replacement!==initial && replacement.isRunning());
     assert.equal((await ask('source-onsight/resolve'))[0]?.clangd,'confirmed');
-    await cmd('__setEngine','norn',root);
-    await until(d=>d.state.engine?.current==='norn' && !d.state.engine.enabled && d.state.engine.available);
+    await cmd('__setVerification',false,root);
+    await until(d=>d.state.verification && !d.state.verification.enabled && d.state.verification.available);
     assert.equal((await status()).enabled,false);
     assert.equal((await ask('source-onsight/resolve'))[0]?.clangd,undefined);
     assert.equal(client(),replacement);

@@ -3,7 +3,7 @@
 import * as vscode from 'vscode';
 import type { BaseLanguageClient, Range, TextEdit, WorkspaceEdit } from 'vscode-languageclient/node';
 import type { Entry, Location } from './projectIndex';
-import type { EngineState } from './protocol';
+import type { VerificationState } from './protocol';
 
 type Params = {
   textDocument:{uri:string}; position:{line:number;character:number}; enclosing?:boolean;
@@ -104,16 +104,17 @@ function runningClient(extension:vscode.Extension<ClangdExtension>, target?:vsco
 }
 
 // Reading toolbar state never activates another extension or starts a server.
-export function engineState(folder?:vscode.WorkspaceFolder, doc?:vscode.TextDocument):EngineState {
+export function verificationState(folder?:vscode.WorkspaceFolder, doc?:vscode.TextDocument, inScope=true):VerificationState {
   const root=folder?.uri.toString();
   const enabled=!!folder && optedIn(folder.uri);
   try {
-    if (!folder) { throw new Error('请先打开本地工程文件夹。'); }
+    if (!folder) { throw new Error('请打开本地工程中的 C/C++ 文件。'); }
+    if (!inScope) { throw new Error('当前文档不在 Norn 的源码索引范围内。'); }
     if (doc && isAssembly(doc.uri)) { throw new Error('汇编文件使用 Norn。'); }
     runningClient(officialExtension(doc?.uri??folder.uri),doc);
-    return {root,enabled,current:enabled?'clangd':'norn',available:true};
+    return {root,enabled,available:true};
   } catch (error) {
-    return {root,enabled,current:'norn',available:false,reason:error instanceof Error ? error.message : String(error)};
+    return {root,enabled,available:false,reason:error instanceof Error ? error.message : String(error)};
   }
 }
 

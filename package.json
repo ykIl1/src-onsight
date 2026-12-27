@@ -574,7 +574,7 @@
           "type": "boolean",
           "scope": "resource",
           "default": false,
-          "markdownDescription": "在受信任的工作区复用[官方 clangd 扩展](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.vscode-clangd)校验 C/C++ 定义、引用和重命名。无需配置路径。服务不可用时保留 Norn 导航，停止需要校验的重命名。"
+          "markdownDescription": "启用 C/C++ 语义校验，默认关闭。Norn 始终负责索引和关系树。在受信任的工作区复用[官方 clangd 扩展](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.vscode-clangd)核对定义、标准引用查询和重命名。服务不可用时保留 Norn 导航，暂停需要校验的重命名。"
         },
         "source-onsight.index.excludeDirectories": {
           "order": 2,

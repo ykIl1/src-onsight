@@ -123,11 +123,11 @@ function shared(options={}) {
     languages:{match:(filters,d)=>filters.some(f=>f.language===d.languageId)?10:0},
   };
   const childProcess={spawn:track('spawn')};
-  const {ClangdVerifier,engineState}=load('clangd',localApi,{...lib,'node:child_process':childProcess,child_process:childProcess});
+  const {ClangdVerifier,verificationState}=load('clangd',localApi,{...lib,'node:child_process':childProcess,child_process:childProcess});
   const folder={uri:parse('file:///src')};
   const verifier=new ClangdVerifier(folder,{appendLine:m=>state.messages.push(m)},u=>u.fsPath.startsWith('/src/'));
   const rename=(native=async()=>edit)=>verifier.verify('textDocument/rename',{...params,newName:'renamed'},native);
-  return {verifier,state,doc,docs:workspace.textDocuments,rename,extension,client,engineState,folder};
+  return {verifier,state,doc,docs:workspace.textDocuments,rename,extension,client,verificationState,folder};
 }
 
 test('one opt-in switch, no executable path, no activation when disabled or untrusted',async()=>{
@@ -143,23 +143,87 @@ test('one opt-in switch, no executable path, no activation when disabled or untr
   }
 });
 
-test('an engine transition preserves manual queries even when automatic tracking is off',async()=>{
+test('the navigation selector only updates the active folder and allows opt-out while offline',async()=>{
+  const writes=[];
+  const workspace={
+    workspaceFile:parse('file:///src.code-workspace'),
+    getConfiguration:(section,uri)=>({update:(key,value,scope)=>writes.push([section,uri,key,value,scope])}),
+  };
+  const {SourceOnsightController}=load('controller',{workspace,ConfigurationTarget:{Workspace:2,WorkspaceFolder:3}});
+  const c=Object.create(SourceOnsightController.prototype);
+  const folder={uri:parse('file:///src')};
+  const root=folder.uri.toString();
+  const verification={root,enabled:false,available:true};
+  c.panelVerification=()=>({folder,verification});
+  c.postState=()=>{};
+  const send=(enabled,target=root)=>c.onWebviewMessage({type:'setVerification',enabled,root:target});
+  await send(true,root+'/old');
+  await send('false');
+  await send(false);
+  verification.available=false;
+  await send(true);
+  assert.deepEqual(writes,[]);
+  verification.available=true;
+  await send(true);
+  verification.enabled=true;
+  verification.available=false;
+  await send(false);
+  assert.deepEqual(writes,[
+    ['source-onsight.clangd',folder.uri,'enabled',true,3],
+    ['source-onsight.clangd',folder.uri,'enabled',false,3],
+  ]);
+});
+
+test('a non-source or excluded document never redirects the dropdown to a previous source root',async()=>{
+  const {verificationState,folder,doc,extension}=shared({enabled:false});
+  extension.isActive=true;
+  const second={uri:parse('file:///second')};
+  const window={activeTextEditor:{document:doc}};
+  const workspace={
+    workspaceFolders:[folder,second],
+    getWorkspaceFolder:uri=>uri===doc.uri ? folder : second,
+    getConfiguration(){throw Error('unexpected configuration write');},
+  };
+  const {SourceOnsightController}=load('controller',{window,workspace},{'./clangd':{verificationState}});
+  const c=Object.create(SourceOnsightController.prototype);
+  c.lastEditor=window.activeTextEditor;
+  c.isSupportedDocument=d=>d===doc;
+  c.postState=()=>{};
+  const stale=c.panelVerification().verification;
+  assert.equal(stale.available,true);
+  assert.equal(stale.root,folder.uri.toString());
+  for (const name of ['README.md','excluded.cpp']) {
+    const document={uri:parse('file:///second/'+name),languageId:name.endsWith('.cpp')?'cpp':'markdown'};
+    c.verificationDocument=document;
+    for (const editor of [{document},undefined]) {
+      window.activeTextEditor=editor;
+      const current=c.panelVerification().verification;
+      assert.equal(current.root,second.uri.toString());
+      assert.equal(current.available,false);
+      assert.match(current.reason,/索引范围/);
+      await c.onWebviewMessage({type:'setVerification',enabled:true,root:stale.root});
+      await c.onWebviewMessage({type:'setVerification',enabled:true,root:current.root});
+    }
+  }
+});
+
+test('a verification transition preserves manual queries even when automatic tracking is off',async()=>{
   const {SourceOnsightController}=load('controller',{
     workspace:{getConfiguration:()=>({get:()=>false})},CancellationTokenSource,
   },{'./relationBuilder':{availableModesFor:()=>[],defaultModeFor:()=>'references'}});
   for (const timing of ['before','during']) {
     const c=Object.create(SourceOnsightController.prototype);
     const editor={document:{uri:parse(uri)}};
-    const prior={root:'file:///src',current:'norn',available:false,enabled:true};
-    const online={...prior,current:'clangd',available:true};
+    const prior={root:'file:///src',available:false,enabled:true};
+    const online={...prior,available:true};
     let mode=timing==='before'?online:prior;
     const calls=[];
     Object.assign(c,{
       followCursor:false,trackingMode:'off',analysisRevision:0,panes:{context:true,relation:false},
-      state:{},tab:{},lastEngine:prior,windows:{showState(){}},shortcuts:{},
+      state:{},tab:{},lastVerification:prior,windows:{showState(){}},shortcuts:{},
       projectIndex:{snapshot:()=>({root:prior.root})},activeEditor:()=>editor,isSupportedDocument:()=>true,
-      selectionKey:()=>uri,panelEngine:()=>({engine:mode}),panelStateFields:()=>({}),
-      watchEngine(){},invalidateViews(){},scheduleRefresh(){},updateStatusBar(){},resetContextHistory(){},
+      selectionKey:()=>uri,panelVerification:()=>({verification:mode}),panelStateFields:()=>({}),
+      watchVerification(){},invalidateViews(){},scheduleRefresh(){},updateStatusBar(){},resetContextHistory(){},
       service:{
         async resolveEditorSymbol(_editor,_tracking,manual,stale){
           calls.push([manual,stale()]);
@@ -175,54 +239,52 @@ test('an engine transition preserves manual queries even when automatic tracking
     assert.deepEqual(calls,timing==='before'?[[true,false]]:[[true,false],[true,false]]);
     assert.equal(c.state.status,'ready');
     assert.equal(c.contextState.symbol.key,'leaf');
-    assert.equal(c.state.engine.current,'clangd');
+    assert.deepEqual(c.state.verification,online);
   }
 });
 
-test('engine status is passive and observes the current service after restart',()=>{
-  const {engineState,folder,doc,extension,state,client}=shared({enabled:false});
-  const read=()=>engineState(folder,doc);
-  assert.equal(engineState(undefined).current,'norn');
-  assert.equal(read().current,'norn');
-  assert.equal(read().enabled,false);
-  assert.equal(read().available,false);
+test('the saved preference and passive service availability are independent across restarts',()=>{
+  const {verificationState,folder,doc,extension,state,client}=shared({enabled:false});
+  const read=()=>verificationState(folder,doc);
+  const status=()=>{const {enabled,available}=read(); return {enabled,available};};
+  assert.equal(verificationState(undefined).enabled,false);
+  assert.equal(verificationState(undefined).available,false);
+  assert.deepEqual(status(),{enabled:false,available:false});
   state.enabled=true;
-  assert.equal(read().available,false);
+  assert.deepEqual(status(),{enabled:true,available:false});
   assert.equal(state.activations,0);
   state.enabled=false;
   extension.isActive=true;
-  assert.equal(read().current,'norn');
-  assert.equal(read().available,true);
+  assert.deepEqual(status(),{enabled:false,available:true});
   state.enabled=true;
   assert.equal(read().root,folder.uri.toString());
-  assert.equal(read().current,'clangd');
+  assert.deepEqual(status(),{enabled:true,available:true});
   state.client=undefined;
-  assert.equal(read().available,false);
+  assert.deepEqual(status(),{enabled:true,available:false});
   state.client={...client};
-  assert.equal(read().current,'clangd');
+  assert.deepEqual(status(),{enabled:true,available:true});
   assert.equal(state.activations,0);
   assert.deepEqual(state.requests,[]);
   assert.deepEqual(state.sideEffects,[]);
   state.enabled='false';
   assert.equal(read().enabled,false);
-  assert.equal(read().current,'norn');
   const untrusted=shared({trusted:false});
   untrusted.extension.isActive=true;
-  const locked=untrusted.engineState(untrusted.folder,untrusted.doc);
+  const locked=untrusted.verificationState(untrusted.folder,untrusted.doc);
   assert.equal(locked.available,false);
-  assert.equal(locked.current,'norn');
+  assert.match(locked.reason,/信任/);
 });
 
 test('assembly stays on Norn even when VS Code associates it with C++',async()=>{
-  const {engineState,folder,doc,extension,state,verifier}=shared();
+  const {verificationState,folder,doc,extension,state,verifier}=shared();
   extension.isActive=true;
   for (const name of ['startup.S','entry.asm']) {
     doc.uri=parse('file:///src/'+name);
     doc.fileName=name;
-    const engine=engineState(folder,doc);
-    assert.equal(engine.current,'norn');
-    assert.equal(engine.available,false);
-    assert.match(engine.reason,/汇编/);
+    const status=verificationState(folder,doc);
+    assert.equal(status.enabled,true);
+    assert.equal(status.available,false);
+    assert.match(status.reason,/汇编/);
     const native=[location(1,'start')];
     const query={...params,textDocument:{uri:doc.uri.toString()}};
     assert.equal(await verifier.verify('textDocument/definition',query,async()=>native),native);
@@ -258,6 +320,24 @@ test('shared clangd verifies panel and editor results without syncing or owning 
   state.enabled=false;
   verifier.configure();
   assert.deepEqual(state.sideEffects,[]);
+});
+
+test('verification leaves empty lookups, enclosing symbols and relation batches to Norn',async()=>{
+  const {state,verifier}=shared({request:async()=>[location(5,'compiler-only')]});
+  const rows=[location(1,'native')];
+  for (const [method,query,native] of [
+    ['source-onsight/resolve',params,[]],
+    ['source-onsight/resolve',{...params,enclosing:true},rows],
+    ['textDocument/references',params,[]],
+    ['si/relation',params,rows],
+    ['source-onsight/related',{...params,mode:'references'},rows],
+    ['source-onsight/relatedBatch',{requests:[params]},[rows]],
+    ['source-onsight/relationBatch',{requests:[params]},[rows]],
+  ]) {
+    assert.equal(await verifier.verify(method,query,async()=>native),native);
+  }
+  assert.equal(state.activations,0);
+  assert.deepEqual(state.requests,[]);
 });
 
 test('a delayed panel query cannot certify a definition after a header changes',async()=>{
@@ -321,9 +401,9 @@ test('unavailable shared service preserves navigation, blocks verified edits and
     const s=shared();
     s.extension.isActive=true;
     unavailable(s);
-    const status=s.engineState(s.folder,s.doc);
+    const status=s.verificationState(s.folder,s.doc);
     assert.equal(status.available,false);
-    assert.equal(status.current,'norn');
+    assert.equal(status.enabled,true);
     assert(status.reason);
     assert.equal(s.state.activations,0);
     assert.deepEqual(await s.verifier.verify('textDocument/definition',params,async()=>hits),hits);
