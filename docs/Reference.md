@@ -99,7 +99,7 @@
 
 - 重命名前建议保存改动并等待索引完成。重命名只处理当前配置的活动代码。文档与索引不一致、同名成员或重载无法区分、存在未解析的可能引用时，命令会停止。命名空间、构造函数、无法配对的静态数据成员及无法验证全部限定名的类型暂不支持。切换编译配置后请核对其他条件分支。
 
-- `.source-onsight/cache` 保存增量索引，`.source-onsight/config.json` 保存目录范围与条件编译配置。本版更新了缓存格式，首次打开旧工程时会自动重建。旧的 `.norn` 和 `.si` 目录会保留。建议在工程的版本控制中忽略缓存。目录规则使用相对于根目录的路径，匹配时更具体的规则优先。
+- `.source-onsight/cache` 保存增量索引，`.source-onsight/config.json` 保存目录范围与条件编译配置。首次打开缓存格式不兼容的旧工程时，插件会自动重建索引。旧的 `.norn` 和 `.si` 目录会保留。建议在工程的版本控制中忽略缓存。目录规则使用相对于根目录的路径，匹配时更具体的规则优先。
 - 每个工作区文件夹独立分析。工程中有互相调用的多个子目录时，请打开它们的共同根目录。日常编辑约 400 毫秒后更新内存索引，跳转和关系查询可提前触发更新。后台更新期间，无关文件中的跳转可读取上一版快照。涉及改动的查询等待新版索引发布，面板按工程和文档版本丢弃过期结果。关闭或撤销时恢复磁盘内容。存在未保存的编辑时暂停写入索引缓存。涉及编译配置或条件编译的改动，请保存后再核对。
 - 文件监听与 Git 分支切换产生的路径会合并后发送。内容未变时复用已有结果。“同步”检查磁盘差异，“强制重建”绕过原缓存重新解析，并在完成前恢复未保存的编辑。更改排除目录或单文件大小上限也会同步。
 - 数据库图标旁的百分比通常表示上次索引覆盖率。增量更新持续 150 毫秒后，图标外圈开始转动，短时间内连续更新会共用一次动画。悬停可查看本批涉及的文件数，扫描期间先提示正在检查文件变化。首次建库或点击图标强制重建时，百分比显示实际解析进度。
@@ -143,22 +143,22 @@ pwsh -File tests/host.ps1 -ClangdExtensionPath "C:\path\to\llvm-vs-code-extensio
 
 以含有 `package.json` 和 `engine/` 的 Source Onsight 目录作为 GitHub 仓库根目录。将 `.github/workflows/release.yml`、`scripts/release.py`、两个依赖锁文件及源码一起提交。无需提交 `node_modules/`、`bin/`、`dist/` 或 VSIX。发布任务使用仓库自带的 `GITHUB_TOKEN`，需要仓库策略允许写入 Contents。该流程只发布到 GitHub Releases。
 
-- **自动发布**。推送与 `package.json` 版本一致的标签，例如 `v0.2.4`。兼容 `V0.2.4` 和 `0.2.4`。建议统一用小写 `v`，每次升级使用新版本号。
+- **自动发布**。推送与 `package.json` 版本一致的标签，例如 `v0.2.5`。兼容 `V0.2.5` 和 `0.2.5`。建议统一用小写 `v`，每次升级使用新版本号。
 - **手动试构建**。工作流进入默认分支后，在 Actions → Build and Release Source Onsight → Run workflow 中选择分支。默认只构建和测试，可在运行结果的 Artifacts 下载文件。勾选“发布到 GitHub Releases”会为所选提交发布 `v<版本号>`。若从标签运行，则沿用该标签。
-- **发布说明**。在打标签前将本版说明保存为 `releases/v0.2.4.md`（按实际版本号命名）并随源码提交。首次发布会使用该文件作为 Release 正文，缺少对应文件时由 GitHub 自动生成。
+- **发布说明**。在打标签前将本版说明保存为 `releases/v0.2.5.md`（按实际版本号命名）并随源码提交。首次发布会使用该文件作为 Release 正文，缺少对应文件时由 GitHub 自动生成。
 - **重跑**。已有标签指向其他提交时，工作流会停止。同一标签和提交重跑发布时会替换两个同名附件，保留已有发布说明。开启不可变发布的仓库需要发布新版本。
 
-例如，当前版本为 `0.2.4` 且工作流已推送至远端时，可在已提交的版本上执行以下命令。
+例如，当前版本为 `0.2.5` 且工作流已推送至远端时，可在已提交的版本上执行以下命令。
 
 ```powershell
-git tag v0.2.4
-git push origin v0.2.4
+git tag v0.2.5
+git push origin v0.2.5
 ```
 
-构建在 Windows x64 上运行 Rust 测试、编译引擎、运行 CLI 和 LSP 回归测试，并检查 TypeScript 和 VSIX 内容。安装包和校验文件使用 `package.json` 中的数字版本号。上述标签对应的发布文件为 `source-onsight-win32-x64-0.2.4.vsix` 和 `source-onsight-win32-x64-0.2.4.vsix.sha256`。本地打包后可执行 `python scripts/release.py verify` 复核安装包并生成校验文件。下载这两个附件后，在同一目录中按实际版本号运行以下 PowerShell 命令，输出 `True` 表示一致。
+构建在 Windows x64 上运行 Rust 测试、编译引擎、运行 CLI 和 LSP 回归测试，并检查 TypeScript 和 VSIX 内容。安装包和校验文件使用 `package.json` 中的数字版本号。上述标签对应的发布文件为 `source-onsight-win32-x64-0.2.5.vsix` 和 `source-onsight-win32-x64-0.2.5.vsix.sha256`。本地打包后可执行 `python scripts/release.py verify` 复核安装包并生成校验文件。下载这两个附件后，在同一目录中按实际版本号运行以下 PowerShell 命令，输出 `True` 表示一致。
 
 ```powershell
-$vsix = 'source-onsight-win32-x64-0.2.4.vsix'
+$vsix = 'source-onsight-win32-x64-0.2.5.vsix'
 $expected = (Get-Content "$vsix.sha256" -Raw).Split(' ')[0]
 (Get-FileHash $vsix -Algorithm SHA256).Hash -eq $expected
 ```
