@@ -20,6 +20,7 @@ pub(crate) struct Command {
     quote: Vec<String>,
     dirs: Vec<String>,
     forced: Vec<String>,
+    assembler: bool,
 }
 
 fn clean(p: &Path) -> PathBuf {
@@ -70,6 +71,30 @@ pub(super) fn argv(row: &serde_json::Value) -> Vec<String> {
 }
 
 impl Commands {
+    /// An out-of-tree database may guide navigation without changing the
+    /// project's preprocessor settings or dropping unlisted source files.
+    pub fn for_navigation(root: &Path, text: &str) -> Self {
+        let mut commands = Self::default();
+        commands.read(root, text.trim_start_matches('\u{feff}'));
+        commands
+    }
+
+    /// None when unlisted, false for an explicit assembly-language input.
+    pub fn source_unit(&self, unit: &str) -> Option<bool> {
+        self.get(unit).map(|cmd| !cmd.assembler)
+    }
+
+    pub fn directly_includes(&self, unit: &str, facts: &crate::model::FileFacts, header: &str,
+                             lookup: impl Fn(&str) -> Option<u32>, target: u32) -> bool {
+        let Some(command) = self.get(unit) else { return false };
+        command.forced.iter().any(|p| path_key(p) == path_key(header)) ||
+            facts.include_operands().enumerate().any(|(i, (op, quoted))| {
+                !facts.include_conditional.get(i).copied().unwrap_or(false) &&
+                    header.rsplit('/').next() == op.rsplit('/').next() &&
+                    command.find(unit, op, quoted, &lookup) == Some(target)
+            })
+    }
+
     pub(super) fn read(&mut self, root: &Path, text: &str) {
         let Ok(serde_json::Value::Array(entries)) = serde_json::from_str(text) else { return };
         let root = clean(&std::path::absolute(root).unwrap_or_else(|_| root.to_owned()));
@@ -96,6 +121,11 @@ impl Commands {
             let mut includes = Vec::new();
             let mut args = args.iter().skip(1);
             while let Some(arg) = args.next() {
+                if let Some(language) = arg.strip_prefix("-x") {
+                    let language = if language.is_empty() { args.next().map_or("", String::as_str) } else { language };
+                    command.assembler = matches!(language, "assembler" | "assembler-with-cpp");
+                    continue;
+                }
                 if arg.starts_with("-include-") { continue; }
                 let Some((flag, rest)) = ["-iquote", "-isystem", "-idirafter", "-include", "/FI", "-I", "/I", "-D", "/D", "-U", "/U"]
                     .iter().find_map(|&f| arg.strip_prefix(f).map(|s| (f,s))) else { continue };
@@ -147,6 +177,7 @@ impl Commands {
                 if old.quote != command.quote { old.quote.clear(); }
                 if old.dirs != command.dirs { old.dirs.clear(); }
                 if old.forced != command.forced { old.forced.clear(); }
+                old.assembler |= command.assembler;
             }).or_insert(command);
         }
         self.fingerprint = xxhash_rust::xxh3::xxh3_64_with_seed(text.as_bytes(), self.fingerprint);

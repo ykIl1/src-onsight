@@ -36,6 +36,86 @@ def original():
     assert data['cpp']['lsp']['definitions']['probe.cpp:12:state'][0]['range']['start']['line']==9
     print('Static linkage, inactive code, callbacks, macros and C++ field lookup passed.')
 
+def compilation_context(root, send, spot):
+    header = root/'portable.h'
+    header.write_text('static inline int sample_fn(void) { return 1; }\n')
+    for file in ['a.c', 'b.c', 'z.cpp']:
+        (root/file).write_text('#include "portable.h"\nint test_'+file[0]+'(void) {\n' +
+                               ' return sample_fn();\n}\n')
+    (root/'low.S').write_text('jump_here:\n bl sample_fn\n')
+    (root/'link_target.c').write_text('int build_target(void);\nint call_target(void) { return build_target(); }\n')
+    for name in ['first_target.c', 'second_target.c']:
+        (root/name).write_text('int build_target(void) { return 7; }\n')
+    # Independent target copies of an external C definition. Even an
+    # exact definition outside the original 100 rows must not eject one.
+    for n in range(102):
+        (root/f'variant_{n:03}.c').write_text('void common_target(void) { }\n')
+    with tempfile.TemporaryDirectory() as staging:
+        db = Path(staging)/'compile_commands.json'
+        def select(unit, *targets):
+            commands=[dict(directory=str(root), file=path,
+                arguments=['cc','-I.', '-DVALUE=1', '-c',path]) for path in [unit,'low.S','link_target.c',*targets]]
+            commands.append(dict(directory=str(root),file='a.c',arguments=['cc','-x','assembler-with-cpp','a.c']))
+            db.write_text(json.dumps(commands))
+            send('si/sync',{'navigationDatabase':str(db)})
+        select('z.cpp','second_target.c')
+        def files(at):
+            return [s['file'] for s in send('source-onsight/resolve',at) if not s['declaration']]
+        binding=spot(2,'build_target',path=root/'link_target.c')
+        assert files(binding)==['second_target.c','first_target.c'],files(binding)
+        first100=files(spot(1,'common_target',path=root/'variant_101.c'))
+        assert len(first100)==100 and first100[0]=='variant_000.c',first100[:3]
+        point = spot(1,'sample_fn',path=header)
+        target = send('source-onsight/resolve',point)[0]
+        params = dict(point,item=target['data'],limit=2,siteLimit=2,sites=True)
+        probes = lambda:send('source-onsight/contextSites',params)
+        assert probes()[0]['uri'].endswith('/z.cpp'),probes()
+        assert not any(u['uri'].endswith(('.S','/a.c')) for u in probes())
+        for mode in ['references','callers']:
+            def sites(**kwargs):
+                q = dict(params,mode=mode,direction=mode,**kwargs)
+                if mode=='references':
+                    return [r['site'] for r in send('source-onsight/related',q)]
+                return [l for r in send('si/relation',q)['entries'] for l in r['sites']]
+            first = sites()
+            full = sites(compileContext=True)
+            assert len(first)==2 and first==full[:2] and len(full)==3, (mode,first,full)
+            assert full[2]['compileContext']=='extra' and full[2]['uri'].endswith('/z.cpp'), full
+            assert not any(s['uri'].endswith('/z.cpp') for s in sites(compileContext=True,excludedSymbols=['test_z']))
+        select('b.c','first_target.c','second_target.c')
+        assert files(binding)==['first_target.c','second_target.c']
+        assert probes()[0]['uri'].endswith('/b.c'),probes()
+        assert not any(s['uri'].endswith('/b.c') for s in send('source-onsight/contextSites',dict(params,excludedSymbols=['test_b'])))
+        # A macro's compiled expansion site alone does not establish a
+        # call to this target. Keep it available, without promoting it.
+        (root/'y_proxy.c').write_text('#include "portable.h"\n#define FORWARD() sample_fn()\n'
+                                      'int wrapper(void) { return FORWARD(); }\n')
+        select('y_proxy.c')
+        params['item']=send('source-onsight/resolve',point)[0]['data']
+        q=dict(params,direction='callers',compileContext=True)
+        callers=send('si/relation',dict(q,siteLimit=30))['entries']
+        assert any(r['name']=='wrapper' and r.get('viaMacro')=='FORWARD' for r in callers),callers
+        short=send('si/relation',q)['entries']
+        assert not any(r['name']=='wrapper' for r in short),short
+        # Compiling a source file does not identify an unknown template
+        # receiver. A positively bound member at the next site should pass.
+        (root/'lib.hpp').write_text('struct Left { int length() { return 1; } };\n'
+                                    'struct Right { int length() { return 2; } };\n')
+        (root/'one.cpp').write_text('#include "lib.hpp"\n'
+            'int first(Left x) { return x.length() + x.length() + x.length(); }\n')
+        (root/'two.cpp').write_text('#include "lib.hpp"\n'
+            'template <class T> int mystery(T x) { return x.length(); }\n'
+            'int known(Left y) { return y.length(); }\n')
+        select('two.cpp')
+        use=spot(1,'length',path=root/'lib.hpp')
+        item=send('source-onsight/resolve',use)[0]['data']
+        q=dict(use,item=item,direction='callers',mode='references',sites=True,limit=2,siteLimit=2,compileContext=True)
+        assert [e['name'] for e in send('si/relation',q)['entries']]==['first','known']
+        assert [r['owner']['name'] for r in send('source-onsight/related',q)]==['first','first','known']
+        send('si/sync',{'navigationDatabase':None})
+        assert len(send('si/relation',dict(params,direction='callers'))['entries'])==2
+    print('Translation-unit ranking, assembly exclusion, page preservation and build switch passed.')
+
 def extended(root):
     from bindings import check_bindings
     source = ('int g;\n'
@@ -262,6 +342,7 @@ def extended(root):
         assert marker('suffix_marker') and marker('directory_marker') and marker('nested_exclusion_marker')
         assert not any(marker(name) for name in ('restored_build_marker','xml_marker','font_source_marker'))
         print('Startup, live replacement, includes, watcher, empty lists and default restoration passed.')
+        compilation_context(root, send, spot)
         check_bindings(root, send, spot)
         force=send('source-onsight/rebuild')
         assert force['parsed']==force['files'] and force['parsed']>0,force

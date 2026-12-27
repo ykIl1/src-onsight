@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import type {
   CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, Range,
 } from 'vscode-languageclient/node';
-import { fileNameFromUri, normalizeUriForComparison as uriKey } from './core';
+import { asSymbolLocation, fileNameFromUri, normalizeUriForComparison as uriKey } from './core';
 import type { HostSymbol, WorkspaceAnalyzerConfig } from './internal';
 import type { Entry, Location } from './projectIndex';
 import type { SemanticQuery } from './semantic';
@@ -201,6 +201,44 @@ async function checkCalls(candidates:Candidate[],query:SemanticQuery) {
   }
 }
 
+// A header can borrow an incompatible command (e.g. an assembler's).
+// Probe at most two source units, never infer identity from the name.
+export async function retryInSource(s:HostSymbol,direction:Direction,query:SemanticQuery,
+                                    config:WorkspaceAnalyzerConfig,sites:Location[]):Promise<RelationRow> {
+  const name=s.entry.data.name;
+  const candidates:SemanticQuery[]=[];
+  let cold:Location|undefined;
+  for (const site of sites) {
+    if (query.stale()) { return {}; }
+    if (!valid(site?.range) || !accepted(query,site.uri)) { continue; }
+    const use=query.atUse?.(site,name);
+    if (use) { candidates.push(use); }
+    else if (site.compileContext==='listed') { cold ??= site; }
+    if (candidates.length===2) { break; }
+  }
+  for (let i=0;i<2 && !query.stale();i++) {
+    const use=candidates[i] ?? (cold && await query.loadUse?.(cold,name));
+    if (!use) { break; }
+    if (!candidates[i]) { cold=undefined; }
+    const info=await use.request<{name:string;definitionRange?:Location;declarationRange?:Location}[]>(
+      'textDocument/symbolInfo',point(use)).catch(()=>undefined);
+    if (use.stale() || !Array.isArray(info) || info.length!==1 || info[0]?.name!==name) { continue; }
+    const def=asSymbolLocation(info[0].definitionRange);
+    if (!def || !accepted(use,def.uri) || siteKey(def)!==siteKey(s.entry) ||
+        def.range.end.character!==s.entry.range.end.character) { continue; }
+    // clangd's call hierarchy can be anchored on a separate prototype.
+    // Accept only the one paired with this definition in the source AST.
+    const decl=asSymbolLocation(info[0].declarationRange);
+    const declaration=decl && accepted(use,decl.uri) ? {
+      uri:decl.uri,startLine:decl.range.start.line,startCharacter:decl.range.start.character,
+      endLine:decl.range.end.line,endCharacter:decl.range.end.character,
+    } : undefined;
+    const result=await queryRelations({...s,entry:{...s.entry,hierarchy:undefined},declaration},direction,use,config);
+    if (!use.stale() && (result.uses?.length || result.entries?.length)) { return result; }
+  }
+  return {};
+}
+
 /** Resolve one explicitly requested relation level, never its descendants. */
 export async function queryRelations(s:HostSymbol,direction:Direction,query:SemanticQuery,
                                      config:WorkspaceAnalyzerConfig):Promise<RelationRow> {
@@ -259,6 +297,23 @@ export async function queryRelations(s:HostSymbol,direction:Direction,query:Sema
 export function mergeRelations(native:RelationRow,peer:RelationRow,direction:Direction,
                                maxReferences=Infinity,root?:HostSymbol):RelationRow {
   const ranking:NonNullable<RelationRow['ranking']>=new Map();
+  // A late native site can now confirm a hit that used to be a supplement.
+  // When the semantic page is full, keep those hits in the peer's original
+  // order so the new confirmation cannot evict a previously visible hit.
+  const ranked=(row:RelationRow):RelationRow=>{
+    if (direction==='callees' || ranking.size<=maxReferences ||
+        ![...ranking].some(([site,rank])=>rank==='confirmed' && site.compileContext==='extra')) {
+      return row;
+    }
+    const sites=peer.uses?.map(use=>use.site) ?? peer.entries?.flatMap(entry=>entry.sites ?? []) ?? [];
+    const order=new Map(sites.map((site,i)=>[siteKey(site),i]));
+    const peerOrder=new Map<Location,number>();
+    for (const site of ranking.keys()) {
+      const i=order.get(siteKey(site));
+      if (i!==undefined) { peerOrder.set(site,i); }
+    }
+    return {...row,peerOrder};
+  };
   if (direction==='references') {
     if (!peer.uses?.length) { return native; }
     let candidates=peer.uses;
@@ -293,7 +348,7 @@ export function mergeRelations(native:RelationRow,peer:RelationRow,direction:Dir
       ranking.set(use.site,'supplement');
       if (++added>maxReferences) { break; }
     }
-    return {...native,uses:overflowing ? uses : uses.concat(remaining),ranking};
+    return ranked({...native,uses:overflowing ? uses : uses.concat(remaining),ranking});
   }
   if (!peer.entries?.length) { return native; }
   const entries=[...native.entries ?? []];
@@ -333,7 +388,12 @@ export function mergeRelations(native:RelationRow,peer:RelationRow,direction:Dir
       if (!rankable) { continue; }
       const target=targets.get(evidenceKey(entry,site));
       if (!target) { continue; }
-      if (target===key) { ranking.set(site,'confirmed'); }
+      if (target===key) {
+        ranking.set(site,'confirmed');
+        // Without the context page this was a peer addition. Retain its
+        // priority even if no other addition is left after deduplication.
+        if (site.compileContext==='extra') { changed=true; }
+      }
       else {
         // A single Location object can be shared by several overloads.
         // Only this particular edge should move to the alternatives.
@@ -367,5 +427,5 @@ export function mergeRelations(native:RelationRow,peer:RelationRow,direction:Dir
       ranking.set(site,'supplement');
     }
   }
-  return additions.size || changed ? {...native,entries,ranking} : native;
+  return additions.size || changed ? ranked({...native,entries,ranking}) : native;
 }

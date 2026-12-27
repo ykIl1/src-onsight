@@ -576,6 +576,12 @@
           "default": false,
           "markdownDescription": "**使用 clangd 按需补充 C/C++ 语义信息，默认关闭。**\n\n- **关闭**时，Source Onsight 仅使用 Norn 索引，独立提供符号、引用、调用关系和重命名。\n- **开启**后，先显示 Norn 结果，再复用[官方 clangd 扩展](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.vscode-clangd)正在运行的服务，异步补充符号、引用与调用关系。C/C++ 重命名需双方结果一致。汇编仍由 Norn 解析。\n\n请在受信任的本地工程中打开 C/C++ 文件，等待官方服务就绪。仅开启时需要确认，关闭立即生效。服务中断时回到仅 Norn，恢复后需手动开启。Source Onsight 不会另启或停止 clangd 进程。"
         },
+        "source-onsight.index.compilationDatabase": {
+          "type": "string",
+          "scope": "resource",
+          "default": "",
+          "markdownDescription": "**导航使用的编译数据库（可选）**。填写本地 compile_commands.json 路径或所在目录，支持相对工程目录及 `${workspaceFolder}`。留空时优先读取已有 clangd.arguments 的 --compile-commands-dir 配置，否则沿用工程的编译配置。两种模式均可利用编译单元信息优先展示当前构建的引用和调用者。仅读取可信工作区的配置，不执行编译命令，不启用 clangd，不改变索引范围。"
+        },
         "source-onsight.index.excludeDirectories": {
           "order": 2,
           "type": "array",

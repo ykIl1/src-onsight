@@ -382,8 +382,12 @@ export class RelationBuilder {
             const known=new Set(original.sites.map(key));
             const extra=node.sites.filter(site=>!known.has(key(site)))
               .slice(0,Math.max(0,node.sites.length-original.sites.length));
-            const alternatives=new Set(node.sites.filter(s=>s.alternative).map(key));
-            node.sites=original.sites.map(site=>alternatives.has(key(site)) ? {...site,alternative:true} : site).concat(extra);
+            const visibility=new Map(node.sites.map(site=>[key(site),!!site.alternative]));
+            node.sites=original.sites.map(site=>{
+              const alternative=visibility.get(key(site));
+              return alternative===undefined || alternative===!!site.alternative ? site :
+                {...site,alternative:alternative || undefined};
+            }).concat(extra);
             node.count=original.count+extra.length;
             node.readCount=original.readCount+extra.filter(site=>site.role==='read').length;
             node.writeCount=original.writeCount+extra.filter(site=>site.role==='write').length;
@@ -542,11 +546,16 @@ export class RelationBuilder {
       state.truncated = state.truncated || state.nodeCount >= state.options.maxNodes;
       return [];
     }
-    const { items, alternatives, truncated } = await this.service.getReferences(symbol, isStale, mode, prefetched);
+    const { items, alternatives, original, truncated } = await this.service.getReferences(symbol, isStale, mode, prefetched);
     if (truncated) {
       state.warnings.add('部分引用已截断，可调整 maxReferences 查看更多位置。');
     }
-    const groups = groupReferences(alternatives?.length ? items.concat(alternatives) : items);
+    let groups = groupReferences(alternatives?.length ? items.concat(alternatives) : items);
+    // A context-only group must not consume an existing branch's node
+    // budget. Deeper initial trees also spend that budget on descendants.
+    if (original && (levels>1 || state.nodeCount+groups.length>state.options.maxNodes)) {
+      groups=groupReferences(original);
+    }
     const siblings = this.siblings(groups,group=>group.caller,mode,ancestors,state,isStale);
     const nodes: HostNode[] = [];
     let index = 0;
@@ -558,7 +567,7 @@ export class RelationBuilder {
       const id = `${prefix}${index}`;
       index += 1;
       const caller = group.caller;
-      const openLocation = group.sites[0]?.location
+      const openLocation = (group.sites.find(site=>!site.alternative) ?? group.sites[0])?.location
         ?? caller?.definition
         ?? group.references[0].location;
       const node = this.createNode(

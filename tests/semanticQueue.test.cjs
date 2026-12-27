@@ -90,6 +90,64 @@ function setup() {
   return {ask,resolve,...definitions,queue,inScope,requests,timers,state,client,doc,workspace,vscode,definitions};
 }
 
+test('header recovery borrows only the same client and never publishes source coordinates for the original request',async()=>{
+  const {ask,queue,workspace,state,requests,client}=setup();
+  const unit='file:///root/src/unit.c';
+  const target={uri:parse(unit),languageId:'c',version:2,lineCount:2,lineAt:()=>({text:'    foo();'})};
+  workspace.textDocuments.push(target);
+  client.code2ProtocolConverter.asTextDocumentIdentifier=d=>({uri:d.uri.toString()});
+  const accepted=loc(1,unit);
+  const anchor={textDocument:{uri:source},position};
+  const run=async q=>{
+    assert.equal(q.atUse(loc(1,'file:///root/ignored/a.c'),'foo'),undefined);
+    assert.equal(q.atUse(accepted,'bar'),undefined);
+    const other=q.atUse(accepted,'foo');
+    assert.equal(other.uri,unit);
+    const reply=await other.request('textDocument/references',{textDocument:{uri:source},position:other.position});
+    target.version++;
+    assert(other.stale());
+    await assert.rejects(other.request('textDocument/references',anchor));
+    return reply;
+  };
+  assert.equal((await ask('header',{run})).length,1);
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].params.textDocument.uri,unit);
+  assert.equal(queue.recent('textDocument/references',anchor),undefined);
+  state.enabled=false;
+  assert.equal(await ask('disabled',{run}),undefined);
+  assert.equal(requests.length,1);
+  assert.equal(state.activations,0);
+});
+
+test('cold probes only load one eligible small local source and reject responses across a client restart',async()=>{
+  const {ask,workspace,state,requests}=setup();
+  const unit='file:///root/src/driver.c';
+  const hit={...loc(1,unit),compileContext:'listed'};
+  let size=1048577,opens=0;
+  workspace.fs={stat:async()=>({type:1,size})};
+  workspace.openTextDocument=async uri=>{
+    opens++;
+    workspace.textDocuments.push({uri,languageId:'c',version:1,lineCount:2,lineAt:()=>({text:'    foo();'})});
+  };
+  const run=async q=>{
+    assert.equal(await q.loadUse(hit,'foo'),undefined);
+    size=150;
+    for (const uri of ['file:///root/ignored/x.c','file:///root/test.S','file:///outside.c','file:///root/test.hpp']) {
+      assert.equal(await q.loadUse({...hit,uri},'foo'),undefined);
+    }
+    assert.equal(await q.loadUse(loc(1,unit),'foo'),undefined);
+    const probe=await q.loadUse(hit,'foo');
+    assert.equal(probe.uri,unit);
+    state.client={...state.client};
+    await assert.rejects(probe.request('textDocument/symbolInfo',{textDocument:{uri:unit}}));
+  };
+  let done=false;
+  await ask('cold',{run:async q=>{await run(q);done=true;}});
+  assert(done);
+  assert.equal(opens,1);
+  assert.equal(requests.length,0);
+});
+
 test('readers share one request, preserve the official document identifier and serialize unrelated work',async()=>{
   const {ask,requests,state,timers}=setup();
   const first=deferred();

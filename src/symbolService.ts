@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { fileNameFromUri, locationKey } from './core';
 import { ContextSnapshots } from './contextSnapshots';
 import { mergeDefinitions, semanticDefinitions } from './semanticDefinition';
-import { mergeRelations, queryRelations } from './semanticRelations';
+import { mergeRelations, queryRelations, retryInSource } from './semanticRelations';
 import { ProjectIndex, type Entry, type Location } from './projectIndex';
 import type { SourceLocation, ContextMatchView, ContextViewKind, TrackingMode } from './protocol';
 import type { HostSymbol, HostReference, HostNodeSite, HostContext, ContextFocus, WorkspaceAnalyzerConfig } from './internal';
@@ -51,6 +51,7 @@ export type RelationRow = {
   entries?:Entry[];
   uses?:Use[];
   ranking?:Map<Location,'confirmed'|'supplement'|'alternative'>;
+  peerOrder?:Map<Location,number>;
 };
 function roleAt(text:string, at:number, end:number):HostNodeSite['role'] {
   if (/^\s*(?:\+\+|--|(?:>>|<<|[-+*/%&|^])?=(?!=))/.test(text.slice(end)) || /(?:\+\+|--)\s*$/.test(text.slice(0,at))) { return 'write'; }
@@ -130,7 +131,15 @@ export class SymbolService {
     const config=readConfig();
     const peer=await this.index.semantic(target.uri,pos(target).position,'relations:'+direction+':'+s.key,
       async query=>{
-        const row=await queryRelations(s,direction,query,config);
+        let row=await queryRelations(s,direction,query,config);
+        if (!row.entries?.length && !row.uses?.length && !stale() && !query.stale() && query.atUse &&
+            direction!=='callees' && !anchor && s.isFunction && !s.isPrototype && s.entry.data.symbolId &&
+            !s.entry.viaMacro && !s.entry.through && !s.entry.pointer &&
+            /\.(?:h|hh|hpp|hxx|h\+\+|ipp|inl|tcc)$/i.test(s.entry.file) && /^[a-zA-Z_]\w*$/.test(s.entry.data.name)) {
+          const sites=await this.index.ask<Location[]>('source-onsight/contextSites',
+            {...pos(s.definition),item:s.entry.data,...this.filters()},s.definition.uri,stale.token);
+          if (!stale() && Array.isArray(sites)) { row=await retryInSource(s,direction,query,config,sites); }
+        }
         if (direction==='references') {
           // Lexical ownership is checked again during merging. Standard
           // reads must never expose unverified local or filtered uses.
@@ -168,7 +177,7 @@ export class SymbolService {
   }
   private filters() {
     const {excludedSymbols,excludeMacros,maxReferences}=readConfig();
-    return {excludedSymbols,excludeMacros,siteLimit:maxReferences+1};
+    return {excludedSymbols,excludeMacros,siteLimit:maxReferences+1,compileContext:true};
   }
   private relatedParams(s:HostSymbol,mode:string,limit=readConfig().maxReferences+1,membersOnly=false) {
     s=s.nativeDeclaration ?? s;
@@ -210,11 +219,15 @@ export class SymbolService {
   async getReferences(s:HostSymbol,stale:QueryGuard,mode:'callers'|'references',row?:RelationRow) {
     const config=readConfig();
     const items:HostReference[]=[], additions:HostReference[]=[];
+    const contextual=new Set<HostReference>(), overflow:HostReference[]=[];
+    const order=row?.peerOrder && new Map<HostReference,number>();
     const push=(ref:HostReference,site:Location)=>{
       const rank=row?.ranking?.get(site);
+      order?.set(ref,row?.peerOrder?.get(site) ?? Infinity);
       if (rank==='alternative') { ref.alternative=true; }
       else if (rank) { ref.clangd=rank; }
-      (rank==='supplement'?additions:items).push(ref);
+      if (site.compileContext) { contextual.add(ref); }
+      (rank==='supplement'?additions:site.compileContext==='extra'?overflow:items).push(ref);
     };
     if (mode==='callers' && !isLocal(s)) {
       const callers=row?.entries ?? await this.relation(s,'callers',stale);
@@ -242,20 +255,40 @@ export class SymbolService {
     const byFile=(a:HostReference,b:HostReference)=>a.location.uri.localeCompare(b.location.uri)||a.location.startLine-b.location.startLine;
     if (config.sortReferencesByFile) { valid.sort(byFile); }
     const native=valid.slice(0,limit);
-    if (!row?.ranking) { return {items:native,truncated:valid.length>limit}; }
+    const promote=overflow.length>0 || (valid.length>limit && contextual.has(valid[limit]) &&
+      native.some(r=>!contextual.has(r)));
+    if (!row?.ranking && !promote) { return {items:native,truncated:valid.length>limit}; }
     // Keep every previously displayed position reachable. Use the exact
     // native page (including its tie order), not the unsorted limit+1 rows.
     const extra=additions.filter(allowed);
+    const candidates=overflow.filter(allowed);
+    if (config.sortReferencesByFile) { candidates.sort(byFile); }
     const confirmed=valid.filter(r=>r.clangd==='confirmed');
-    const others=native.filter(r=>!r.clangd && !r.alternative);
-    const preferred=confirmed.concat(extra,others).slice(0,limit);
+    const peers=candidates.filter(r=>r.clangd==='confirmed').concat(extra);
+    if (order && confirmed.length+peers.length>limit) {
+      peers.sort((a,b)=>order.get(a)!-order.get(b)!);
+    }
+    const active=(r:HostReference)=>contextual.has(r) && !r.clangd && !r.alternative;
+    const listed=promote ? valid.filter(active).concat(candidates.filter(active)) : [];
+    const others=native.filter(r=>!r.clangd && !r.alternative && !(promote && active(r)));
+    const preferred=confirmed.concat(peers,listed,others).slice(0,limit);
     const visible=new Set(preferred);
-    const alternatives=native.filter(r=>!visible.has(r));
+    // Keep both the old page and the native context page reachable if a
+    // later semantic overlay displaces one of the newly promoted sites.
+    const retained=new Set(native.concat(candidates));
+    if (promote) {
+      // A listed row at the limit+1 sentinel can make it onto the
+      // context page even when it didn't make the original sorted page.
+      for (const ref of valid) { if (contextual.has(ref) || ref.clangd==='confirmed') { retained.add(ref); } }
+    }
+    const alternatives=[...retained].filter(r=>!visible.has(r));
     for (const ref of alternatives) { ref.alternative=true; }
     if (config.sortReferencesByFile) {
       preferred.sort((a,b)=>Number(!!b.clangd)-Number(!!a.clangd)||byFile(a,b));
     }
-    return {items:preferred,alternatives,truncated:valid.length>limit || extra.some(r=>!visible.has(r))};
+    const original=promote && !row?.ranking
+      ? native.map(r=>r.alternative?{...r,alternative:undefined}:r) : undefined;
+    return {items:preferred,alternatives,original,truncated:valid.length>limit || candidates.length>0 || extra.some(r=>!visible.has(r))};
   }
   async getCallees(s:HostSymbol,stale:QueryGuard,row?:RelationRow) {
     const entries=row?.entries ?? await this.relation(s,'callees',stale);

@@ -404,6 +404,110 @@ function relationService(maxReferences=20,sortReferencesByFile=true) {
 const fn=(name,line,sites)=>({...symbol(item(name,line)).entry,kind:'function',file:'main.cpp',
   line:line+1,endLine:line+2,sites,declaration:false});
 
+test('Norn and the semantic overlay share the selected build page without losing any original sites',async()=>{
+  for (const sorted of [false,true]) for (const mode of ['references','callers']) {
+    const {service,mergeRelations}=relationService(20,sorted);
+    const row=sites=>mode==='references'?{uses:sites.map(site=>({site,text:''}))}:{entries:[fn('owner',0,sites)]};
+    const page=Array.from({length:21},(_,i)=>loc(30-i,1));
+    const display=source=>service.getReferences(symbol(),()=>false,mode,source);
+    const lines=refs=>refs.map(r=>r.location.startLine);
+    const old=lines((await display(row(page))).items);
+    const current=row(page.concat([45,46].map(i=>({...loc(i,1),compileContext:'extra'}))));
+    const saved=structuredClone(current);
+    const off=await display(current);
+    assert.equal(off.items.length,20);
+    assert.equal(off.alternatives.length,2);
+    assert(off.items.every(r=>!r.clangd));
+    assert(old.every(i=>lines(off.items.concat(off.alternatives)).includes(i)));
+    for(const n of [45,46])assert(lines(off.items).includes(n));
+    const on=await display(mergeRelations(current,row([loc(45,1),loc(50,1)]),mode,20));
+    assert.equal(on.items.length,20);
+    assert.equal(on.items[0].clangd,'confirmed');
+    const all=lines(on.items.concat(on.alternatives));
+    assert.equal(new Set(all).size,23);
+    assert(old.concat([45,46,50]).every(i=>all.includes(i)));
+    assert.deepEqual(current,saved);
+  }
+});
+
+test('header retry requires a unique exact body, ignores unsupported files and bounds speculative reads',async()=>{
+  const {query,requests,retryInSource}=setup();
+  const s=symbol(),bad={name:'hub',definitionRange:loc(3,4)},hit={name:'hub',definitionRange:loc(0,4)};
+  const probes=[loc(7,3),loc(8,3),loc(9,3)];
+  const lookups=[];
+  let info,expired=false;
+  query.atUse=site=>({...query,uri:other,position:site.range.start,stale:()=>expired,
+    request:async m=>{lookups.push(m);return m.endsWith('/symbolInfo')?info:[loc(8,3,other)]}});
+  const retry=()=>retryInSource(s,'references',query,config,probes);
+  for (info of [[bad],[hit,bad],[{...hit,name:'wrong'}],[{...hit,definitionRange:loc(0,4,other)}],null]) {
+    lookups.length=0;
+    assert.deepEqual(await retry(),{});
+    assert.deepEqual(lookups,['textDocument/symbolInfo','textDocument/symbolInfo']);
+  }
+  info=[hit];lookups.length=0;
+  assert.equal((await retry()).uses.length,1);
+  assert.deepEqual(lookups,['textDocument/symbolInfo','textDocument/references']);
+  expired=true;
+  assert.deepEqual(await retry(),{});
+  assert.deepEqual(requests,[]);
+});
+
+test('late confirmations preserve the full semantic page and the native owner at the shared site',async()=>{
+  for (const sorted of [false,true]) for (const mode of ['references','callers']) {
+    const {service,mergeRelations}=relationService(20,sorted);
+    const row=sites=>mode==='references'?{uses:sites.map(site=>({site,text:''}))}:{entries:[fn('owner',0,sites)]};
+    const display=r=>service.getReferences(symbol(),()=>false,mode,r);
+    const page=Array.from({length:21},(_,i)=>loc(i,1));
+    const peer=row(Array.from({length:21},(_,i)=>loc(30+i,1)));
+    const previous=await display(mergeRelations(row(page),peer,mode,20));
+    const next=row(page.concat([50,35].map(i=>({...loc(i,1),compileContext:'extra'}))));
+    const enriched=await display(mergeRelations(next,peer,mode,20));
+    const positions=items=>items.map(ref=>ref.location.startLine).sort((a,b)=>a-b);
+    assert.deepEqual(positions(enriched.items),positions(previous.items));
+    assert.equal(enriched.items.find(ref=>ref.location.startLine===35).clangd,'confirmed');
+    assert(positions(enriched.alternatives).includes(50));
+    const hit=await display(mergeRelations(next,row([loc(50,1)]),mode,20));
+    assert.equal(hit.items[0].clangd,'confirmed');
+    assert.equal(hit.items[0].location.startLine,50);
+  }
+});
+
+test('a compiled use at the limit+1 sentinel is promoted without adding a second page',async()=>{
+  const {service}=relationService(20);
+  const uses=Array.from({length:21},(_,i)=>({site:loc(i,1),text:''}));
+  uses[20].site.compileContext='listed';
+  const {items,original,alternatives}=await service.getReferences(symbol(),()=>false,'references',{uses});
+  assert.equal(items.length,20);
+  assert.equal(items[19].location.startLine,20);
+  assert.equal(alternatives[0].location.startLine,19);
+  assert.equal(original[19].location.startLine,19);
+  assert(!original[19].alternative);
+});
+
+test('a semantic confirmation reveals a folded Norn site, restoration folds it again, and the budget protects the old page',async()=>{
+  const {RelationBuilder}=load('relationBuilder',{'./core':core,'./internal':load('internal')});
+  const location=line=>({uri:file,startLine:line,startCharacter:1,endLine:line,endCharacter:4});
+  const make=(name,line)=>({key:name,name,isFunction:true,kindLabel:'function',definition:location(line),entry:{data:{name}}});
+  const root=make('root',0),a=make('a',1),b=make('b',2);
+  const hit=(caller,n)=>({caller,callerName:caller.name,location:location(n),role:'call'});
+  const first=hit(a,7),second=hit(b,8);
+  const service={getReferences:async(_s,_stale,_mode,row)=>row ? {
+    items:[{...first,clangd:'confirmed'},second],
+  } : {items:[second],alternatives:[{...first,alternative:true}],original:[first]}};
+  for(const maxRelationNodes of [2,3]){
+    const builder=new RelationBuilder(service,()=>({...config,maxRelationNodes}));
+    const tree=await builder.build(root,'callers',1,()=>false);
+    const find=()=>tree.right.find(n=>n.symbol===a);
+    const native=find();
+    assert.equal(!!native.sites[0].alternative,maxRelationNodes===3);
+    await builder.supplement(tree,tree.root,'callers',{},()=>false);
+    assert(!find().sites[0].alternative);
+    assert(builder.restoreNative(tree));
+    assert.equal(find(),native);
+    assert.equal(!!find().sites[0].alternative,maxRelationNodes===3);
+  }
+});
+
 test('full native pages plus the limit sentinel preserve exact native visibility and allow late hits in both modes',async()=>{
   for (const sorted of [false,true]) for (const mode of ['references','callers']) {
     const {service,mergeRelations}=relationService(20,sorted);

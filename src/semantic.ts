@@ -10,6 +10,8 @@ export interface SemanticQuery {
   accept(uri:string):boolean;
   stale():boolean;
   request<T>(method:string,params:unknown,target?:vscode.TextDocument):Promise<T>;
+  atUse?(site:Location,name:string):SemanticQuery|undefined;
+  loadUse?(site:Location,name:string):Promise<SemanticQuery|undefined>;
   // A provider may reuse only locations accepted by the semantic adapter.
   retainLocations?(method:string,locations:Location[]):void;
 }
@@ -110,7 +112,7 @@ export class SemanticQueue {
           if (expired() || !accept(uri)) { return; }
           const textDocument=client.code2ProtocolConverter.asTextDocumentIdentifier(doc);
           const collected=new Map<string,Location[]>();
-          const request=async<R>(method:string,params:unknown,target=doc)=>{
+          const request=async<R>(method:string,params:unknown,target=doc,probe=false)=>{
             if (expired()) { throw new vscode.CancellationError(); }
             const p=params as {textDocument?:{uri:string}};
             // A cross-file symbol identity check is allowed only on a
@@ -118,7 +120,7 @@ export class SemanticQueue {
             let identifier=textDocument;
             const targetVersion=target.version;
             if (target!==doc) {
-              if (method!=='textDocument/symbolInfo' || target.isClosed || !accept(target.uri.toString()) ||
+              if ((!probe && method!=='textDocument/symbolInfo') || target.isClosed || !accept(target.uri.toString()) ||
                   runningClient(officialExtension(target.uri),target).client!==client) {
                 throw new vscode.CancellationError();
               }
@@ -126,7 +128,7 @@ export class SemanticQueue {
             }
             const answer=await client.sendRequest<R>(method,p.textDocument?{...p,textDocument:identifier}:p,source.token);
             if (expired() || target.isClosed || target.version!==targetVersion) { throw new vscode.CancellationError(); }
-            if (method==='textDocument/definition' || method==='textDocument/references') {
+            if (!probe && (method==='textDocument/definition' || method==='textDocument/references')) {
               const items=Array.isArray(answer)?answer:[answer];
               if (items.length<=2000) {
                 const rows=items.map(asSymbolLocation).filter((r):r is Location=>!!r && accept(r.uri));
@@ -141,7 +143,41 @@ export class SemanticQueue {
             const rows=hits.map(({uri,range})=>({uri,range}));
             collected.set(method,rows);
           };
-          const value=await run({uri,position,accept,stale:expired,request,retainLocations});
+          // A probe shares the original deadline and cancellation. It may
+          // only address a source buffer already synchronized by this client.
+          // Never cache its definition as a result at the header position.
+          let sources:Map<string,vscode.TextDocument>|undefined;
+          const atUse=(site:Location,name:string):SemanticQuery|undefined=>{
+            if (expired() || !accept(site.uri)) { return; }
+            sources ??= new Map(vscode.workspace.textDocuments.filter(d=>!d.isClosed &&
+              (d.languageId==='c' || d.languageId==='cpp')).map(d=>[normalizeUriForComparison(d.uri.toString()),d]));
+            const target=sources.get(normalizeUriForComparison(site.uri));
+            const {start,end}=site.range;
+            if (!target || target===doc || target.isClosed || start.line>=target.lineCount ||
+                start.line!==end.line || end.character-start.character!==name.length) { return; }
+            const text=target.lineAt(start.line).text;
+            if (text.slice(start.character,end.character)!==name ||
+                /\w/.test(text[start.character-1] ?? '') || /\w/.test(text[end.character] ?? '')) { return; }
+            const version=target.version;
+            const stale=()=>expired() || target.isClosed || target.version!==version;
+            return {uri:target.uri.toString(),position:start,accept,stale,request:<R>(method:string,params:unknown)=>
+              stale()?Promise.reject(new vscode.CancellationError()):request<R>(method,params,target,true)};
+          };
+          const loadUse=async(site:Location,name:string)=>{
+            // Cold header navigation: at most one small, listed TU, and
+            // only via VS Code. Never show an editor or send didOpen.
+            if (expired() || site.compileContext!=='listed' || !accept(site.uri)) { return; }
+            const uri=vscode.Uri.parse(site.uri);
+            if (uri.scheme!=='file' || uri.authority || !/\.(?:c|cpp|cc|cxx|c\+\+|ixx|cppm)$/i.test(uri.fsPath) ||
+                runningClient(officialExtension(uri)).client!==client) { return; }
+            const stat=await vscode.workspace.fs.stat(uri);
+            if (expired() || stat.type!==vscode.FileType.File || !Number.isSafeInteger(stat.size) ||
+                stat.size<1 || stat.size>1024*1024) { return; }
+            await vscode.workspace.openTextDocument(uri);
+            sources=undefined;
+            return atUse(site,name);
+          };
+          const value=await run({uri,position,accept,stale:expired,request,retainLocations,atUse,loadUse});
           if (expired()) { return; }
           for (const [method,rows] of collected) {
             const key=JSON.stringify([method,doc.uri.toString(),position.line,position.character]);

@@ -56,6 +56,7 @@ impl Server {
     }
 
     pub(super) fn publish(&mut self, result: Value, inputs: bool) -> Value {
+        self.contexts.invalidate();
         if inputs {
             let g = self.g();
             let extra = (0..g.files.len() as u32).map(|f| g.file_path(f))
@@ -188,7 +189,7 @@ impl Server {
         let document_read = method.starts_with("textDocument/") && !method.starts_with("textDocument/did")
             && !matches!(method, "textDocument/rename" | "textDocument/prepareRename");
         let barrier = document_read || matches!(method, "source-onsight/resolve" | "source-onsight/fileSymbols"
-            | "source-onsight/related" | "source-onsight/relatedBatch" | "source-onsight/relationBatch"
+            | "source-onsight/related" | "source-onsight/relatedBatch" | "source-onsight/relationBatch" | "source-onsight/contextSites"
             | "source-onsight/localUses" | "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls"
             | "si/locals" | "si/context" | "si/relation" | "si/references" | "si/assignments"
             | "si/search" | "si/symbols" | "si/place" | "si/inactive" | "si/counterpart" | "workspace/symbol");

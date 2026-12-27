@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 mod more;
 mod scheduler;
+mod compilation;
 
 /// Results sent for one request at most.
 const LIMIT: usize = 2000;
@@ -323,6 +324,7 @@ struct Server {
     /// conditions (a header only `#if`s they switch off include): what is
     /// in it is not listed, searched or related; made when first asked for.
     hidden: Option<std::rc::Rc<Vec<bool>>>,
+    contexts: compilation::Contexts,
     /// The editor has the C/C++ extension too (`initializationOptions`):
     /// a hover says only what its does not.
     alongside: bool,
@@ -1880,14 +1882,18 @@ impl Server {
         let hidden = self.hidden();
         let g = self.g();
         let away = |s: u32| hidden[g.syms[s as usize].file as usize];
-        let edges = edges.into_iter().filter(|c| !away(c.caller) && !c.via.is_some_and(away) && !c.slot.is_some_and(away));
         let max_sites = params["siteLimit"].as_u64().map(|n| n.clamp(1, (LIMIT + 1) as u64) as usize);
+        let index = (incoming && params["compileContext"] == true && max_sites.is_some_and(|n| edges.len() >= n))
+            .then(|| self.compilation());
+        let edges = edges.into_iter().filter(|c| !away(c.caller) && !c.via.is_some_and(away) && !c.slot.is_some_and(away));
+        let mut preferred = 0;
+        let mut extra_start = usize::MAX;
         let mut unique = std::collections::HashSet::new();
         // (other end, macro, member or variable, pointer) -> (lines, certain),
         // the first LIMIT of them
         let mut groups: Vec<((u32, Option<u32>, Option<u32>, bool), Vec<(u32, u32)>, bool)> = Vec::new();
         let mut at: HashMap<(u32, Option<u32>, Option<u32>, bool), usize> = HashMap::new();
-        for c in edges {
+        for (i, c) in edges.enumerate() {
             // A function is called from code; anything else may also be
             // mentioned by a type, or at the top of a file.
             if callable_root && !matches!(g.syms[c.caller as usize].kind, kind::FUNCTION | kind::MACRO | kind::GLOBAL) {
@@ -1895,16 +1901,28 @@ impl Server {
             }
             let key = (c.caller, c.via.filter(|v| Some(*v) != c.slot), c.slot, c.pointer);
             if let Some(limit) = max_sites {
-                if unique.len() >= limit { break; }
+                if unique.len() >= limit {
+                    if index.is_none() || preferred >= limit || i >= limit + 32768 { break; }
+                    // A group can straddle the cut. Keep the first page
+                    // exactly as it was (including sort order and certainty).
+                    if extra_start == usize::MAX { extra_start = groups.len(); at.clear(); }
+                }
+                // Compiling the caller proves nothing about a macro's
+                // expansion or what a pointer will hold at this site.
+                // Keep those edges on the original page, without promotion.
+                let active = c.via.is_none() && !c.indirect() &&
+                    index.as_ref().is_some_and(|idx| idx.preferred(g, root, c.caller, c.ambiguous));
+                if extra_start != usize::MAX && !active { continue; }
                 if c.line == 0 || (params["excludeMacros"] == true && key.1.is_some()) ||
                    source_onsight::excluded(g, c.caller, params) || !unique.insert((key, c.line, c.column)) { continue; }
+                if active { preferred += 1; }
             }
             match at.get(&key) {
                 Some(&i) => {
                     groups[i].1.push((c.line, c.column));
                     groups[i].2 &= !c.ambiguous;
                 }
-                None if groups.len() < max_sites.unwrap_or(LIMIT) => {
+                None if max_sites.is_some() || groups.len() < LIMIT => {
                     at.insert(key, groups.len());
                     groups.push((key, vec![(c.line, c.column)], !c.ambiguous));
                 }
@@ -1912,7 +1930,7 @@ impl Server {
             }
         }
         let mut entries = Vec::new();
-        for ((other, via, slot, pointer), mut sites, certain) in groups {
+        for (i, ((other, via, slot, pointer), mut sites, certain)) in groups.into_iter().enumerate() {
             sites.sort_unstable();
             sites.dedup();
             sites.retain(|&(l, _)| l != 0);
@@ -1926,7 +1944,13 @@ impl Server {
             if params["sites"] == true {
                 let target = names.0.clone().or_else(|| names.1.clone()).unwrap_or_else(||
                     self.g().sym_name(if incoming { root } else { other }).to_owned());
-                v["sites"] = Value::Array(sites.iter().map(|&(l, c)| self.site_location(&site_file, l, c, &target)).collect());
+                let active = via.is_none() && slot.is_none() && !pointer &&
+                    index.as_ref().is_some_and(|idx| idx.preferred(self.g(), root, other, !certain));
+                v["sites"] = Value::Array(sites.iter().map(|&(l, c)| {
+                    let mut site = self.site_location(&site_file, l, c, &target);
+                    if active { site["compileContext"] = json!(if i >= extra_start { "extra" } else { "listed" }); }
+                    site
+                }).collect());
             }
             v["viaMacro"] = json!(names.0);
             v["through"] = json!(names.1);
@@ -2234,6 +2258,7 @@ impl Server {
             "callHierarchy/incomingCalls" => self.calls(params, true),
             "callHierarchy/outgoingCalls" => self.calls(params, false),
             "source-onsight/resolve" => self.resolve_all(params),
+            "source-onsight/contextSites" => self.context_sites(params),
             "source-onsight/related" => self.related(params),
             "source-onsight/relatedBatch" | "source-onsight/relationBatch" => {
                 let one = if method == "source-onsight/relatedBatch" { "source-onsight/related" } else { "si/relation" };
@@ -2315,6 +2340,9 @@ impl Server {
                 }
             }
             "si/sync" => {
+                if params.get("navigationDatabase").is_some() {
+                    self.contexts = compilation::Contexts::new(&self.root, params);
+                }
                 if let Some(limit) = params["maxIndexFileSize"].as_u64() { si_core::set_file_limit(limit); }
                 si_core::scope::configure_exclusions(params);
                 let up = self.session.sync();
@@ -2561,7 +2589,8 @@ pub fn run(
                 std::thread::spawn(move || hold(&at, events));
             }
             start_index(dir.clone(), have, params["initializationOptions"]["fastPreview"] == true, None);
-            *server = Some(Server { session, opened: (0, 0), root: dir, open: HashMap::new(), lines: HashMap::new(), listing: [None, None], hidden: None, alongside: params["initializationOptions"]["alongside"].as_bool().unwrap_or(false), loading: true, waiting: Vec::new(), schedule: scheduler::Schedule::new(events.clone()) });
+            let contexts = compilation::Contexts::new(&dir, &params["initializationOptions"]);
+            *server = Some(Server { session, opened: (0, 0), root: dir, open: HashMap::new(), lines: HashMap::new(), listing: [None, None], hidden: None, contexts, alongside: params["initializationOptions"]["alongside"].as_bool().unwrap_or(false), loading: true, waiting: Vec::new(), schedule: scheduler::Schedule::new(events.clone()) });
             let mut capabilities = json!({
                 "textDocumentSync": { "openClose": true, "change": 1, "save": true },
                 "definitionProvider": true, "declarationProvider": true, "typeDefinitionProvider": true, "implementationProvider": true, "referencesProvider": true,

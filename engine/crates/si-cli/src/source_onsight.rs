@@ -51,9 +51,11 @@ impl Server {
                 ids.push(id);
             }
         }
+        // Rank within the original page. Never evict an existing binding.
+        ids.truncate(100);
+        self.rank_bindings(p, &mut ids);
         json!(ids
             .into_iter()
-            .take(100)
             .map(|i| self.entry(i))
             .collect::<Vec<_>>())
     }
@@ -135,18 +137,28 @@ impl Server {
             "references" => {
                 let mut seen = std::collections::HashSet::new();
                 let mut refs = Vec::new();
+                let index = (p["compileContext"] == true && p["membersOnly"] != true &&
+                    g.refs_to(id).len() >= limit).then(|| self.compilation());
+                let mut preferred = 0;
                 for i in 0..g.refs_to(id).len() {
                     let (&e, column) = self.g().site_to(id, i);
                     let y = self.g().syms[e.other as usize];
-                    if e.kind() == refkind::BIND || e.line() == 0 || hidden[y.file as usize]
-                        || excluded(self.g(), e.other, p) || !seen.insert((e.other, e.line(), column)) { continue; }
+                    if e.kind() == refkind::BIND || e.line() == 0 || hidden[y.file as usize] { continue; }
+                    let extra = refs.len() >= limit;
+                    if extra && (preferred >= limit || i >= limit + 32768) { break; }
+                    let active = index.as_ref().is_some_and(|idx| idx.preferred(self.g(), id, e.other, e.ambiguous()));
+                    if (extra && !active) || excluded(self.g(), e.other, p) || !seen.insert((e.other, e.line(), column)) { continue; }
                     let file = self.g().file_path(y.file).to_owned();
-                    let site = self.site_location(&file, e.line(), column, &name);
+                    let mut site = self.site_location(&file, e.line(), column, &name);
+                    if active {
+                        preferred += 1;
+                        site["compileContext"] = json!(if extra { "extra" } else { "listed" });
+                    }
                     let text = self.line_text(&file, e.line());
                     if p["membersOnly"] == true && !member_site(&text, &site) { continue; }
                     let owner = (y.kind != kind::FILE).then(|| self.entry(e.other));
                     refs.push(json!({"owner":owner,"site":site,"text":text,"call":e.kind()==refkind::CALL}));
-                    if refs.len() == limit { break; }
+                    if refs.len() == limit && index.is_none() { break; }
                 }
                 return Value::Array(refs);
             }

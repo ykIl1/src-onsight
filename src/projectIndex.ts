@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as path from 'node:path';
 import { availableParallelism } from 'node:os';
 import { LanguageClient, State, type LanguageClientOptions } from 'vscode-languageclient/node';
 import { indexExclusions } from './indexExclusions';
@@ -18,6 +19,8 @@ function readExclusions(folder: vscode.WorkspaceFolder) {
 export interface Location {
   uri: string;
   range: { start: {line: number; character: number}; end: {line: number; character: number} };
+  // Only present on Norn's bounded relation pages, never persisted.
+  compileContext?: 'listed' | 'extra';
 }
 export interface Entry extends Location {
   clangd?:'confirmed'|'different'|'supplement';
@@ -43,6 +46,29 @@ const glob = '**/*.{c,h,C,H,cpp,hpp,cxx,hxx,cc,hh,c++,h++,ipp,inl,tcc,ixx,cppm,a
 const accepted = /\.(?:[cChH]|cc|hh|[ch](?:pp|xx|\+\+)|ipp|inl|tcc|ixx|cppm|[sS]|asm|ASM|inc|INC)$/;
 function inputKey(uri:vscode.Uri) {
   return process.platform==='win32' ? uri.fsPath.toLowerCase() : uri.fsPath;
+}
+
+// Treat an explicitly selected build directory as data, even without a
+// language client. No compiler invocation, environment or shell expansion.
+export function navigationDatabase(folder:vscode.WorkspaceFolder) {
+  if (!vscode.workspace.isTrusted || folder.uri.scheme!=='file') { return; }
+  const selected=vscode.workspace.getConfiguration('source-onsight.index',folder.uri).get<unknown>('compilationDatabase');
+  let value=typeof selected==='string'?selected.trim():'';
+  if (!value) {
+    const args=vscode.workspace.getConfiguration('clangd',folder.uri).get<unknown>('arguments');
+    if (!Array.isArray(args)) { return; }
+    for (const [i,arg] of args.entries()) {
+      if (typeof arg!=='string') { continue; }
+      if (arg.startsWith('--compile-commands-dir=')) { value=arg.slice('--compile-commands-dir='.length); }
+      if (arg==='--compile-commands-dir' && typeof args[i+1]==='string') { value=args[i+1]; }
+    }
+  }
+  if (!value || /[\0\r\n]/.test(value)) { return; }
+  const local=value.replaceAll('${workspaceFolder}',()=>folder.uri.fsPath);
+  if (local.includes('${') || /^[\\/]{2}/.test(local) || /^[a-z][a-z0-9+.-]+:/i.test(local)) { return; }
+  const target=path.resolve(folder.uri.fsPath,local);
+  if (/^[\\/]{2}/.test(target)) { return; }
+  return path.basename(target)==='compile_commands.json'?target:path.join(target,'compile_commands.json');
 }
 
 // Keep new build descriptions discoverable before they reach the native
@@ -71,6 +97,8 @@ class Engine {
   private pending?: NodeJS.Timeout;
   private edits?: NodeJS.Timeout;
   private settingsTimer?: NodeJS.Timeout;
+  private database?:string;
+  private databaseWatcher?:vscode.FileSystemWatcher;
   private exclusions: ReturnType<typeof indexExclusions>;
   private dirty=new Set<string>();
   private files=new Set<string>();
@@ -90,6 +118,7 @@ class Engine {
   constructor(readonly folder: vscode.WorkspaceFolder, bin: string, private log: vscode.OutputChannel,
               private progress: (s: IndexStatus) => void, private changed: (delta:IndexDelta) => void, mode:ClangdMode) {
     this.exclusions = readExclusions(folder);
+    this.watchDatabase();
     const enabled=()=>mode.isEnabled(folder);
     this.clangd = new ClangdVerifier(folder,log,uri=>this.belongs(uri),enabled);
     this.semantic = new SemanticQueue(enabled,uri=>this.belongs(uri),()=>this.ask<Scope>('si/scope',{}));
@@ -114,7 +143,7 @@ class Engine {
           sendRequest: async (type, params, token, next) => {
             const method=typeof type==='string'?type:type.method;
             const uri=(params as {textDocument?:{uri?:string}})?.textDocument?.uri;
-            if (/^source-onsight\/(resolve|related|relatedBatch|relationBatch|localUses|fileSymbols)$/.test(method)
+            if (/^source-onsight\/(resolve|related|relatedBatch|relationBatch|localUses|fileSymbols|contextSites)$/.test(method)
                 || /^si\/(context|relation|references|assignments|locals|symbols|search)$/.test(method)
                 || (uri && /^textDocument\/(definition|declaration|typeDefinition|implementation|references|rename|prepareRename)$/.test(method))) {
               if (method==='textDocument/prepareRename' || method==='textDocument/rename') {
@@ -172,12 +201,11 @@ class Engine {
         if (e.affectsConfiguration('source-onsight',folder.uri) || e.affectsConfiguration('clangd',folder.uri)) {
           this.semantic.reset();
         }
-        if (e.affectsConfiguration('source-onsight.index',folder.uri) || e.affectsConfiguration('source-onsight.maxIndexFileSize',folder.uri)) {
+        if (e.affectsConfiguration('source-onsight.index',folder.uri) || e.affectsConfiguration('source-onsight.maxIndexFileSize',folder.uri) ||
+            e.affectsConfiguration('clangd.arguments',folder.uri)) {
           this.exclusions = readExclusions(folder);
-          clearTimeout(this.settingsTimer);
-          this.settingsTimer = setTimeout(() => {
-            void this.sync().catch(err => log.appendLine(String(err)));
-          }, 250);
+          this.watchDatabase();
+          this.scheduleSettings();
         }
       }),
       vscode.workspace.onDidChangeTextDocument(e=>{
@@ -199,10 +227,29 @@ class Engine {
       this.ready();
     });
   }
+  private scheduleSettings() {
+    this.semantic.reset();
+    clearTimeout(this.settingsTimer);
+    this.settingsTimer=setTimeout(()=>{
+      if (!this.closed) { void this.sync().catch(err=>this.log.appendLine(String(err))); }
+    },250);
+  }
+  private watchDatabase() {
+    const file=navigationDatabase(this.folder);
+    if (file===this.database) { return; }
+    this.databaseWatcher?.dispose();
+    this.database=file;
+    if (!file) { return; }
+    const watcher=this.databaseWatcher=vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(path.dirname(file),'compile_commands.json'));
+    for (const event of [watcher.onDidCreate,watcher.onDidChange,watcher.onDidDelete]) {
+      event(()=>this.scheduleSettings());
+    }
+  }
   private indexOptions() {
     const bytes=vscode.workspace.getConfiguration('source-onsight',this.folder.uri).get<number>('maxIndexFileSize',0);
     const maxIndexFileSize = Number.isSafeInteger(bytes) && bytes>0 ? Math.max(65536,bytes) : 0;
-    return { maxIndexFileSize, indexExclusions: this.exclusions.options };
+    return { maxIndexFileSize, indexExclusions: this.exclusions.options, navigationDatabase:this.database ?? null };
   }
   ignores(uri: vscode.Uri) {
     return this.exclusions.ignores(vscode.workspace.asRelativePath(uri, false));
@@ -356,6 +403,7 @@ class Engine {
     clearTimeout(this.pending);
     this.handles.forEach(h => h.dispose());
     this.watcher.dispose();
+    this.databaseWatcher?.dispose();
     await this.started.catch(() => undefined);
     await this.client.dispose();
   }

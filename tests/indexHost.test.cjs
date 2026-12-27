@@ -19,6 +19,30 @@ const location=(n,id,decl=false)=>({
   data:{symbolId:id},declaration:decl,
 });
 
+test('navigation accepts a trusted local compilation database independently of any clangd client',()=>{
+  const path=require('node:path');
+  let selected='',args=['--compile-commands-dir=build/tool'];
+  const folder={uri:{scheme:'file',fsPath:path.resolve('example')}};
+  const workspace={isTrusted:true,getConfiguration:(name,root)=>{
+    assert.equal(root,folder.uri);
+    return {get:key=>name==='clangd' ? (key==='arguments'?args:undefined) : selected};
+  }};
+  const {navigationDatabase}=load('projectIndex',{workspace},lib);
+  const db=dir=>path.resolve(folder.uri.fsPath,dir,'compile_commands.json');
+  assert.equal(navigationDatabase(folder),db('build/tool'));
+  selected='one/compile_commands.json';
+  assert.equal(navigationDatabase(folder),db('one'));
+  args=undefined;
+  selected='${workspaceFolder}/two';
+  assert.equal(navigationDatabase(folder),db('two'));
+  for (selected of ['','https://example.com','//server/share','${env:BUILD}']) {
+    assert.equal(navigationDatabase(folder),undefined);
+  }
+  selected='one';
+  workspace.isTrusted=false;
+  assert.equal(navigationDatabase(folder),undefined);
+});
+
 test('build inputs include new configs under build/.vscode, without watching caches or arbitrary JSON',()=>{
   const {isBuildInput}=load('projectIndex',api,lib);
   for (const path of ['compile_commands.json','build\\compile_flags.txt','.vscode/c_cpp_properties.json',
