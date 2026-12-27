@@ -383,11 +383,11 @@ test('overlapping and independent floating windows advertise and perform the rig
   }
 });
 
-test('a single unlabelled dropdown explains semantic supplementation and waits for confirmation',()=>{
+test('a single unlabelled dropdown explains semantic supplementation and enable-only confirmation',()=>{
   const setting=contributes.configuration.properties['source-onsight.clangd.enabled'];
   assert.equal(setting.default,false);
   assert.match(setting.markdownDescription,/\n\n- /);
-  assert.match(setting.markdownDescription,/默认关闭.*关闭.*仅使用 Norn.*开启.*异步补充符号、引用与调用关系.*重命名.*确认.*手动开启/s);
+  assert.match(setting.markdownDescription,/默认关闭.*关闭.*仅使用 Norn.*开启.*异步补充符号、引用与调用关系.*重命名.*仅开启时需要确认，关闭立即生效.*手动开启/s);
   for (const mode of [undefined,'both','context','relation']) {
     const p=page(mode), select=p.node('navigation-mode'), clangd=p.node('verify-clangd');
     assert.match(p.html,/<select id="navigation-mode" aria-label="符号分析模式" disabled>/);
@@ -418,7 +418,7 @@ test('a single unlabelled dropdown explains semantic supplementation and waits f
       send(ready);
       assert.equal(select.disabled,false);
       assert.equal(clangd.disabled,false);
-      assert.match(select.title,/仅 Norn（默认）.*先显示 Norn.*补充 C\/C\+\+ 符号、引用和调用关系.*重命名.*确认.*手动开启/s);
+      assert.match(select.title,/仅 Norn（默认）.*先显示 Norn.*补充 C\/C\+\+ 符号、引用和调用关系.*重命名.*仅开启时需要确认，关闭立即生效.*手动开启/s);
       assert(!select.title.includes(reason));
       choose('norn');
       choose('clangd');

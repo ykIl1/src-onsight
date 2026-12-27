@@ -229,7 +229,7 @@
       '仅 Norn（默认）使用内置工程索引，独立解析符号、引用和调用关系。',
       'Norn + clangd 先显示 Norn 结果，再复用官方扩展的现有服务，按需补充 C/C++ 符号、引用和调用关系。',
       '开启后，C/C++ 重命名需双方结果一致。关闭后仅使用 Norn，不会停止官方服务。',
-      '切换前需要确认。服务中断后回到仅 Norn，恢复后需手动开启。',
+      '仅开启时需要确认，关闭立即生效。服务中断后回到仅 Norn，恢复后需手动开启。',
     ].filter(Boolean).join('\n');
     mode.setAttribute('aria-description', mode.title);
   }
@@ -1194,7 +1194,7 @@
   els.navigationMode.addEventListener('change', () => {
     const { verification } = state;
     const value = els.navigationMode.value;
-    // Wait for confirmation from the host before showing a changed setting.
+    // The host publishes the saved mode after an approved opt-in or direct opt-out.
     renderVerification(verification);
     if (!verification?.root || (value !== 'norn' && value !== 'clangd')) { return; }
     const enabled = value === 'clangd';

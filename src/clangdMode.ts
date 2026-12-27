@@ -6,7 +6,7 @@ const section='source-onsight.clangd';
 const approvalKey='source-onsight.clangd.approvals';
 type Folder=vscode.WorkspaceFolder;
 type Client=ReturnType<typeof runningClient>['client'];
-type Confirm=(enabled:boolean, scope:string)=>Thenable<boolean>;
+export type ConfirmEnable=(scope:string)=>Thenable<boolean>;
 type Scope={id:string; target:vscode.ConfigurationTarget; label:string; folder?:Folder};
 type Values=Map<string,boolean|undefined>;
 const root=(folder:Folder)=>folder.uri.toString();
@@ -37,12 +37,9 @@ function available(folder:Folder) {
   try { return runningClient(officialExtension(folder.uri)).client; }
   catch { return undefined; }
 }
-const ask:Confirm=async(enabled,scope)=>{
-  const action=enabled ? '启用' : '关闭';
-  const detail=enabled
-    ? 'Norn 先显示查询结果，再复用官方扩展的 clangd 服务，按需补充 C/C++ 符号、引用和调用关系。重命名需双方结果一致。服务中断时会关闭当前工程的开关，恢复后需手动开启。'
-    : 'Source Onsight 将仅使用 Norn，停止语义补充和重命名交叉校验。官方 clangd 服务不受影响。';
-  return await vscode.window.showWarningMessage(`为${scope}${action} clangd 语义补充？`,{modal:true,detail},action)===action;
+const ask:ConfirmEnable=async scope=>{
+  const detail='Norn 先显示查询结果，再复用官方扩展的 clangd 服务，按需补充 C/C++ 符号、引用和调用关系。重命名需双方结果一致。服务中断时会关闭当前工程的开关，恢复后需手动开启。';
+  return await vscode.window.showWarningMessage(`为${scope}启用 clangd 语义补充？`,{modal:true,detail},'启用')==='启用';
 };
 
 // The persisted preference is not permission to use an arbitrary future
@@ -58,7 +55,7 @@ export class ClangdMode implements vscode.Disposable {
   private timer?:NodeJS.Timeout;
   private queue=Promise.resolve();
 
-  constructor(private log:vscode.OutputChannel, private confirm:Confirm=ask, private memory?:vscode.Memento,
+  constructor(private log:vscode.OutputChannel, private confirmEnable:ConfirmEnable=ask, private memory?:vscode.Memento,
               private ownsSettings:()=>boolean=()=>vscode.window.state.focused) {
     this.approval={...memory?.get<Record<string,string|false>>(approvalKey)};
     for (const scope of scopes()) { this.saved.set(scope.id,read(scope)); }
@@ -119,7 +116,7 @@ export class ClangdMode implements vscode.Disposable {
       if (client && this.approval[key]!==scope && !decisions.has(scope)) {
         if (!this.ownsSettings()) { continue; }
         const label=scope===key ? '文件夹 '+folder.name : scope==='user' ? '当前工作区（继承用户设置）' : '当前工作区';
-        decisions.set(scope,await this.confirm(true,label) ? client : false);
+        decisions.set(scope,await this.confirmEnable(label) ? client : false);
       }
       if (this.disposed || !localFolders().some(f=>root(f)===key)) { continue; }
       if (!client || available(folder)!==client || (this.approval[key]!==scope && decisions.get(scope)!==client)) {
@@ -207,64 +204,73 @@ export class ClangdMode implements vscode.Disposable {
     if (!scope.folder || localFolders().some(f=>root(f)===scope.id)) { this.saved.set(scope.id,value); }
   }
 
-  private async change(scope:Scope,value:boolean|undefined,valid:()=>boolean) {
+  private async change(scope:Scope,value:boolean|undefined,origin:'panel'|'settings'|'background',valid:()=>boolean=()=>true) {
     const before=this.saved.get(scope.id);
     const after=new Map(this.saved).set(scope.id,value);
-    const affected=localFolders().filter(f=>source(this.saved,f)===scope.id || source(after,f)===scope.id).map(folder=>{
-      const enable=after.get(source(after,folder))===true;
-      return {folder,enable,client:enable ? available(folder) : undefined};
-    });
-    const enabled=value ?? affected.some(f=>f.enable);
+    const folders=localFolders().filter(f=>source(this.saved,f)===scope.id || source(after,f)===scope.id);
+    // Resetting an override can expose a true preference at a parent scope.
+    const enabled=value ?? folders.some(f=>after.get(source(after,f))===true);
     if (!valid()) { return; }
-    if (enabled && (affected.some(f=>f.enable && !f.client) || (!affected.length && !localFolders().some(available)))) {
+    if (!enabled) {
+      // Native Settings has already saved the opt-out. Never restore the
+      // old true value, even briefly, in this or another window.
+      if (origin==='panel') {
+        if (read(scope)!==before) { return; }
+        await this.write(scope,value);
+        if (this.disposed) { return; }
+      } else {
+        this.saved.set(scope.id,value);
+      }
+      for (const folder of folders) {
+        this.detach(folder);
+        this.remember(folder,undefined);
+      }
+      this.changes.fire();
+      return;
+    }
+    // Only the window handling the opt-in may restore the previous
+    // setting and ask for permission. Other windows must never opt in.
+    if (origin==='background') {
+      this.saved.set(scope.id,value);
+      this.changes.fire();
+      return;
+    }
+    if (origin==='settings') { await this.write(scope,before); }
+    const affected=folders.map(folder=>({folder,client:available(folder)}));
+    if (affected.some(f=>!f.client) || (!affected.length && !localFolders().some(available))) {
       void vscode.window.showWarningMessage('请在受信任的工程中打开 C/C++ 文件，等待官方 clangd 服务就绪后再开启。');
       return;
     }
-    if (!await this.confirm(enabled,scope.label) || this.disposed || !valid() ||
+    if (!await this.confirmEnable(scope.label) || this.disposed || !valid() ||
         read(scope)!==before || !scopes().some(s=>s.id===scope.id) ||
         affected.some(f=>!localFolders().some(current=>root(current)===root(f.folder)) ||
-          (f.enable && available(f.folder)!==f.client))) { return; }
+          available(f.folder)!==f.client)) { return; }
     await this.write(scope,value);
     if (this.disposed || read(scope)!==value) { return; }
     const roots=new Set(localFolders().map(root));
     const remaining=affected.filter(f=>roots.has(root(f.folder)));
     // The service can stop while VS Code writes settings. Never bind that
     // consent to a replacement client or leave a fresh opt-in on disk.
-    if (remaining.some(f=>f.enable && available(f.folder)!==f.client)) {
+    if (remaining.some(f=>available(f.folder)!==f.client)) {
       await this.write(scope,before);
       return;
     }
     for (const {folder,client} of remaining) {
-      if (client) {
-        this.attach(folder,client);
-      } else {
-        this.detach(folder);
-        this.remember(folder,undefined);
-      }
+      if (client) { this.attach(folder,client); }
     }
     this.changes.fire();
   }
 
   private async settingsChanged(focused:boolean) {
-    // VS Code only provides onDidChangeConfiguration. Restore the exact
-    // previous value (including absence) before asking. Serialized events
-    // observe our own writes as already accepted, never as new requests.
+    // Serialized events observe our own writes as already accepted, never
+    // as new requests. Only an opt-in needs a rollback before prompting.
     for (const scope of scopes()) {
       const value=read(scope), previous=this.saved.get(scope.id);
       if (value===previous || this.disposed) { continue; }
-      // Even folder settings can be shared across windows. A background
-      // window must never roll them back or issue a second prompt. Block
-      // reads immediately, but preserve the session until focus returns:
-      // the owner can still restore the original value while confirming.
-      if (!focused || !this.ownsSettings()) {
-        this.saved.set(scope.id,value);
-        this.changes.fire();
-        continue;
-      }
-      await this.write(scope,previous);
+      const owner=focused && this.ownsSettings();
       if (value===undefined || typeof value==='boolean') {
-        await this.change(scope,value,()=>true);
-      }
+        await this.change(scope,value,owner?'settings':'background');
+      } else if (owner) { await this.write(scope,previous); }
     }
   }
 
@@ -273,7 +279,7 @@ export class ClangdMode implements vscode.Disposable {
       if (enabled===this.isEnabled(folder) || !localFolders().some(f=>root(f)===root(folder))) { return; }
       const id=vscode.workspace.workspaceFile ? root(folder) : 'workspace';
       const scope=scopes().find(s=>s.id===id);
-      if (scope) { await this.change(scope,enabled,valid); }
+      if (scope) { await this.change(scope,enabled,'panel',valid); }
     });
   }
 

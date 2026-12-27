@@ -4,7 +4,7 @@ import { LanguageClient, State, type LanguageClientOptions } from 'vscode-langua
 import { indexExclusions } from './indexExclusions';
 import { watchGitHead } from './gitChanges';
 import { ClangdVerifier, mergeLocations } from './clangd';
-import { ClangdMode } from './clangdMode';
+import { ClangdMode, type ConfirmEnable } from './clangdMode';
 import { SemanticQueue, type SemanticQuery, type Scope } from './semantic';
 import { showProjectSearch } from './symbolViews';
 import type { CallHierarchyItem } from 'vscode-languageclient/node';
@@ -378,8 +378,8 @@ export class ProjectIndex {
   private shutdown?: Promise<void>;
   private readonly folders: vscode.Disposable;
   constructor(private context: vscode.ExtensionContext, private log: vscode.OutputChannel,
-              confirm?:(enabled:boolean,scope:string)=>Thenable<boolean>) {
-    this.mode=new ClangdMode(log,confirm,context.workspaceState,
+              confirmEnable?:ConfirmEnable) {
+    this.mode=new ClangdMode(log,confirmEnable,context.workspaceState,
       context.extensionMode===vscode.ExtensionMode.Test ? ()=>true : undefined);
     const select=(editor?:vscode.TextEditor)=>{
       const root=editor && vscode.workspace.getWorkspaceFolder(editor.document.uri);

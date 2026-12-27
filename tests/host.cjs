@@ -227,20 +227,21 @@ async function testClangd(){
     await cmd('__confirmClangd',true);
     await config.update('enabled',true,v.ConfigurationTarget.Workspace);
     await until(d=>d.state.verification?.enabled && setting());
-    await cmd('__confirmClangd',false);
     await config.update('enabled',false,v.ConfigurationTarget.Workspace);
-    await until(d=>d.state.verification?.enabled && setting());
-    assert.equal((await status()).enabled,true);
+    await until(d=>!d.state.verification?.enabled && !setting());
+    assert.equal((await status()).enabled,false);
     await cmd('__confirmClangd',true);
+    await cmd('__setVerification',true,root);
+    await until(d=>d.state.verification?.enabled && setting());
     await cmd('__setVerification',false,root);
     await until(d=>d.state.verification && !d.state.verification.enabled && d.state.verification.available);
+    assert.equal(setting(),false);
     assert.equal((await status()).enabled,false);
     assert.equal((await ask('source-onsight/resolve'))[0]?.clangd,undefined);
     assert.equal(client(),replacement);
     assert(replacement.isRunning());
-    log('Explicit re-enable after restart, settings confirmation and service ownership OK');
+    log('Explicit re-enable after restart, enable-only confirmation, direct disable and service ownership OK');
   } finally {
-    await cmd('__confirmClangd',true);
     await config.update('enabled',undefined,v.ConfigurationTarget.Workspace);
     if (editor.document.isDirty) { await v.commands.executeCommand('workbench.action.files.revert'); }
   }

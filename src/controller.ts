@@ -45,6 +45,7 @@ import { FloatingViews } from './floatingViews';
 import { ToolbarShortcuts } from './shortcuts';
 import { fileNameFromUri } from './core';
 import { ProjectIndex, type IndexDelta } from './projectIndex';
+import type { ConfirmEnable } from './clangdMode';
 
 const VIEW_ID = 'source-onsight.contextRelation';
 const PANE_STATE_KEY = 'source-onsight.openPanes';
@@ -142,7 +143,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   private readonly statusRelation: vscode.StatusBarItem;
   private readonly disposables: vscode.Disposable[] = [];
 
-  constructor(private readonly context: vscode.ExtensionContext, confirm?:(enabled:boolean,scope:string)=>Thenable<boolean>) {
+  constructor(private readonly context: vscode.ExtensionContext, confirmEnable?:ConfirmEnable) {
     const configuration = vscode.workspace.getConfiguration('source-onsight');
     const saved = context.workspaceState.get<PanelState['panes']>(PANE_STATE_KEY);
     this.panes = { context: saved?.context !== false, relation: saved?.relation !== false };
@@ -155,7 +156,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     this.verificationDocument = this.lastEditor?.document;
 
     this.log = vscode.window.createOutputChannel('Source Onsight');
-    this.projectIndex = new ProjectIndex(context, this.log,confirm);
+    this.projectIndex = new ProjectIndex(context, this.log,confirmEnable);
     this.service = new SymbolService(this.projectIndex);
     this.builder = new RelationBuilder(this.service, readConfig);
     this.state = this.emptyState();

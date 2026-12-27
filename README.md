@@ -80,7 +80,7 @@ Source Onsight 适用于 Windows x64，要求 VS Code 1.90 或以上。打开扩
 **默认使用“仅 Norn”。** Norn 始终负责工程索引，独立提供符号查找、引用、调用关系和重命名。工具栏下拉框可以切换到“Norn + clangd”，悬停可查看两种模式的区别。也可以在 Source Onsight 设置中搜索 `source-onsight.clangd.enabled`。
 
 - **开启条件。** 在受信任的本地工作区中，打开 C/C++ 文件并等待[官方 clangd 扩展](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.vscode-clangd)就绪。Source Onsight 通过[公开接口](https://github.com/clangd/vscode-clangd/blob/master/api/README.md)使用正在运行的服务。无需配置路径，不会启动或停止 clangd 进程。编译参数、后台索引和未保存文档的同步由官方扩展管理。
-- **切换与确认。** 工具栏的选择只作用于当前工程文件夹。打开和关闭均需确认，取消后保留原模式。VS Code 原生设置在写入后才通知扩展，因此从设置页切换时，开关会先还原，确认后再保存并生效。
+- **切换与确认。** 工具栏的选择只作用于当前工程文件夹。仅开启时需要确认，取消后保留原模式。关闭立即生效，不弹出确认框。VS Code 原生设置在写入后才通知扩展，因此从设置页开启时，开关会先还原，确认后再保存并生效。重置设置后若会继承上层的开启选项，同样需要确认。
 - **不可用时。** 共享服务不可用或当前文件不受支持时，显示“仅 Norn”，另一个选项置灰。服务中断或重启后需手动重新开启。若原设置继承自上层，工作区会记住停用状态，保留上层设置。仅切到汇编等不支持的文件不会重置其他文件的选择。
 - **开启后。** 面板先显示 Norn 结果。光标稳定后，clangd 按需补充定义、文件符号和工程搜索结果，并帮助区分重载。关系树按当前关系类型或手动展开的节点补充一层引用、调用者或被调用者。补充项有来源标记，独有项不会写回 Norn 索引。汇编和条件分支浏览仍由 Norn 提供。
 - **性能与限制。** 每个工程串行处理后台补充任务，取消过期请求并短期复用结果。标准定义与引用请求可复用已完成的查询。共享服务超时、后台索引未完成或结果被截断时，保留已有 Norn 结果。为限制 I/O，每次调用关系补充最多核对 64 个未打开文件，单文件不超过 1 MiB，合计不超过 8 MiB。取址或无法确认的间接调用不作为新的直接调用加入。
@@ -123,7 +123,7 @@ npm run package
 
 `npm run engine` 构建 Rust 后端并生成依赖许可清单。`npm test` 使用临时样例目录验证 CLI 与 LSP。宿主测试也使用独立的用户数据目录和扩展目录。可运行 `pwsh -File tests/host.ps1 -CodePath "D:\tools\VSCode\Code.exe"` 指定便携版本。调试时可在源码目录按 F5 启动扩展开发宿主。
 
-默认宿主测试覆盖未安装官方扩展的情形。验证共享服务时，指定已有的官方扩展目录，在隔离的 VS Code 用户配置中运行以下命令。测试用的 `-ClangdPath` 只传给官方扩展，若 `clangd.exe` 在 PATH 中可省略。测试覆盖开关确认与取消、重载运算符、宏生成符号、引用与双向调用、未保存编辑、重命名预览，以及停服后手动重新启用。
+默认宿主测试覆盖未安装官方扩展的情形。验证共享服务时，指定已有的官方扩展目录，在隔离的 VS Code 用户配置中运行以下命令。测试用的 `-ClangdPath` 只传给官方扩展，若 `clangd.exe` 在 PATH 中可省略。测试覆盖开启确认与取消、直接关闭、重载运算符、宏生成符号、引用与双向调用、未保存编辑、重命名预览，以及停服后手动重新启用。
 
 ```powershell
 pwsh -File tests/host.ps1 -ClangdExtensionPath "C:\path\to\llvm-vs-code-extensions.vscode-clangd-0.6.0" -ClangdPath "C:\LLVM\bin\clangd.exe"

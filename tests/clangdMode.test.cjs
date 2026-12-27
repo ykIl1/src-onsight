@@ -65,8 +65,8 @@ function fixture(t,{multi=false,initial={},focused=true,installed=true,memory={}
   const {ClangdMode}=load('clangdMode',api,{'./clangd':load('clangd',api)});
   const state={values,writes,prompts,warnings,errors,service,client,edit,workspace,folders,extensions,memory,changes,roots,
     approve:async()=>true};
-  const mode=new ClangdMode({appendLine:s=>errors.push(s)},async(enabled,scope)=>{
-    prompts.push([enabled,scope,{...values}]);
+  const mode=new ClangdMode({appendLine:s=>errors.push(s)},async scope=>{
+    prompts.push({scope,before:{...values}});
     return state.approve();
   },{get:key=>memory[key],async update(key,value){memory[key]=value;}});
   t.after(()=>{mode.dispose();assert.deepEqual(errors,[]);});
@@ -74,8 +74,8 @@ function fixture(t,{multi=false,initial={},focused=true,installed=true,memory={}
   return {...state,mode,setFocus,setApproval:fn=>state.approve=fn};
 }
 
-test('a panel change is inert until confirmed and rechecks its root and client',async t=>{
-  const {mode,folders:[folder],setApproval,service,writes,client}=fixture(t);
+test('the panel checks consent, root and client on enable and immediately applies a valid disable',async t=>{
+  const {mode,folders:[folder],setApproval,service,writes,client,prompts}=fixture(t);
   assert(!mode.isEnabled(folder));
   let settle;
   setApproval(()=>new Promise(resolve=>settle=resolve));
@@ -97,14 +97,19 @@ test('a panel change is inert until confirmed and rechecks its root and client',
   await mode.setEnabled(folder,true);
   assert(mode.isEnabled(folder));
   setApproval(async()=>false);
-  await mode.setEnabled(folder,false);
+  await mode.setEnabled(folder,false,()=>false);
   assert(mode.isEnabled(folder));
   assert.deepEqual(writes,[['workspace',true]]);
+  await mode.setEnabled(folder,false);
+  assert(!mode.isEnabled(folder));
+  assert.equal(prompts.length,3);
+  assert.deepEqual(writes,[['workspace',true],['workspace',false]]);
+  assert.equal(service.client.states.handlers.size,0);
   assert.equal(service.activations,0);
 });
 
-test('native Settings edits restore exact prior values before the prompt, with no duplicate prompt',async t=>{
-  const {mode,folders:[folder],edit,setApproval,values,prompts}=fixture(t);
+test('native Settings restores the exact prior value only for enabling and never rewrites a disable',async t=>{
+  const {mode,folders:[folder],edit,setApproval,values,prompts,writes}=fixture(t);
   await tick();
   let settle;
   setApproval(()=>new Promise(resolve=>settle=resolve));
@@ -121,19 +126,46 @@ test('native Settings edits restore exact prior values before the prompt, with n
   await tick();
   assert(mode.isEnabled(folder));
   assert.deepEqual(values,{workspace:true});
-  for(const accepted of [false,true]) {
-    edit('workspace',false);
+  const count=writes.length;
+  edit('workspace',false);
+  await tick();
+  assert.equal(values.workspace,false);
+  assert(!mode.isEnabled(folder));
+  assert.equal(writes.length,count);
+  assert.deepEqual(prompts.map(p=>p.before),[{},{}]);
+});
+
+test('resetting a true setting to the default disables directly at every scope',async t=>{
+  for (const scope of ['one','workspace','user']) {
+    const {mode,folders:[a,b],edit,values,prompts,writes,service}=fixture(t,{multi:true,initial:{[scope]:true}});
     await tick();
-    assert.equal(values.workspace,true);
-    assert(mode.isEnabled(folder));
-    settle(accepted);
+    assert(mode.isEnabled(a));
+    edit(scope,undefined);
     await tick();
-    assert.equal(values.workspace,!accepted);
-    assert.equal(mode.isEnabled(folder),!accepted);
+    assert(!mode.isEnabled(a) && !mode.isEnabled(b));
+    assert.equal(service.client.states.handlers.size,0);
+    assert.deepEqual(values,{});
+    assert.equal(prompts.length,1);
+    assert.deepEqual(writes,[]);
   }
-  assert.deepEqual(prompts.map(([enabled,,before])=>[enabled,before]),[
-    [true,{}],[true,{}],[false,{workspace:true}],[false,{workspace:true}],
-  ]);
+});
+
+test('resetting a false override still asks before inheriting a true preference',async t=>{
+  const initial={workspace:true,one:false};
+  const {mode,folders:[a,b],edit,values,prompts,setApproval}=fixture(t,{multi:true,initial});
+  await tick();
+  assert(!mode.isEnabled(a) && mode.isEnabled(b));
+  setApproval(async()=>false);
+  edit('one',undefined);
+  await tick();
+  assert(!mode.isEnabled(a) && mode.isEnabled(b));
+  assert.deepEqual(values,initial);
+  assert.deepEqual(prompts.at(-1),{scope:'文件夹 one',before:initial});
+  setApproval(async()=>true);
+  edit('one',undefined);
+  await tick();
+  assert(mode.isEnabled(a) && mode.isEnabled(b));
+  assert.equal(prompts.length,3);
 });
 
 test('global, workspace and folder overrides remain independent when values are reset',async t=>{
@@ -349,8 +381,8 @@ test('replacement during a settings write cannot bind the new service to an old 
   assert(!mode.isEnabled(folder));
 });
 
-test('a failed rollback of a native disable revokes only the affected root immediately',async t=>{
-  const {mode,folders:[a,b],service,edit,errors,values}=fixture(t,{multi:true});
+test('a native disable detaches only the affected root, even when subsequent writes are blocked',async t=>{
+  const {mode,folders:[a,b],service,edit,prompts,writes,values}=fixture(t,{multi:true});
   await mode.setEnabled(a,true);
   await mode.setEnabled(b,true);
   let events=0;
@@ -358,7 +390,8 @@ test('a failed rollback of a native disable revokes only the affected root immed
   service.failWrite=true;
   edit('one',false);
   await tick();
-  assert.match(errors.shift(),/read-only settings/);
+  assert.equal(prompts.length,2);
+  assert.deepEqual(writes,[['one',true],['two',true]]);
   assert.equal(events,1);
   assert.deepEqual(values,{one:false,two:true});
   assert(!mode.state(a).enabled);
@@ -386,31 +419,26 @@ test('a passive window never writes shared .vscode settings or repeats the owner
   }
 });
 
-test('transient global disable + rollback does not revoke another window’s existing approval',async t=>{
-  const {mode,folders:[a],edit,writes,prompts,setFocus,service,client}=fixture(t,{initial:{user:true}});
+test('a global disable also revokes background consent before focus returns',async t=>{
+  const {mode,folders:[a],edit,writes,prompts,setFocus,service}=fixture(t,{initial:{user:true}});
   await tick();
   assert(mode.isEnabled(a));
   setFocus(false);
   edit('user',false);
   await tick();
   assert(!mode.isEnabled(a));
+  assert.equal(service.client.states.handlers.size,0);
   edit('user',true);
   await tick();
+  assert(!mode.isEnabled(a));
   setFocus(true);
   await tick();
-  assert(mode.isEnabled(a));
+  assert(!mode.isEnabled(a));
   assert.equal(prompts.length,1);
   assert.deepEqual(writes,[]);
-  setFocus(false);
-  edit('user',false);
-  await tick();
-  service.client=client();
-  edit('user',true);
-  await tick();
-  assert(!mode.isEnabled(a),'a change of client must still invalidate approval');
 });
 
-test('a passive window drops stale permissions when a confirmed disable survives focus change',async t=>{
+test('a passive window drops stale permissions when a workspace disable survives focus change',async t=>{
   const {mode,folders:[a],edit,setFocus,service,client,writes}=fixture(t,{initial:{workspace:true}});
   await tick();
   setFocus(false);
