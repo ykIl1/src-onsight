@@ -574,7 +574,7 @@
           "type": "boolean",
           "scope": "resource",
           "default": false,
-          "markdownDescription": "启用 C/C++ 语义校验，默认关闭。Norn 始终负责索引和关系树。在受信任的工作区复用[官方 clangd 扩展](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.vscode-clangd)核对定义、标准引用查询和重命名。服务不可用时保留 Norn 导航，暂停需要校验的重命名。"
+          "markdownDescription": "**使用 clangd 按需补充 C/C++ 语义信息，默认关闭。**\n\n- **关闭**时，Source Onsight 仅使用 Norn 索引，独立提供符号、引用、调用关系和重命名。\n- **开启**后，先显示 Norn 结果，再复用[官方 clangd 扩展](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.vscode-clangd)正在运行的服务，异步补充符号、引用与调用关系。C/C++ 重命名需双方结果一致。汇编仍由 Norn 解析。\n\n请在受信任的本地工程中打开 C/C++ 文件，等待官方服务就绪。切换前需要确认。服务中断时回到仅 Norn，恢复后需手动开启。Source Onsight 不会另启或停止 clangd 进程。"
         },
         "source-onsight.index.excludeDirectories": {
           "order": 2,

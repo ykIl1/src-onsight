@@ -15,7 +15,7 @@ import type {
   WorkspaceAnalyzerConfig,
 } from './internal';
 import { relationModeLabel } from './internal';
-import type { RelationRow, SymbolService } from './symbolService';
+import type { Direction, RelationRow, SymbolService } from './symbolService';
 
 interface BuildState {
   nodeMap: Map<string, HostNode>;
@@ -335,6 +335,91 @@ export class RelationBuilder {
     return tree;
   }
 
+  // Render just the enriched layer privately. Keep existing node IDs and
+  // descendants, so a late result never collapses an expanded branch.
+  async supplement(tree:HostRelationTree,parent:HostNode,direction:Direction,row:RelationRow,stale:()=>boolean) {
+    if (!parent.symbol || parent.cycle || stale()) { return false; }
+    const left=parent===tree.root && tree.mode==='both' && direction==='callers';
+    const previous=parent===tree.root ? (left?tree.left:tree.right) : parent.children;
+    const state=this.stateForExpansion(tree);
+    let slots=Math.max(0,state.options.maxNodes-tree.nodeMap.size);
+    // Apply the global budget after matching identities, so a new row that
+    // sorts before an expanded branch cannot evict that branch.
+    state.nodeCount=0;
+    const args=[parent.symbol,1,collectAncestorKeys(parent),'pending-',parent,state,stale] as const;
+    const fresh=direction==='callees' ? await this.buildCalleeChildren(...args,row)
+      : await this.buildCallerChildren(...args,direction,row);
+    if (stale() || !fresh.length) { return false; }
+    const identity=(node:HostNode)=>JSON.stringify([node.symbol?.key ?? normalizeUriForComparison(node.openLocation.uri),
+      node.siteName,node.symbol?.entry.through,node.symbol?.entry.viaMacro,node.symbol?.entry.pointer]);
+    const prior=new Map<string,HostNode[]>();
+    for (const node of previous) {
+      const id=identity(node);
+      const group=prior.get(id);
+      if (group) { group.push(node); } else { prior.set(id,[node]); }
+    }
+    tree.nativeWarnings ??= tree.warnings;
+    const layers=tree.nativeLayers ??= new Map<string,HostNode[]>();
+    const branch=parent===tree.root ? (left?'left':'right') : parent.id;
+    if (!layers.has(branch)) { layers.set(branch,previous); }
+    let next=0;
+    const layer:HostNode[]=[];
+    for (const node of fresh) {
+      const old=prior.get(identity(node))?.shift();
+      if (old) {
+        node.id=old.id;
+        node.children=old.children;
+        for (const child of node.children) { child.parent=node; }
+      } else {
+        if (!slots) { state.truncated=true; continue; }
+        slots--;
+        do { node.id=parent.id+'-semantic-'+direction+'-'+next++; } while (tree.nodeMap.has(node.id));
+      }
+      layer.push(node);
+      tree.nodeMap.set(node.id,node);
+    }
+    // The per-symbol cap can omit a native row from the fresh candidates.
+    // Preserve all previously displayed rows, including unexpanded leaves.
+    for (const group of prior.values()) { layer.push(...group); }
+    if (parent!==tree.root) { parent.children=layer; parent.expandable=true; }
+    else if (left) { tree.left=layer; }
+    else { tree.right=layer; }
+    state.warnings.delete('未找到符合当前关系类型的节点。');
+    if (state.truncated) { state.warnings.add('关系节点已达到上限，部分分支未展开。'); }
+    tree.warnings=[...state.warnings];
+    tree.totalNodes=tree.nodeMap.size;
+    tree.counts=countTree(tree.left,tree.right,tree.nodeMap);
+    return true;
+  }
+
+  restoreNative(tree:HostRelationTree) {
+    const layers=tree.nativeLayers;
+    if (!layers) { return false; }
+    // Roll back only supplemented layers. Keep subsequent native expansions
+    // by matching stable node IDs, including in a cloned or locked tab.
+    const nodes=new Map([[tree.root.id,tree.root]]);
+    if (tree.declaration) { nodes.set(tree.declaration.id,tree.declaration); }
+    const visit=(group:HostNode[],parent:HostNode)=>{
+      for (const node of group) {
+        nodes.set(node.id,node);
+        node.parent=parent;
+        node.children=layers.get(node.id) ?? tree.nodeMap.get(node.id)?.children ?? node.children;
+        visit(node.children,node);
+      }
+    };
+    tree.left=layers.get('left') ?? tree.left;
+    tree.right=layers.get('right') ?? tree.right;
+    visit(tree.left,tree.root);
+    visit(tree.right,tree.root);
+    tree.nodeMap=nodes;
+    tree.totalNodes=nodes.size;
+    tree.counts=countTree(tree.left,tree.right,nodes);
+    tree.warnings=tree.nativeWarnings ?? [];
+    delete tree.nativeLayers;
+    delete tree.nativeWarnings;
+    return true;
+  }
+
   private expansionChildren(
     node: HostNode, effectiveMode: RelationMode, levels: number, state: BuildState, isStale: () => boolean,
   ): Promise<HostNode[]> {
@@ -462,6 +547,10 @@ export class RelationBuilder {
         state,
         group.references.length,
       );
+      if (group.references.some(r=>r.clangd)) {
+        node.tags=Array.from(new Set([...(node.tags ?? []),'clangd 补充']));
+        if (!caller) { node.kindLabel='引用位置'; }
+      }
       node.readCount = group.reads;
       node.writeCount = group.writes;
       node.sites = group.sites;

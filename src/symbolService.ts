@@ -2,6 +2,8 @@
 import * as vscode from 'vscode';
 import { fileNameFromUri, locationKey } from './core';
 import { ContextSnapshots } from './contextSnapshots';
+import { mergeDefinitions, semanticDefinitions } from './semanticDefinition';
+import { mergeRelations, queryRelations } from './semanticRelations';
 import { ProjectIndex, type Entry, type Location } from './projectIndex';
 import type { SourceLocation, ContextMatchView, ContextViewKind, TrackingMode } from './protocol';
 import type { HostSymbol, HostReference, HostNodeSite, HostContext, ContextFocus, WorkspaceAnalyzerConfig } from './internal';
@@ -17,6 +19,8 @@ function location(l: Location): SourceLocation {
 function pos(l: SourceLocation) {
   return {textDocument:{uri:l.uri},position:{line:l.startLine,character:l.startCharacter}};
 }
+const supplemental=(s:HostSymbol)=>s.entry.clangd==='supplement' && !s.entry.data.symbolId;
+export type Direction='references'|'callers'|'callees';
 function isLocal(s: HostSymbol) { return ['local','parameter'].includes(s.entry.kind); }
 function toSymbol(e: Entry): HostSymbol {
   const definition=location(e);
@@ -26,7 +30,7 @@ function toSymbol(e: Entry): HostSymbol {
   if (e.through) { tags.push('经 ' + e.through); }
   if (e.pointer) { tags.push('函数指针'); }
   if (e.certain===false) { tags.push('候选'); }
-  if (e.clangd) { tags.push(e.clangd==='confirmed'?'clangd 确认':'clangd 结果不同'); }
+  if (e.clangd) { tags.push(e.clangd==='confirmed'?'clangd 确认':'clangd 补充'); }
   if (e.declaration) { tags.push('声明'); }
   const kindLabel=isLabel ? '汇编标签' : labels[e.kind] ?? e.kind;
   // Keep distinct presentation keys for separate roots and source locations,
@@ -42,7 +46,7 @@ function toSymbol(e: Entry): HostSymbol {
 }
 type QueryGuard = (()=>boolean) & {token?:vscode.CancellationToken};
 function check(stale:()=>boolean) { if (stale()) { throw new AnalysisCancelledError(); } }
-interface Use { owner?: Entry; site:Location; text:string; call?:boolean }
+interface Use { owner?: Entry; site:Location; text:string; call?:boolean; clangd?:'supplement' }
 export type RelationRow = {entries?:Entry[]; uses?:Use[]};
 function roleAt(text:string, at:number, end:number):HostNodeSite['role'] {
   if (/^\s*(?:\+\+|--|(?:>>|<<|[-+*/%&|^])?=(?!=))/.test(text.slice(end)) || /(?:\+\+|--)\s*$/.test(text.slice(0,at))) { return 'write'; }
@@ -94,6 +98,37 @@ export class SymbolService {
     return {symbol:matchSymbols[0],matchSymbols,matches:matchSymbols.map((s,index)=>({
       index,label:s.name,kindLabel:s.kindLabel,detail:s.detail}))};
   }
+  async supplementDefinitions(doc:vscode.TextDocument,position:vscode.Position,native:HostSymbol[],stale:QueryGuard) {
+    const range=doc.getWordRangeAtPosition(position,/\b[a-zA-Z_][a-zA-Z_0-9]*\b/);
+    const entries=native.map(s=>s.entry);
+    const key='definition:'+JSON.stringify(native.map(s=>s.key));
+    const peers=await this.index.semantic(doc.uri.toString(),position,key,
+      query=>semanticDefinitions(query,entries,range && doc.getText(range)),stale.token);
+    if (!peers?.length || stale()) { return; }
+    const matchSymbols=mergeDefinitions(entries,peers).map(e=>{
+      const symbol=toSymbol(e);
+      const existing=native.find(s=>s.key===symbol.key);
+      return existing ?? symbol;
+    });
+    return {symbol:matchSymbols[0],matchSymbols,matches:matchSymbols.map((s,index)=>({
+      index,label:s.name,kindLabel:s.kindLabel,detail:s.detail}))};
+  }
+  async supplementRelations(s:HostSymbol,direction:Direction,stale:QueryGuard,anchor?:SourceLocation) {
+    const target=anchor ?? s.definition;
+    const config=readConfig();
+    const peer=await this.index.semantic(target.uri,pos(target).position,'relations:'+direction+':'+s.key,
+      query=>queryRelations(s,direction,query,config),stale.token);
+    if (stale() || !(peer?.entries?.length || peer?.uses?.length)) { return; }
+    const native:RelationRow=direction==='references'
+      ? {uses:await this.related<Use>(s,direction,undefined,false,stale)}
+      : {entries:await this.relation(s,direction,stale)};
+    if (stale()) { return; }
+    if (native.uses && native.uses.length>=config.maxReferences) { return; }
+    if (direction==='callers' && native.entries &&
+        native.entries.reduce((n,e)=>n+(e.sites?.length ?? 0),0)>=config.maxReferences) { return; }
+    const merged=mergeRelations(native,peer,direction,config.maxReferences);
+    if (merged!==native) { return merged; }
+  }
   async refreshRoot(s:HostSymbol) {
     const current=await this.resolve(s.definition);
     const same=(entry:Entry)=>s.entry.data.symbolId
@@ -108,7 +143,7 @@ export class SymbolService {
     return closest ? toSymbol(closest) : s;
   }
   async findDeclarationFromReferences(s:HostSymbol,stale:()=>boolean) {
-    if (isLocal(s) || s.declaration) { return; }
+    if (isLocal(s) || s.declaration || supplemental(s)) { return; }
     const rows=this.declarations.get(s.key) ?? await this.resolve(s.definition,false,stale);
     check(stale);
     const d=rows.find(r=>r.entry.declaration && (!s.entry.data.symbolId || s.entry.data.symbolId===r.entry.data.symbolId));
@@ -122,6 +157,7 @@ export class SymbolService {
     return {...pos(s.definition),item:isLocal(s)?undefined:s.entry.data,mode,limit,membersOnly,...(mode==="references"?this.filters():{})};
   }
   private related<T>(s:HostSymbol,mode:string,limit?:number,membersOnly=false,stale?:QueryGuard) {
+    if (supplemental(s)) { return Promise.resolve<T[]>([]); }
     return this.index.ask<T[]>('source-onsight/related',this.relatedParams(s,mode,limit,membersOnly),s.definition.uri,stale?.token);
   }
   private relationParams(s:HostSymbol,direction:string) {
@@ -129,13 +165,16 @@ export class SymbolService {
       ...(direction==="callers"?this.filters():{})};
   }
   private async relation(s:HostSymbol,direction:string,stale:QueryGuard) {
+    if (supplemental(s)) { return []; }
     const answer=await this.index.ask<RelationRow>('si/relation',this.relationParams(s,direction),s.definition.uri,stale.token);
     return answer?.entries ?? [];
   }
   async prefetch(symbols:HostSymbol[],mode:'callers'|'callees'|'references',stale:QueryGuard) {
     check(stale);
-    const uri=symbols[0].definition.uri;
     const rows=new Map<string,RelationRow>();
+    symbols=symbols.filter(s=>!supplemental(s));
+    if (!symbols.length) { return rows; }
+    const uri=symbols[0].definition.uri;
     if (mode==='references') {
       const requests=symbols.map(s=>this.relatedParams(s,mode));
       const answers=await this.index.ask<Use[][]>('source-onsight/relatedBatch',{requests},uri,stale.token);
@@ -168,16 +207,18 @@ export class SymbolService {
       for (const u of uses) {
         const caller=u.owner?toSymbol(u.owner):undefined;
         const l=location(u.site);
-        const role=u.call?'call':s.isVariable?roleAt(u.text,l.startCharacter,l.endCharacter):'reference';
-        items.push({location:l,role,lineText:u.text,caller,callerName:caller?.name??fileNameFromUri(l.uri)});
+        const role=u.call?'call':s.isVariable && (!u.clangd || u.text)?roleAt(u.text,l.startCharacter,l.endCharacter):'reference';
+        items.push({location:l,role,lineText:u.text,caller,clangd:u.clangd,callerName:caller?.name??fileNameFromUri(l.uri)});
       }
     }
     const excluded=new Set(config.excludedSymbols);
     const valid=items.filter(i=>!excluded.has(i.callerName) && !(config.excludeMacros && i.caller?.isMacro));
+    const merged=row?.uses?.some(u=>u.clangd) || row?.entries?.some(e=>e.clangd==='supplement');
+    const itemsToShow=merged ? valid.slice(0,config.maxReferences) : valid;
     if (config.sortReferencesByFile) {
-      valid.sort((a,b)=>a.location.uri.localeCompare(b.location.uri)||a.location.startLine-b.location.startLine);
+      itemsToShow.sort((a,b)=>a.location.uri.localeCompare(b.location.uri)||a.location.startLine-b.location.startLine);
     }
-    return {items:valid.slice(0,config.maxReferences),truncated:valid.length>config.maxReferences};
+    return {items:itemsToShow.slice(0,config.maxReferences),truncated:valid.length>config.maxReferences};
   }
   async getCallees(s:HostSymbol,stale:QueryGuard,row?:RelationRow) {
     const entries=row?.entries ?? await this.relation(s,'callees',stale);
@@ -223,6 +264,7 @@ export class SymbolService {
       sites:(e.sites??[]).map(site=>({location:location(site),role:'call' as const}))}));
   }
   async getType(s:HostSymbol,stale:QueryGuard) {
+    if (supplemental(s)) { return; }
     const locations=await this.index.ask<Location[]>('textDocument/typeDefinition',pos(s.definition),s.definition.uri,stale.token);
     check(stale);
     if (!locations?.length) { return undefined; }
@@ -269,7 +311,7 @@ export class SymbolService {
     return {items:[...groups.values()],truncated:refs.length>max};
   }
   async getDeclarationSites(s:HostSymbol) {
-    const hits=this.declarations.get(s.key) ?? await this.resolve(s.definition);
+    const hits=supplemental(s)?[s]:this.declarations.get(s.key) ?? await this.resolve(s.definition);
     return hits.filter(m=>!s.entry.data.symbolId || m.entry.data.symbolId===s.entry.data.symbolId)
       .map(symbol=>({symbol,role:symbol.entry.declaration?'declaration':'definition'}));
   }
@@ -317,6 +359,7 @@ export class SymbolService {
       symbol,
       targetName,
       focusLocation: focus?.location,
+      notice:displaySymbol.entry.clangd==='supplement'?'clangd 补充':undefined,
       fileUri: location.uri,
       matches,
       activeMatch,

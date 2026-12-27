@@ -32,7 +32,7 @@
   }
   function open(i,beside) {
     const page=Math.floor(i/size), row=i%size;
-    if (pages.get(page)?.[row]) host.postMessage({type:'open',page,row,beside});
+    if (pages.get(page)?.[row]) host.postMessage({type:'open',page,row,beside,seq});
   }
   function fragment(name) {
     const span=document.createElement('span');
@@ -78,11 +78,12 @@
       const row=document.createElement('div');
       row.setAttribute('role','option'); row.setAttribute('aria-selected',i===selected);
       row.style.top=(i*height-top+list.scrollTop)+'px';
-      row.title=item.name+' · '+item.kind+(item.declaration?' · 声明':'')+'\n'+item.file+':'+item.line;
+      const source=item.clangd?'clangd · ':'';
+      row.title=source+item.name+' · '+item.kind+(item.declaration?' · 声明':'')+'\n'+item.file+':'+item.line;
       const icon=document.createElement('i'), loc=document.createElement('small');
       icon.textContent=kinds[item.kind]||'◇';
       icon.className=item.kind;
-      loc.textContent=item.file.split(/[\\/]/).pop()+':'+item.line;
+      loc.textContent=source+item.file.split(/[\\/]/).pop()+':'+item.line;
       row.append(icon,fragment(item.name),loc);
       row.onclick=e=>{ selected=i; schedule(); open(i,e.ctrlKey||e.metaKey); };
       nodes.append(row);

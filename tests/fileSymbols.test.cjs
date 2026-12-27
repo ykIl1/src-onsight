@@ -5,6 +5,8 @@ const {transformSync}=require('esbuild');
 const read=file=>readFileSync(require.resolve(file),'utf8');
 const script=read('../media/fileSymbols.js');
 const extension=transformSync(read('../src/symbolViews.ts'),{loader:'ts',format:'cjs'}).code;
+const symbolSource=transformSync(read('../src/semanticSymbols.ts'),{loader:'ts',format:'cjs'}).code;
+const core=transformSync(read('../src/core.ts'),{loader:'ts',format:'cjs'}).code;
 
 // Exercise the real page script with deterministic input timers and a small viewport.
 class Element {
@@ -195,8 +197,17 @@ const uri='file:///main.c';
 const loc=(character,line=1)=>({uri,range:{start:{line:line-1,character},end:{line:line-1,character:character+1}}});
 const entry=(character=0)=>({...loc(character),name:'f',kind:'function',line:1,data:{name:'f'}});
 const variable=character=>({...loc(character),function:'f',functionLine:1,name:'x',kind:'local',line:1});
-function provider(ask) {
+function provider(ask,semantic) {
   const events={}, commands={}, views={}, sent=[], opened=[], errors=[];
+  const timers=new Map();
+  const setTimer=(fn,delay)=>{const id={};timers.set(id,{fn,delay});return id;};
+  const tick=async delay=>{
+    for (const [id,t] of timers) {
+      if (t.delay!==delay) continue;
+      timers.delete(id);void t.fn();
+    }
+    await settle();
+  };
   const on=name=>fn=>{events[name]=fn; return {dispose(){delete events[name];}};};
   const active=editor(uri);
   const window={activeTextEditor:active,visibleTextEditors:[active],
@@ -208,14 +219,27 @@ function provider(ask) {
     commands:{registerCommand:(id,fn)=>{commands[id]=fn;},executeCommand:async id=>assert.equal(id,'source-onsight.fileSymbols.focus')},
     workspace:{getWorkspaceFolder:()=>({uri:'file:///'}),asRelativePath:s=>s,onDidChangeConfiguration:on('config'),onDidCloseTextDocument:on('close'),
       getConfiguration:()=>({get:()=>api.locals!==false})}};
-  const mod={};
-  new Function('module','require',extension)(mod,name=>name==='vscode'?api:require(name));
+  api.enabled=!!semantic;
+  api.CancellationTokenSource=class{
+    token={isCancellationRequested:false};
+    cancel(){this.token.isCancellationRequested=true;}
+    dispose(){}
+  };
+  const mod={}, helpers={}, symbols={};
+  new Function('module',core)(helpers);
+  new Function('module','require',symbolSource)(symbols,name=>name==='vscode'?api:helpers.exports);
+  new Function('module','require','setTimeout','clearTimeout',extension)(
+    mod,name=>name==='vscode'?api:name==='./semanticSymbols'?symbols.exports:require(name),
+    setTimer,id=>timers.delete(id));
+  const index={isSupportedDocument:doc=>doc.uri.endsWith('.c'),onUpdated:on('update'),ask,
+    onSemanticChange:on('mode'),semanticEnabled:()=>api.enabled,semantic};
   mod.exports.registerSymbolViews({extensionUri:'ext',extensionMode:1,subscriptions:[]},
-    {isSupportedDocument:doc=>doc.uri.endsWith('.c'),onUpdated:on('update'),ask},()=>api.fallback);
+    index,()=>api.fallback);
   const view={visible:true,onDidChangeVisibility:on('visibility'),onDidDispose:on('dispose'),
     webview:{asWebviewUri:s=>s,onDidReceiveMessage:on('receive'),postMessage:async m=>{sent.push(m);return true;}}};
   views['source-onsight.fileSymbols'].resolveWebviewView(view);
-  return {events,view,views,window,api,sent,opened,errors,cmd:(name,...args)=>commands['source-onsight.'+name](...args),
+  return {events,view,views,window,api,sent,opened,errors,index,tick,symbols:symbols.exports,showSearch:mod.exports.showProjectSearch,
+    cmd:(name,...args)=>commands['source-onsight.'+name](...args),
     ready:async()=>{await events.receive({type:'ready'}); await settle();}};
 }
 
@@ -421,4 +445,216 @@ test('duplicates, overloads, same-line uses, retry and stale operations retain s
   await h.events.receive({type:'open',version:h.sent.at(-1).version,key:y.key});
   assert.equal(h.opened.length,1);
   assert.deepEqual(h.errors,[]);
+});
+
+const outline=(name,character,kind=12)=>({
+  name,kind,selectionRange:loc(character).range,range:loc(character).range,
+});
+const info=(name,character,file=uri)=>({name,kind:12,location:{...loc(character),uri:file}});
+const queryFor=(request,file=uri)=>({request,uri:file,stale:()=>false,accept:s=>s===file});
+
+test('clangd symbol conversion flattens macro children, filters scope and preserves overloads',async()=>{
+  const {documentSymbols,workspaceSymbols,mergeSymbols}=provider().symbols;
+  const first=entry(1),second=entry(5);
+  const rows=await documentSymbols(queryFor(async (method,params)=>{
+    assert.equal(method,'textDocument/documentSymbol');
+    assert.deepEqual(params,{textDocument:{uri}});
+    return [
+      {...outline('MACRO',1,21),children:[{...outline('generated',1),tags:[18,19]}]},
+      {...outline('C::f',1),selectionRange:{...loc(1).range,end:{line:0,character:12}}},
+      {...outline('f',10),tags:[18]},
+      info('outside',14,'file:///outside.c'),info('legacy',17),
+      outline('invalid',-1),null,
+    ];
+  }));
+  assert.deepEqual(rows.map(r=>r.name),['generated','C::f','f','legacy']);
+  assert.equal(rows[0].declaration,false);
+  assert.equal(rows[2].declaration,true);
+  assert.equal(rows[2].data.name,'f');
+  assert.equal(rows[2].clangd,'supplement');
+  const merged=mergeSymbols([first,second],[...rows,...rows],20);
+  assert.deepEqual(merged.map(e=>[e.name,e.range.start.character]),[['f',1],['f',5],['generated',1],['f',10],['legacy',17]]);
+  assert.equal(merged[0],first);
+  assert.equal(mergeSymbols([first,second],rows,3).length,3);
+  const list=await workspaceSymbols(queryFor(async (method,params)=>{
+    assert.equal(method,'workspace/symbol');
+    assert.deepEqual(params,{query:'gen'});
+    return [{...info('generated',3),containerName:'Device::'},info('excluded',6,'file:///outside.c'),{name:'missing',kind:12}];
+  }),' gen ');
+  assert.deepEqual(list.map(e=>e.name),['Device::generated']);
+  const scoped=await documentSymbols(queryFor(()=>[
+    {...outline('Device',2,5),children:[{...outline('MACRO',3,21),children:[outline('generated',3)]}]},
+  ]));
+  assert.equal(scoped[1].name,'Device::generated');
+  assert.equal(scoped[1].data.name,'generated');
+  assert.deepEqual(await workspaceSymbols(queryFor(()=>assert.fail('no whole-index request')),'  '),[]);
+  assert.deepEqual(await documentSymbols({...queryFor(()=>[outline('new',1)]),stale:()=>true}),[]);
+});
+
+test('File Symbols publishes Norn immediately, then adds only new symbols without resetting a local use',async()=>{
+  const peer=deferred();
+  let calls=0;
+  const h=provider(async method=>method==='si/locals'?[variable(1)]:[entry()],async (file,_,key,run)=>{
+    calls++;
+    assert.equal(key,'documentSymbol');
+    return run(queryFor(()=>peer.promise,file));
+  });
+  await h.ready();
+  assert.equal(calls,0);
+  const native=h.sent.at(-1);
+  assert.equal(native.type,'tree');
+  assert.equal(native.rows[0].detail,'1');
+  await h.tick(200);
+  assert.equal(calls,1);
+  assert.equal(h.sent.at(-1),native);
+  peer.resolve([outline('f',0),outline('generated',12),outline('member',17,8)]);
+  await settle();
+  const patch=h.sent.at(-1);
+  assert.equal(patch.type,'supplement');
+  assert.deepEqual(patch.rows.map(g=>g.detail),['2','1']);
+  assert.deepEqual(patch.rows[0].children.map(r=>r.text),['generated']);
+  const row=patch.rows[0].children[0];
+  assert.match(row.detail,/clangd/);
+  await h.events.receive({type:'open',version:native.version,key:row.key});
+  assert.deepEqual(h.opened.at(-1).selection.args,[0,12,0,13]);
+  assert.deepEqual((await h.cmd('__symbolRows',['函数'])).map(r=>r.text),['f','generated']);
+  const p=page('x');
+  p.send(native);
+  p.key('ArrowRight');
+  const uses=p.sent.shift();
+  assert.equal(uses.type,'uses');
+  p.send(patch);
+  assert.equal(p.sent.length,0,'pending local should not be requested again');
+  p.send({...uses,rows:[fn('site','x = 1')]});
+  p.key('ArrowRight');
+  assert.equal(p.selected().title,'x = 1');
+  p.input('generated');
+  p.key('Enter',p.search);
+  assert.equal(p.sent.at(-1).key,row.key);
+  h.api.enabled=false;
+  h.events.mode();
+  await settle();
+  assert.deepEqual((await h.cmd('__symbolRows',['函数'])).map(r=>r.text),['f']);
+  await h.events.receive({type:'open',version:native.version,key:row.key});
+  assert.equal(h.opened.length,1);
+});
+
+test('editor edits, hidden views and mode changes discard late file symbols',async()=>{
+  for (const cause of ['edit','mode','hide','dispose','error']) {
+    const peer=deferred();
+    let token;
+    const h=provider(async()=>[],async (file,_,key,run,t)=>{
+      token=t;
+      return run(queryFor(()=>peer.promise,file));
+    });
+    await h.ready();
+    const native=h.sent.at(-1);
+    await h.tick(200);
+    if (cause==='edit') h.window.activeTextEditor.document.version=2;
+    if (cause==='mode') { h.api.enabled=false;h.events.mode(); }
+    if (cause==='dispose') h.events.dispose();
+    if (cause==='hide') { h.view.visible=false;h.events.visibility(); }
+    if (cause==='error') peer.reject(Error('busy'));
+    else peer.resolve([outline('stale',6)]);
+    await settle();
+    assert.equal(h.sent.some(m=>m.type==='supplement'),false,cause);
+    assert.equal(h.errors.length,0);
+    if (cause==='error') assert.equal(h.sent.at(-1),native);
+    if (['mode','hide','dispose'].includes(cause)) assert.equal(token.isCancellationRequested,true,cause);
+  }
+});
+
+test('Project Symbols appends to the live query and drops superseded requests',async()=>{
+  const first=deferred(),calls=[];
+  const h=provider(async (method,params)=>params.query==='empty'?[]:[entry()],
+    async (file,_,key,run,token)=>{
+      calls.push({key,token});
+      return run(queryFor(()=>calls.length===1?first.promise:[info('f',0),info('fresh',7)],file));
+    });
+  let receive;
+  const posted=[];
+  const view={visible:true,onDidChangeVisibility(){},onDidDispose(){},webview:{
+    asWebviewUri:s=>s,onDidReceiveMessage:fn=>{receive=fn;},postMessage:m=>posted.push(m),
+  }};
+  h.views['source-onsight.projectSymbols'].resolveWebviewView(view);
+  await receive({type:'ready'});
+  const load=(query,seq)=>receive({type:'load',reset:true,page:0,query,seq});
+  await load('old',1);
+  assert.equal(posted.at(-1).rows[0].name,'f');
+  assert.equal(calls.length,0);
+  await h.tick(200);
+  await load('fresh',2);
+  assert.equal(calls[0].token.isCancellationRequested,true);
+  first.resolve([info('stale',5)]);
+  await h.tick(200);
+  assert.equal(calls[1].key,'workspace/symbol:fresh');
+  assert.deepEqual(posted.at(-1).rows.map(e=>e.name),['f','fresh']);
+  assert.equal(posted.at(-1).rows[1].clangd,'supplement');
+  await receive({type:'open',page:0,row:1,seq:1});
+  assert.equal(h.opened.length,0);
+  await receive({type:'open',page:0,row:1,seq:2});
+  assert.deepEqual(h.opened.at(-1).selection.args,[0,7,0,8]);
+  await load('empty',3);
+  assert.equal(posted.at(-1).rows.length,0);
+  await h.tick(200);
+  assert.equal(posted.at(-1).rows.length,2);
+  assert.equal(posted.filter(m=>m.seq===1).length,1);
+});
+
+test('switching files keeps unfiltered project pages and never triggers a workspace-wide clangd scan',async()=>{
+  let calls=0;
+  const h=provider(async()=>({items:[entry()],total:1}),async()=>{ calls++;return []; });
+  const posted=[];
+  let receive;
+  const view={visible:true,onDidChangeVisibility(){},onDidDispose(){},webview:{
+    asWebviewUri:s=>s,onDidReceiveMessage:fn=>{receive=fn;},postMessage:m=>posted.push(m),
+  }};
+  h.views['source-onsight.projectSymbols'].resolveWebviewView(view);
+  await receive({type:'ready'});
+  await receive({type:'load',reset:true,page:0,query:'',seq:1});
+  h.window.activeTextEditor=editor('file:///other.c');
+  h.events.active();
+  await h.tick(200);
+  assert.equal(calls,0);
+  assert.deepEqual(posted.map(m=>m.type),['reset','rows']);
+});
+
+test('the quick picker shows Norn first, keeps selection and releases pending clangd work',async()=>{
+  const peer=deferred(),tokens=[];
+  const h=provider(async()=>[entry()],async (file,_,key,run,token)=>{
+    tokens.push(token);
+    return run(queryFor(()=>tokens.length===1?[info('generated',10)]:peer.promise,file));
+  });
+  const pick={show(){},dispose(){},hide(){this.hideEvent();},value:'',activeItems:[],
+    onDidChangeValue(fn){ this.change=fn; },onDidAccept(fn){ this.accept=fn; },onDidHide(fn){ this.hideEvent=fn; }};
+  h.window.createQuickPick=()=>pick;
+  h.showSearch(h.index,{uri:'file:///',name:'root'});
+  await settle();
+  await h.tick(200);
+  assert.equal(tokens.length,0);
+  pick.change('gen');
+  await h.tick(100);
+  assert.equal(pick.items.length,1);
+  assert.equal(pick.busy,false);
+  const selected=pick.items[0];
+  pick.activeItems=[selected];
+  await h.tick(200);
+  assert.equal(pick.items.length,2);
+  assert.equal(pick.activeItems[0],selected);
+  assert.match(pick.items[1].description,/clangd/);
+  pick.selectedItems=[pick.items[1]];
+  h.api.enabled=false;
+  h.events.mode();
+  assert.equal(pick.items.length,1);
+  await pick.accept();
+  assert.equal(h.opened.length,0,'disabled service must not open a stale semantic result');
+  h.api.enabled=true;
+  pick.change('other');
+  await h.tick(100);
+  await h.tick(200);
+  pick.hide();
+  assert.equal(tokens[1].isCancellationRequested,true);
+  peer.resolve([info('late',7)]);
+  await settle();
+  assert.equal(pick.items.length,1);
 });

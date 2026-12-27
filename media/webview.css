@@ -2205,7 +2205,6 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 }
 
 @media (max-width: 1024px) {
-  .navigation-mode .option-label,
   .symbol-nav span {
     display: none;
   }
@@ -2303,7 +2302,7 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   }
 }
 
-/* Keep the navigation selector and the overflow trigger visible in sidebars. */
+/* Keep the analysis selector and the overflow trigger visible in sidebars. */
 @media (max-width: 470px) {
   .topbar {
     flex-wrap: wrap;
@@ -2332,10 +2331,6 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
     order: 1;
     flex-basis: 100%;
     justify-content: center;
-  }
-
-  .navigation-mode .option-label {
-    display: inline;
   }
 
   .symbol-nav {

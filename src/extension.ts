@@ -11,7 +11,10 @@ let current: SourceOnsightController | undefined;
 const VIEW_ID = 'source-onsight.contextRelation';
 
 export function activate(context: vscode.ExtensionContext): void {
-  const controller = current = new SourceOnsightController(context);
+  const testing=context.extensionMode===vscode.ExtensionMode.Test && process.env.SOURCE_ONSIGHT_TEST==='1';
+  const confirmations:boolean[]=[];
+  const controller = current = new SourceOnsightController(context,
+    testing ? async()=>confirmations.shift()===true : undefined);
   const navigationFallback = () => controller.navigationFallback;
   registerSymbolViews(context, controller.engine, navigationFallback);
   registerBookmarks(context, navigationFallback);
@@ -143,7 +146,11 @@ export function activate(context: vscode.ExtensionContext): void {
 
   void controller.startBackgroundIndex();
 
-  if (process.env.SOURCE_ONSIGHT_TEST === '1') {
+  if (testing) {
+    register('source-onsight.__confirmClangd', answer => {
+      if (typeof answer==='boolean') { confirmations.push(answer); }
+      return confirmations.length;
+    });
     register('source-onsight.__query', (method, params) => controller.engine.ask(String(method), params));
     register('source-onsight.__getState', () => controller.getStateForTests());
     register('source-onsight.__setVerification', (enabled,root) => {

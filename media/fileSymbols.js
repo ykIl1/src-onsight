@@ -196,6 +196,20 @@
       return;
     }
     if (!Number.isSafeInteger(m.version)||m.version<version) return;
+    if (m.type==='supplement'&&m.uri===uri&&m.version===version&&!pending) {
+      // Preserve lazy local lookups, open groups and the current selection.
+      for (const added of m.rows) {
+        const group=roots.find(row=>row.key===added.key);
+        if (!group) roots.push(added);
+        else {
+          group.children.push(...added.children);
+          group.detail=added.detail;
+        }
+      }
+      message='';
+      if (!flushInput()) { filter(); rebuild(); }
+      return;
+    }
     if (m.type==='loading'||m.type==='tree'||m.type==='message') {
       const changed=m.uri!==uri;
       if (changed) { expanded.clear(); resetFilter(); list.scrollTop=0; }

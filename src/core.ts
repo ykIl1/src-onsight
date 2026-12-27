@@ -1,5 +1,19 @@
 // Source Onsight adaptation of prvlI (MIT). See licenses/prvlI.txt.
 import type { SourceLocation } from './protocol';
+import type { Location } from './projectIndex';
+import type { LocationLink } from 'vscode-languageclient/node';
+
+// Normalize both LSP definition shapes before a location can enter a
+// transient overlay or be returned to VS Code as a navigation result.
+export function asSymbolLocation(value:unknown): Location | undefined {
+  if (!value || typeof value!=='object') { return; }
+  const item=value as Location|LocationLink;
+  const loc='targetUri' in item ? {uri:item.targetUri,range:item.targetSelectionRange} : item;
+  const start=loc.range?.start,end=loc.range?.end;
+  if (typeof loc.uri!=='string' || !loc.uri || !start || !end || start.line!==end.line ||
+      end.character<=start.character || ![start.line,start.character,end.character].every(n=>Number.isSafeInteger(n) && n>=0)) { return; }
+  return loc;
+}
 
 /** Pure helpers kept free of the `vscode` module so they can be unit tested. */
 export function getPathFromUri(uri: string): string {

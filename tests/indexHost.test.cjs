@@ -13,7 +13,7 @@ const uri='file:///src/a.cpp';
 const parse=s=>({scheme:'file',fsPath:s.slice(7),toString:()=>s});
 const api={Uri:{parse}};
 const lib={'vscode-languageclient/node':{ResponseError:class extends Error {}}};
-const {verifyLocations,agreeEdits}=load('clangd',api,lib);
+const {mergeLocations,agreeEdits}=load('clangd',api,lib);
 const location=(n,id,decl=false)=>({
   uri,range:{start:{line:1,character:n},end:{line:1,character:n+3}},
   data:{symbolId:id},declaration:decl,
@@ -30,19 +30,12 @@ test('build inputs include new configs under build/.vscode, without watching cac
   }
 });
 
-test('clangd only narrows agreeing definitions, preserves companion declarations and all project references',()=>{
+test('warm compiler locations add missing sites, retaining companion declarations and native alternatives',()=>{
   const first=location(1,'a'), second=location(5,'b'), other=location(9,'c'), decl=location(10,'b',true);
   const hits=[first,second,decl];
-  const verified=verifyLocations(hits,[second],false);
-  assert.deepEqual(verified.rows.map(r=>r.data.symbolId),['b','b']);
-  assert.equal(verified.rows[0].clangd,'confirmed');
-  const mismatch=verifyLocations(hits,[other],false);
-  assert(mismatch.disagreement);
-  assert.equal(mismatch.rows.length,hits.length);
-  assert(mismatch.rows.every(r=>r.clangd==='different'));
-  const refs=verifyLocations(hits,[second,other],true);
-  assert.deepEqual(refs.rows,[second,first,decl]);
-  assert(refs.disagreement);
+  assert.deepEqual(mergeLocations(hits,[second,other,other]),[second,other,first,decl]);
+  assert.deepEqual(mergeLocations([], [other]),[other]);
+  assert.deepEqual(mergeLocations(hits,[]),hits);
 });
 
 test('rename checks every file and exact UTF-16 span and refuses extra edits and file operations',()=>{
@@ -98,7 +91,7 @@ function shared(options={}) {
   };
   state.client=client;
   const extension={
-    isActive:false,
+    isActive:state.enabled===true,
     exports:{getApi(version) {
       assert.equal(version,1);
       return {languageClient:state.client};
@@ -125,7 +118,7 @@ function shared(options={}) {
   const childProcess={spawn:track('spawn')};
   const {ClangdVerifier,verificationState}=load('clangd',localApi,{...lib,'node:child_process':childProcess,child_process:childProcess});
   const folder={uri:parse('file:///src')};
-  const verifier=new ClangdVerifier(folder,{appendLine:m=>state.messages.push(m)},u=>u.fsPath.startsWith('/src/'));
+  const verifier=new ClangdVerifier(folder,{appendLine:m=>state.messages.push(m)},u=>u.fsPath.startsWith('/src/'),()=>state.enabled===true);
   const rename=(native=async()=>edit)=>verifier.verify('textDocument/rename',{...params,newName:'renamed'},native);
   return {verifier,state,doc,docs:workspace.textDocuments,rename,extension,client,verificationState,folder};
 }
@@ -154,6 +147,9 @@ test('the navigation selector only updates the active folder and allows opt-out 
   const folder={uri:parse('file:///src')};
   const root=folder.uri.toString();
   const verification={root,enabled:false,available:true};
+  c.projectIndex={mode:{setEnabled:(target,enabled,valid)=>{
+    if (valid()) { writes.push([target.uri,enabled]); }
+  }}};
   c.panelVerification=()=>({folder,verification});
   c.postState=()=>{};
   const send=(enabled,target=root)=>c.onWebviewMessage({type:'setVerification',enabled,root:target});
@@ -169,8 +165,8 @@ test('the navigation selector only updates the active folder and allows opt-out 
   verification.available=false;
   await send(false);
   assert.deepEqual(writes,[
-    ['source-onsight.clangd',folder.uri,'enabled',true,3],
-    ['source-onsight.clangd',folder.uri,'enabled',false,3],
+    [folder.uri,true],
+    [folder.uri,false],
   ]);
 });
 
@@ -186,6 +182,7 @@ test('a non-source or excluded document never redirects the dropdown to a previo
   };
   const {SourceOnsightController}=load('controller',{window,workspace},{'./clangd':{verificationState}});
   const c=Object.create(SourceOnsightController.prototype);
+  c.projectIndex={mode:{state:verificationState}};
   c.lastEditor=window.activeTextEditor;
   c.isSupportedDocument=d=>d===doc;
   c.postState=()=>{};
@@ -213,7 +210,7 @@ test('a verification transition preserves manual queries even when automatic tra
   },{'./relationBuilder':{availableModesFor:()=>[],defaultModeFor:()=>'references'}});
   for (const timing of ['before','during']) {
     const c=Object.create(SourceOnsightController.prototype);
-    const editor={document:{uri:parse(uri)}};
+    const editor={document:{uri:parse(uri)},selection:{active:position}};
     const prior={root:'file:///src',available:false,enabled:true};
     const online={...prior,available:true};
     let mode=timing==='before'?online:prior;
@@ -221,7 +218,7 @@ test('a verification transition preserves manual queries even when automatic tra
     Object.assign(c,{
       followCursor:false,trackingMode:'off',analysisRevision:0,panes:{context:true,relation:false},
       state:{},tab:{},lastVerification:prior,windows:{showState(){}},shortcuts:{},
-      projectIndex:{snapshot:()=>({root:prior.root})},activeEditor:()=>editor,isSupportedDocument:()=>true,
+      projectIndex:{snapshot:()=>({root:prior.root}),semanticEnabled:()=>false},activeEditor:()=>editor,isSupportedDocument:()=>true,
       selectionKey:()=>uri,panelVerification:()=>({verification:mode}),panelStateFields:()=>({}),
       watchVerification(){},invalidateViews(){},scheduleRefresh(){},updateStatusBar(){},resetContextHistory(){},
       service:{
@@ -241,6 +238,98 @@ test('a verification transition preserves manual queries even when automatic tra
     assert.equal(c.contextState.symbol.key,'leaf');
     assert.deepEqual(c.state.verification,online);
   }
+});
+
+test('native rendering precedes a delayed supplement, and opt-out restores the pinned native preview',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {SourceOnsightController}=load('controller',{
+    workspace:{getConfiguration:()=>({get:()=>false})},CancellationTokenSource,
+  },{'./relationBuilder':{availableModesFor:()=>[],defaultModeFor:()=>'references'}});
+  const c=Object.create(SourceOnsightController.prototype);
+  const editor={document:{uri:parse(uri)},selection:{active:position}};
+  const hits=name=>{
+    const symbol={key:name,definition:{uri},entry:{clangd:name==='peer'?'supplement':undefined}};
+    return {symbol,matches:[],matchSymbols:[symbol]};
+  };
+  const pending=Promise.withResolvers();
+  const order=[];
+  let enabled=true;
+  const tab={history:[]};
+  Object.assign(c,{
+    analysisRevision:0,followCursor:false,trackingMode:'off',panes:{context:true,relation:false},
+    state:{},tab,relationTabs:[tab],windows:{visible:true},nativePreviews:new WeakMap(),nativeTrees:new WeakMap(),
+    contextHistory:[],contextHistoryIndex:-1,
+    projectIndex:{semanticEnabled:()=>enabled,snapshot:()=>({root:'file:///src',generation:1})},
+    activeEditor:()=>editor,selectionKey:()=>uri,isSupportedDocument:()=>true,
+    panelStateFields:()=>({}),updateStatusBar(){},checkVerification(){},
+    postState(){ if (!this.state.loading) { order.push(this.contextState?.symbol.key); } },
+    service:{
+      async resolveEditorSymbol(){return hits('native');},async findDeclarationFromReferences(){},
+      async getContext(symbol){return {symbol,activeView:'definition'};},
+      async supplementDefinitions(){order.push('request');return pending.promise;},
+    },
+  });
+  await c.runAnalysis(true);
+  assert.deepEqual(order,['native']);
+  t.mock.timers.tick(199);
+  assert.deepEqual(order,['native']);
+  t.mock.timers.tick(1);
+  assert.deepEqual(order,['native','request']);
+  assert.equal(c.state.loading,false);
+  pending.resolve(hits('peer'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(order,['native','request','peer']);
+  c.contextLocked=true;
+  enabled=false;
+  c.modeChanged();
+  assert.equal(c.contextState.symbol.key,'native');
+  assert.equal(c.contextLocked,true);
+  assert.equal(c.contextHistory[0].symbol.key,'native');
+  assert.equal(c.debounceTimer,undefined);
+});
+
+test('a view hidden during the debounce retries at the same position when shown again',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {SourceOnsightController}=load('controller',{CancellationTokenSource});
+  const c=Object.create(SourceOnsightController.prototype);
+  Object.assign(c,{
+    panes:{context:true},windows:{visible:true},lastAnalysisKey:'same',
+    projectIndex:{semanticEnabled:()=>true,snapshot:()=>({generation:1})},
+  });
+  let requests=0;
+  const schedule=()=>c.deferSupplement(uri,async()=>{requests++;});
+  schedule();
+  c.windows.visible=false;
+  t.mock.timers.tick(200);
+  assert.equal(requests,0);
+  assert.equal(c.lastAnalysisKey,'');
+  c.windows.visible=true;
+  c.lastAnalysisKey='same';
+  schedule();
+  t.mock.timers.tick(200);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(requests,1);
+  assert.equal(c.lastAnalysisKey,'same');
+});
+
+test('a pending graph preview cannot restore a compiler-only result after opt-out',async()=>{
+  const {SourceOnsightController}=load('controller');
+  const c=Object.create(SourceOnsightController.prototype);
+  const symbol={entry:{clangd:'supplement'},definition:{uri}};
+  const pending=Promise.withResolvers();
+  const tab={history:[]};
+  Object.assign(c,{
+    analysisRevision:1,panes:{context:true,relation:false},contextHistory:[],tab,relationTabs:[tab],
+    state:{},projectIndex:{semanticEnabled:()=>false},service:{getContext:()=>pending.promise},
+    postState(){},publishSnapshot(){},checkVerification(){},
+  });
+  const preview=c.rebuildContext(symbol,'definition',[],[symbol],0);
+  assert.equal(c.state.loading,true);
+  c.modeChanged();
+  pending.resolve({symbol,activeView:'definition'});
+  await preview;
+  assert.equal(c.state.loading,false);
+  assert.equal(c.contextState,undefined);
 });
 
 test('the saved preference and passive service availability are independent across restarts',()=>{
@@ -292,30 +381,26 @@ test('assembly stays on Norn even when VS Code associates it with C++',async()=>
   assert.deepEqual(state.requests,[]);
 });
 
-test('shared clangd verifies panel and editor results without syncing or owning the service',async()=>{
+test('read-only requests never wait for clangd, edits use the already running client',async()=>{
   const {state,doc,verifier,rename,client}=shared();
   const hit=location(1,'a'),alternative=location(5,'b');
   const native=async()=>[alternative,hit];
   doc.isDirty=true;
   const textDocument={uri:'file:///canonical/a.cpp'};
   client.code2ProtocolConverter.asTextDocumentIdentifier=()=>textDocument;
-  const context={includeDeclaration:true};
-  const sent=[];
-  state.request=async(method,p)=>{sent.push(p);return [hit];};
-  for (const method of ['source-onsight/resolve','textDocument/definition']) {
-    const result=await verifier.verify(method,{...params,enclosing:false},native);
-    assert.deepEqual(result,[{...hit,clangd:'confirmed'}]);
+  state.request=async()=>new Promise(()=>{});
+  for (const method of ['source-onsight/resolve','textDocument/definition','textDocument/references']) {
+    const result=await verifier.verify(method,params,native);
+    assert.deepEqual(result,[alternative,hit]);
   }
-  assert.deepEqual(await verifier.verify('textDocument/references',{...params,context},native),[hit,alternative]);
-  assert.deepEqual(sent,[{textDocument,position},{textDocument,position},{textDocument,position,context}]);
+  assert.deepEqual(state.requests,[]);
   state.request=async()=>hit.range;
   const prepare={range:hit.range,placeholder:'old'};
   assert.equal(await verifier.verify('textDocument/prepareRename',params,async()=>prepare),prepare);
   state.request=async(method,p)=>{assert.deepEqual(p,{textDocument,position,newName:'renamed'});return edit;};
   assert.equal(await rename(),edit);
-  assert.deepEqual(state.requests,['textDocument/definition','textDocument/definition',
-    'textDocument/references','textDocument/prepareRename','textDocument/rename']);
-  assert.equal(state.activations,1);
+  assert.deepEqual(state.requests,['textDocument/prepareRename','textDocument/rename']);
+  assert.equal(state.activations,0);
   verifier.reset();
   state.enabled=false;
   verifier.configure();
@@ -340,25 +425,12 @@ test('verification leaves empty lookups, enclosing symbols and relation batches 
   assert.deepEqual(state.requests,[]);
 });
 
-test('a delayed panel query cannot certify a definition after a header changes',async()=>{
-  const native=[location(1,'a'),location(5,'b')];
-  const run=async(change)=>{
-    const {state,verifier,doc,docs}=shared();
-    const header={...doc,uri:parse('file:///src/a.h'),fileName:'a.h',isDirty:false};
-    docs.push(header);
-    state.request=async()=>{
-      await Promise.resolve();
-      change(header,docs);
-      return [native[1]];
-    };
-    const result=await verifier.verify('source-onsight/resolve',params,async()=>native);
-    assert.deepEqual(state.requests,['textDocument/definition']);
-    return result;
-  };
-  const openDirty=path=>(header,docs)=>docs.push({...header,uri:parse(path),isDirty:true});
-  assert.deepEqual(await run(header=>{header.version++;header.isDirty=true;}),native);
-  assert.deepEqual(await run(openDirty('file:///src/new.h')),native);
-  assert.deepEqual(await run(openDirty('file:///other/new.h')),[{...native[1],clangd:'confirmed'}]);
+test('a stopped or inactive official client cannot be activated by an edit',async()=>{
+  const {state,rename,extension}=shared();
+  extension.isActive=false;
+  assert.equal(await rename(),null);
+  assert.equal(state.activations,0);
+  assert.deepEqual(state.requests,[]);
 });
 
 test('timeout, parent cancellation and reset cancel only the borrowed request',async t=>{
@@ -372,13 +444,13 @@ test('timeout, parent cancellation and reset cancel only the borrowed request',a
       started.resolve(token);
       return new Promise((_,reject)=>token.onCancellationRequested(()=>reject(new Error('cancelled'))));
     };
-    const answer=verifier.verify('textDocument/definition',params,async()=>hits,parent.token);
+    const answer=verifier.verify('textDocument/rename',{...params,newName:'renamed'},async()=>edit,parent.token);
     const child=await Promise.race([started.promise,answer.then(()=>assert.fail('no request'))]);
     assert(child && child!==parent.token);
     if (cause==='parent') { parent.cancel(); }
     else if (cause==='reset') { verifier.reset(); }
     else { t.mock.timers.tick(10001); }
-    assert.deepEqual(await answer,hits,cause);
+    assert.equal(await answer,null,cause);
     assert.equal(child.isCancellationRequested,true,cause);
     assert.equal(child.disposed,true,cause);
     assert.equal(parent.listeners.size,0,cause);
@@ -435,6 +507,7 @@ test('a delayed rename cannot outlive an editor, disk, service or settings chang
   assert.equal(await run(s=>s.doc.version++),null);
   assert.equal(await run(undefined,()=>null),null);
   assert.equal(await run(s=>s.verifier.reset()),null);
+  assert.equal(await run(s=>{s.state.enabled=false;}),null);
   const restart=s=>{s.state.client={...s.client};return edit;};
   assert.equal(await run(restart),null);
   assert.equal(await run(undefined,restart),null);

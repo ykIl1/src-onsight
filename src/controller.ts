@@ -1,6 +1,5 @@
 // Source Onsight adaptation of prvlI (MIT). See licenses/prvlI.txt.
 import * as vscode from 'vscode';
-import { verificationState } from './clangd';
 import type {
   Arrangement,
   ContextMatchView,
@@ -35,6 +34,7 @@ import {
 } from './relationBuilder';
 import {
   AnalysisCancelledError,
+  type Direction,
   NoDefinitionError,
   NoSymbolError,
   readConfig,
@@ -142,7 +142,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   private readonly statusRelation: vscode.StatusBarItem;
   private readonly disposables: vscode.Disposable[] = [];
 
-  constructor(private readonly context: vscode.ExtensionContext) {
+  constructor(private readonly context: vscode.ExtensionContext, confirm?:(enabled:boolean,scope:string)=>Thenable<boolean>) {
     const configuration = vscode.workspace.getConfiguration('source-onsight');
     const saved = context.workspaceState.get<PanelState['panes']>(PANE_STATE_KEY);
     this.panes = { context: saved?.context !== false, relation: saved?.relation !== false };
@@ -155,7 +155,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     this.verificationDocument = this.lastEditor?.document;
 
     this.log = vscode.window.createOutputChannel('Source Onsight');
-    this.projectIndex = new ProjectIndex(context, this.log);
+    this.projectIndex = new ProjectIndex(context, this.log,confirm);
     this.service = new SymbolService(this.projectIndex);
     this.builder = new RelationBuilder(this.service, readConfig);
     this.state = this.emptyState();
@@ -202,6 +202,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         if (this.view?.visible && this.webviewReady) { void this.view.webview.postMessage(message); }
       }),
       this.projectIndex.onUpdated(delta => this.invalidateViews(delta)),
+      this.projectIndex.onSemanticChange(()=>this.modeChanged()),
       // Remember a deliberate editor hover without displaying a second tooltip or moving the caret.
       vscode.languages.registerHoverProvider('*', {
         provideHover: (document, position) => {
@@ -313,6 +314,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       webviewView.onDidChangeVisibility(() => {
         if (!webviewView.visible) {
           this.windows.resetState(webviewView.webview);
+          if (!this.viewVisible) { this.cancelSupplement(); }
           return;
         }
         this.postState();
@@ -544,6 +546,9 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         this.contextHistory[this.contextHistoryIndex] = { symbol, view: context.activeView };
       }
       this.updatePanels();
+      if (editor && preview.origin && resolution && !this.tab.refreshToken) {
+        this.supplementCursor(editor,preview.origin,true,this.tab.origin?.key===preview.origin.key,resolution);
+      }
     } catch (error) {
       if (!stale() && !(error instanceof AnalysisCancelledError)) {
         this.log.appendLine(`Context refresh failed: ${String(error)}`);
@@ -590,10 +595,10 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     if (manual) { this.updatePanels(); }
     try {
       const editor = tab===this.tab && !tab.locked && this.currentOrigin(tab.origin);
-      const root = editor ? (await this.service.resolveEditorSymbol(editor,this.trackingMode,tab.origin!.manual,stale)).symbol
-        : manual && tab.locked
+      const resolution = editor ? await this.service.resolveEditorSymbol(editor,this.trackingMode,tab.origin!.manual,stale) : undefined;
+      const root = resolution?.symbol ?? (manual && tab.locked
         ? await this.lockedRefreshRoot(tab.root, stale)
-        : await this.service.refreshRoot(tab.root);
+        : await this.service.refreshRoot(tab.root));
       if (stale()) { return; }
       const changed = root.key !== tab.root.key;
       const mode = changed && !availableModesFor(root).some(entry => entry.value === tab.mode)
@@ -606,7 +611,12 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       tab.mode = mode;
       this.timing(`relation ${tab.id} ${manual ? 'manual' : 'auto'} nodes=${tree.totalNodes}`, performance.now() - start);
       if (changed && manual && tab.locked) { this.pushRelationHistory(tab); }
-      if (tab === this.tab) { this.updateStatusBar(); }
+      if (tab===this.tab) {
+        this.updateStatusBar();
+        if (editor && tab.origin && resolution) {
+          this.supplementCursor(editor,tab.origin,this.contextState?.origin?.key===tab.origin.key,true,resolution);
+        } else { this.supplementTree(); }
+      }
     } catch (error) {
       if (!stale() && !(error instanceof AnalysisCancelledError)) {
         const message = `刷新 ${tab.root.name} 失败：${String(error)}`;
@@ -729,7 +739,200 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     this.publishSnapshot();
   }
 
+  // Keep the original Norn result for the lifetime of the corrected pane.
+  // Opting out must not move a pinned preview to a different editor.
+  private readonly nativePreviews=new WeakMap<ContextPaneState,ContextPaneState>();
+  private readonly nativeTrees=new WeakMap<HostSymbol,HostRelationTree>();
+
+  private modeChanged() {
+    this.cancelSupplement();
+    // Requests initiated from a graph node or history use the panel revision
+    // too. They cannot publish a late preview after their source disappears.
+    const editing=this.analyzing?.revision===this.analysisRevision;
+    const pending=!editing && this.state.loading;
+    if (!editing) {
+      this.analysisRevision++;
+      this.state.loading=false;
+    }
+    this.discardDisabledOverlays();
+    if (pending) { this.publishSnapshot(); }
+    else { this.checkVerification(); }
+  }
+
+  private discardDisabledOverlays() {
+    const disabled=(s:HostSymbol)=>s.entry.clangd==='supplement' && !this.projectIndex.semanticEnabled(s.definition.uri);
+    const restore=(p?:ContextPaneState)=>p && (disabled(p.symbol) || p.matchSymbols.some(disabled))
+      ? this.nativePreviews.get(p) : p;
+    const previous=this.contextState;
+    this.contextState=restore(previous);
+    let changed=this.contextState!==previous;
+    const filtered=this.contextHistory.filter(e=>!disabled(e.symbol));
+    if (filtered.length!==this.contextHistory.length) {
+      this.contextHistory=filtered;
+      this.contextHistoryIndex=Math.min(this.contextHistoryIndex,filtered.length-1);
+      if (this.contextState && !filtered.length) { this.resetContextHistory(); }
+      changed=true;
+    }
+    for (const tab of this.relationTabs) {
+      tab.preview=restore(tab.preview);
+      const history=tab.history.filter(e=>!disabled(e.root));
+      if (history.length!==tab.history.length) {
+        tab.history=history;
+        tab.historyIndex=Math.min(tab.historyIndex,history.length-1);
+        changed=true;
+      }
+      if (!tab.tree || !tab.root || this.projectIndex.semanticEnabled(tab.root.definition.uri)) { continue; }
+      if (disabled(tab.root)) {
+        tab.tree=this.nativeTrees.get(tab.root);
+        tab.root=tab.tree?.root.symbol;
+        if (tab.tree && tab.root) {
+          tab.mode=tab.tree.mode;
+          tab.depth=tab.tree.depth;
+          if (!tab.history.length) { this.pushRelationHistory(tab); }
+        } else { tab.origin=undefined; }
+        tab.refreshToken=undefined;
+        tab.dirty=false;
+        changed=true;
+      } else if (this.builder.restoreNative(tab.tree)) {
+        this.treeViews.delete(tab.tree);
+        changed=true;
+      }
+    }
+    if (changed) {
+      this.lastAnalysisKey='';
+      this.publishSnapshot();
+    }
+  }
+
+  private supplementTimer?: NodeJS.Timeout;
+  private supplementCancel?: vscode.CancellationTokenSource;
+
+  private cancelSupplement() {
+    // If the last view disappeared, showing it again must retry even
+    // when the cursor has not moved since Norn published its results.
+    if (this.supplementCancel && !this.viewVisible) { this.lastAnalysisKey=''; }
+    clearTimeout(this.supplementTimer);
+    this.supplementTimer=undefined;
+    this.supplementCancel?.cancel();
+    this.supplementCancel?.dispose();
+    this.supplementCancel=undefined;
+  }
+
+  // Never await a compiler request from the native analysis/render path.
+  // A single cancellable follow-up owns the active panel, including its
+  // selected tab, cursor version and the native snapshot that it augments.
+  private deferSupplement(uri:string, work:(stale:(()=>boolean)&{token:vscode.CancellationToken})=>Promise<void>) {
+    this.cancelSupplement();
+    if (!this.projectIndex.semanticEnabled(uri)) { return; }
+    if (!this.viewVisible) { this.lastAnalysisKey=''; return; }
+    const tab=this.tab, revision=this.analysisRevision;
+    const source=this.supplementCancel=new vscode.CancellationTokenSource();
+    const generation=this.projectIndex.snapshot(uri).generation;
+    const stale=Object.assign(()=>this.disposed || this.supplementCancel!==source || source.token.isCancellationRequested ||
+      this.analysisRevision!==revision || this.tab!==tab || !this.viewVisible || !this.projectIndex.semanticEnabled(uri) ||
+      this.projectIndex.snapshot(uri).generation!==generation,{token:source.token});
+    this.supplementTimer=setTimeout(()=>{
+      this.supplementTimer=undefined;
+      if (stale()) { this.cancelSupplement(); return; }
+      void work(stale).catch(error=>{
+        if (!stale() && !(error instanceof AnalysisCancelledError)) { this.log.appendLine('clangd 补充失败 '+String(error)); }
+      }).finally(()=>{
+        if (this.supplementCancel===source) { this.cancelSupplement(); }
+      });
+    },200);
+  }
+
+  private supplementCursor(editor:vscode.TextEditor,origin:QueryOrigin,needContext:boolean,needRelation:boolean,
+                           native?:Awaited<ReturnType<SymbolService['resolveEditorSymbol']>>) {
+    const doc=editor.document, position=editor.selection.active;
+    const enclosing=this.trackingMode==='enclosing' && !origin.manual;
+    this.deferSupplement(origin.uri,async guard=>{
+      const stale=Object.assign(()=>guard() || doc.isClosed || this.activeEditor()!==editor ||
+        this.selectionKey(editor)!==origin.key,{token:guard.token});
+      if (stale()) { return; }
+      const resolution=enclosing ? undefined : await this.service.supplementDefinitions(doc,position,native?.matchSymbols ?? [],stale);
+      if (stale()) { return; }
+      const root=resolution?.symbol ?? native?.symbol;
+      if (!root) { return; }
+      const changed=root.key!==native?.symbol.key;
+      const newMatches=resolution && (changed || resolution.matchSymbols.length!==native?.matchSymbols.length ||
+        resolution.matchSymbols.some((s,i)=>s.key!==native?.matchSymbols[i]?.key));
+      if (resolution && newMatches && needContext && this.panes.context && !this.contextLocked) {
+        const context=await this.service.getContext(root,'definition',resolution.matchSymbols,resolution.matches,0,stale);
+        if (stale()) { return; }
+        const previous=this.contextState;
+        this.contextState={origin,context,symbol:root,view:'definition',matches:resolution.matches,
+          matchSymbols:resolution.matchSymbols,activeMatch:0};
+        if (previous && previous.origin?.key===origin.key && previous.symbol.key===native?.symbol.key) {
+          this.nativePreviews.set(this.contextState,this.nativePreviews.get(previous) ?? previous);
+        }
+        this.resetContextHistory();
+        this.lastAnalysisKey=origin.key;
+        this.state.notice=undefined;
+        this.publishSnapshot();
+      }
+      if (!needRelation || this.tab.locked || !this.panes.relation || stale()) { return; }
+      if (changed) {
+        const mode=native && availableModesFor(root).some(m=>m.value===this.tab.mode)
+          ? this.tab.mode : defaultModeFor(root);
+        const tree=await this.builder.build(root,mode,this.tab.depth,stale);
+        if (stale()) { return; }
+        if (this.tab.tree && this.tab.origin?.key===origin.key && this.tab.root?.key===native?.symbol.key) {
+          this.nativeTrees.set(root,this.tab.tree);
+        }
+        Object.assign(this.tab,{origin,root,tree,mode,dirty:false});
+        this.resetRelationHistory();
+        this.lastAnalysisKey=origin.key;
+        this.state.notice=undefined;
+        this.publishSnapshot();
+      }
+      const anchor=resolution ? {uri:origin.uri,startLine:position.line,startCharacter:position.character,
+        endLine:position.line,endCharacter:position.character} : undefined;
+      if (this.tab.root?.key===root.key && this.tab.tree) {
+        await this.enrichTree(this.tab.tree,this.tab.tree.root,stale,anchor);
+      }
+    });
+  }
+
+  private supplementTree(nodeId?:string) {
+    const tree=this.tab.tree;
+    const node=nodeId ? tree?.nodeMap.get(nodeId) : tree?.root;
+    if (!tree || !node?.symbol || !this.panes.relation || node.cycle || node.symbol.isLabel ||
+        !['references','callers','callees','both'].includes(tree.mode)) { return; }
+    this.deferSupplement(node.symbol.definition.uri,async guard=>{
+      const stale=Object.assign(()=>guard() || tree!==this.tab.tree || !this.panes.relation,{token:guard.token});
+      if (stale() || !node.symbol) { return; }
+      // Explicit expansion of a closed source needs just that document.
+      // Never open the descendants of an automatically built branch.
+      const uri=vscode.Uri.parse(node.symbol.definition.uri);
+      if (!vscode.workspace.textDocuments.some(d=>d.uri.toString()===uri.toString())) {
+        await vscode.workspace.openTextDocument(uri);
+      }
+      if (!stale()) { await this.enrichTree(tree,node,stale); }
+    });
+  }
+
+  private async enrichTree(tree:HostRelationTree,node:HostNode,stale:(()=>boolean)&{token:vscode.CancellationToken},
+                           anchor?:SourceLocation) {
+    if (!node.symbol || node.cycle || node.symbol.isLabel) { return; }
+    const directions:Direction[]=tree.mode==='both'
+      ? node===tree.root ? ['callers','callees'] : [node.role==='callee'?'callees':'callers']
+      : tree.mode==='references' || tree.mode==='callers' || tree.mode==='callees' ? [tree.mode] : [];
+    for (const direction of directions) {
+      if (stale() || tree!==this.tab.tree) { break; }
+      const row=await this.service.supplementRelations(node.symbol,direction,stale,anchor);
+      if (!row || stale() || tree!==this.tab.tree) { continue; }
+      const changed=await this.builder.supplement(tree,node,direction,row,()=>stale() || tree!==this.tab.tree);
+      if (changed && !stale() && tree===this.tab.tree) {
+        const cached=this.treeViews.get(tree);
+        if (cached) { cached.nodes=undefined; }
+        this.publishSnapshot();
+      }
+    }
+  }
+
   private cancelPendingAnalysis(): void {
+    this.cancelSupplement();
     this.analyzing?.cancel.cancel();
     this.analysisRevision++;
     clearTimeout(this.debounceTimer);
@@ -766,6 +969,8 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     // aliases within this copy, but never share mutable branches across tabs.
     tab.tree = structuredClone(this.tab.tree);
     tab.root = tab.tree.root.symbol ?? this.tab.root;
+    const native=this.nativeTrees.get(this.tab.root);
+    if (native) { this.nativeTrees.set(tab.root,structuredClone(native)); }
     tab.history = [{ root: tab.root, mode: tab.mode, depth: tab.depth }];
     tab.historyIndex = 0;
     tab.preview = this.contextState;
@@ -943,6 +1148,12 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     }
 
     this.lastEditor = editor;
+    if (this.supplementCancel && this.selectionKey(editor)!==this.lastAnalysisKey) {
+      // Selection events can briefly leave and return to the same token.
+      // A cancelled supplement still needs a new pass in that case.
+      this.cancelSupplement();
+      this.lastAnalysisKey='';
+    }
     if (this.analyzing && this.analyzing.key!==this.selectionKey(editor)) {
       this.analyzing.cancel.cancel();
     }
@@ -959,8 +1170,8 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   }
 
   private async runAnalysis(manual: boolean, scope: 'all' | 'missing' = 'all'): Promise<void> {
-    const needContext = this.panes.context && (!this.contextState || (scope === 'all' && !this.contextLocked));
-    const needRelation = this.panes.relation && (!this.tab.tree || (scope === 'all' && !this.tab.locked));
+    const needContext = this.panes.context && !this.contextLocked && (!this.contextState || scope === 'all');
+    const needRelation = this.panes.relation && !this.tab.locked && (!this.tab.tree || scope === 'all');
     if (!needContext && !needRelation) { return; }
     const editor = this.activeEditor();
     if (!editor || !this.isSupportedDocument(editor.document)) {
@@ -972,6 +1183,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       return;
     }
 
+    this.cancelSupplement();
     this.analyzing?.cancel.cancel();
     const revision = ++this.analysisRevision;
     const origin={uri:editor.document.uri.toString(),key,manual};
@@ -1074,10 +1286,16 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       };
       this.updateStatusBar();
       this.postState();
+      this.supplementCursor(editor,origin,needContext,needRelation,resolution);
       this.timing(`analysis resolve=${(resolved - start).toFixed(1)}ms context=${(previewed - resolved).toFixed(1)}ms `
         + `relation+publish=${(performance.now() - previewed).toFixed(1)}ms`, performance.now() - start);
     } catch (error) {
-      if (!stale()) { this.handleAnalysisError(error, revision, manual); }
+      if (!stale()) {
+        this.handleAnalysisError(error, revision, manual);
+        if (error instanceof NoSymbolError || error instanceof NoDefinitionError) {
+          this.supplementCursor(editor,origin,needContext,needRelation);
+        }
+      }
     } finally {
       const cancelled=cancel.token.isCancellationRequested;
       cancel.dispose();
@@ -1133,6 +1351,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       };
       this.updateStatusBar();
       this.postState();
+      this.supplementTree();
     } catch (error) {
       this.handleAnalysisError(error, revision, true);
     }
@@ -1242,6 +1461,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     this.tab.mode = effectiveMode;
     this.resetRelationHistory();
     this.publishSnapshot();
+    this.supplementTree();
   }
 
   async onWebviewMessage(message: WebviewMessage & { fromTab?: string; fromTree?: number }): Promise<void> {
@@ -1254,12 +1474,12 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     if (message.type === 'setVerification') {
       const {folder,verification}=this.panelVerification();
       const {enabled,root}=message;
-      // Recheck delayed messages from floating panels. Turning off the
-      // preference must remain possible even after clangd has stopped.
       if (folder && root===verification.root && typeof enabled==='boolean' &&
           enabled!==verification.enabled && (!enabled || verification.available)) {
-        const scope=vscode.workspace.workspaceFile ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Workspace;
-        await vscode.workspace.getConfiguration('source-onsight.clangd',folder.uri).update('enabled',enabled,scope);
+        await this.projectIndex.mode.setEnabled(folder,enabled,()=>{
+          const latest=this.panelVerification().verification;
+          return latest.root===root && (!enabled || latest.available);
+        });
       }
       this.postState();
       return;
@@ -1533,6 +1753,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     };
     this.updateStatusBar();
     this.postState();
+    this.supplementTree(nodeId);
   }
 
   private async selectMatch(index: number): Promise<void> {
@@ -1629,6 +1850,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     this.tab.depth = entry.depth;
     this.tab.tree = tree;
     this.publishSnapshot();
+    this.supplementTree();
   }
 
   private pushContextHistory(symbol: HostSymbol, view: ContextViewKind): void {
@@ -1901,7 +2123,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       if (roots?.length===1) { folder=roots[0]; }
     }
     const inScope=!document || this.isSupportedDocument(document);
-    return {folder,verification:verificationState(folder,document,inScope)};
+    return {folder,verification:this.projectIndex.mode.state(folder,document,inScope)};
   }
 
   private checkVerification() {
@@ -2050,6 +2272,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
 
   dispose(): void {
     this.disposed=true;
+    this.cancelSupplement();
     clearTimeout(this.verificationTimer);
     this.analyzing?.cancel.cancel();
     this.analysisRevision += 1;

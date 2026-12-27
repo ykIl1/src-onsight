@@ -13,7 +13,7 @@ async function until(f) {
     if(f(data)) return data;
     await wait(100);
   }
-  throw Error('View timed out '+ JSON.stringify({debug:data?.debug,verification:data?.state.verification,err:data?.state.error,notice:data?.state.notice,status:data?.state.status,mode:data?.state.relation?.mode}));
+  throw Error('View timed out '+ JSON.stringify({debug:data?.debug,ctx:data?.state.context?.symbolName,rows:data?.state.relation?.right?.slice(0,2),verification:data?.state.verification,err:data?.state.error,notice:data?.state.notice,status:data?.state.status,mode:data?.state.relation?.mode}));
 }
 async function show(file,line,col) {
   const uri=v.Uri.joinPath(v.workspace.workspaceFolders[0].uri,file);
@@ -152,32 +152,27 @@ async function testClangd(){
   try {
     await cmd('__setVerification',true,root+'/stale');
     assert.equal((await status()).enabled,false,'stale root changed configuration');
-    await cmd('__setVerification',true,root);
-    if (sharing) {
-      await until(d=>d.state.verification?.enabled && d.state.verification.available);
-      assert.equal(v.workspace.getConfiguration('source-onsight.clangd',editor.document.uri).get('enabled'),true);
-    } else {
+    if (!sharing) {
+      await cmd('__setVerification',true,root);
       assert.equal((await status()).enabled,false,'unavailable service enabled by stale click');
       assert(ready.reason);
-      // A user can still opt in via settings when the extension is absent.
-      await config.update('enabled',true,v.ConfigurationTarget.Workspace);
-      await until(d=>d.state.verification?.enabled && !d.state.verification.available);
-    }
-    const before=await status();
-    assert(before.enabled);
-    if (!sharing) {
       assert.equal((await ask('source-onsight/resolve'))[0].name,'leaf');
-      assert.equal(await ask('textDocument/prepareRename'),null);
-      assert.equal(await ask('textDocument/rename',{newName:'renamed_leaf'}),null);
-      const unavailable=await status();
-      assert(unavailable.failed && !unavailable.checked);
-      await cmd('__setVerification',false,root);
-      assert.equal((await status()).enabled,false);
-      log('Unavailable option blocked, Norn navigation and guarded rename OK');
+      assert(await ask('textDocument/prepareRename'));
+      assert(await ask('textDocument/rename',{newName:'renamed_leaf'}));
+      log('Unavailable option blocked, Norn navigation and rename work independently');
       return;
     }
+    const setting=()=>v.workspace.getConfiguration('source-onsight.clangd',editor.document.uri).get('enabled');
+    await cmd('__confirmClangd',false);
+    await cmd('__setVerification',true,root);
+    assert.equal(setting(),false,'panel ignored cancellation');
+    await cmd('__confirmClangd',true);
+    await cmd('__setVerification',true,root);
+    await until(d=>d.state.verification?.enabled && d.state.verification.available);
+    assert.equal(setting(),true);
+    const before=await status();
+    assert(before.enabled);
     const resolved=await ask('source-onsight/resolve');
-    assert.equal(resolved[0]?.clangd,'confirmed',JSON.stringify({resolved,clangd:await status()}));
     assert.equal(resolved[0].name,'leaf');
     assert.deepEqual((await ask('textDocument/definition')).map(row=>row.range.start.line),[0]);
     const refs=await ask('textDocument/references',{context:{includeDeclaration:false}});
@@ -188,30 +183,64 @@ async function testClangd(){
     assert(await editor.edit(b=>b.insert(new v.Position(0,0),'// 😀\n')));
     target.position.line++;
     const moved=await ask('source-onsight/resolve');
-    assert.equal(moved[0]?.clangd,'confirmed');
+    assert.equal(moved[0].name,'leaf');
     assert.equal(moved[0]?.range.start.line,1);
     const after=await status();
-    assert(after.checked>=before.checked+6 && !after.failed,JSON.stringify(after));
+    assert(after.checked>=before.checked+2 && !after.failed,JSON.stringify(after));
     assert.equal(client(),initial);
     log('Shared clangd definitions, references, rename verification and unsaved document OK '+JSON.stringify(after));
-    // A restart by the owner invalidates its old LanguageClient. The next
-    // request should discover the new one without toggling Source Onsight.
+    await cmd('focusRelation');
+    const sem=await show('semantic.cpp',3,1);
+    const col=sem.document.lineAt(2).text.indexOf('+');
+    sem.selection=new v.Selection(2,col,2,col);
+    const at={textDocument:{uri:sem.document.uri.toString()},position:{line:2,character:col}};
+    assert.deepEqual(await cmd('__query','source-onsight/resolve',at),[]);
+    await cmd('refresh');
+    const supplemented=await until(d=>d.debug?.name==='operator+' && d.state.relation?.right.some(n=>n.tags?.includes('clangd 补充')));
+    assert.equal(supplemented.debug.definition.startLine,1);
+    assert.equal(supplemented.state.context?.targetStartLine,1);
+    await cmd('relationCallers');
+    await until(d=>d.debug?.mode==='callers' && d.state.relation?.right.some(n=>n.name==='measure' && n.tags?.includes('clangd 补充')));
+    await cmd('relationCallees');
+    await until(d=>d.debug?.mode==='callees' && d.state.relation?.right.some(n=>n.name==='adjust' && n.tags?.includes('clangd 补充')));
+    log('Shared clangd filled missing operator definition, references, incoming and outgoing calls');
+    await cmd('showFileSymbols');
+    let symbols=[];
+    for (let n=0;n<50;n++) {
+      symbols=await cmd('__symbolRows',['函数']);
+      if (symbols.some(s=>s.text==='read_board' && s.loc?.range.start.line===4 && s.description?.includes('clangd'))) { break; }
+      await wait(100);
+    }
+    assert(symbols.some(s=>s.text==='read_board' && s.loc?.range.start.line===4 && s.description?.includes('clangd')),JSON.stringify(symbols));
+    log('Macro-generated file symbol filled by shared documentSymbol');
+    await cmd('focusContext');
     await v.commands.executeCommand('clangd.shutdown');
-    await until(d=>d.state.verification?.enabled && !d.state.verification.available);
-    assert.equal((await ask('source-onsight/resolve'))[0]?.clangd,undefined);
+    await until(d=>!d.state.verification?.enabled && !d.state.verification?.available && !setting() &&
+      d.debug?.name!=='operator+' && d.state.context?.symbolName!=='operator+');
+    assert.equal((await status()).enabled,false);
     await v.commands.executeCommand('clangd.restart');
-    await until(d=>d.state.verification?.enabled && d.state.verification.available);
+    await until(d=>!d.state.verification?.enabled && d.state.verification?.available);
     const replacement=client();
     assert(replacement && replacement!==initial && replacement.isRunning());
-    assert.equal((await ask('source-onsight/resolve'))[0]?.clangd,'confirmed');
+    assert.equal((await status()).enabled,false,'restart must require explicit opt-in');
+    await show('batch.c',3,30);
+    await cmd('__confirmClangd',true);
+    await config.update('enabled',true,v.ConfigurationTarget.Workspace);
+    await until(d=>d.state.verification?.enabled && setting());
+    await cmd('__confirmClangd',false);
+    await config.update('enabled',false,v.ConfigurationTarget.Workspace);
+    await until(d=>d.state.verification?.enabled && setting());
+    assert.equal((await status()).enabled,true);
+    await cmd('__confirmClangd',true);
     await cmd('__setVerification',false,root);
     await until(d=>d.state.verification && !d.state.verification.enabled && d.state.verification.available);
     assert.equal((await status()).enabled,false);
     assert.equal((await ask('source-onsight/resolve'))[0]?.clangd,undefined);
     assert.equal(client(),replacement);
     assert(replacement.isRunning());
-    log('Shared service reconnect and ownership after disabling verification OK');
+    log('Explicit re-enable after restart, settings confirmation and service ownership OK');
   } finally {
+    await cmd('__confirmClangd',true);
     await config.update('enabled',undefined,v.ConfigurationTarget.Workspace);
     if (editor.document.isDirty) { await v.commands.executeCommand('workbench.action.files.revert'); }
   }

@@ -221,15 +221,15 @@
     const mode = els.navigationMode;
     mode.disabled = !verification?.root;
     els.verifyClangd.disabled = !available;
-    // Keep "仅 Norn" selectable so users can opt out during an outage.
-    // The offline summary is never offered as a third preference.
-    const value = !verification?.enabled ? 'norn' : available ? 'clangd' : 'offline';
+    const value = available && verification.enabled ? 'clangd' : 'norn';
     if (mode.value !== value) { mode.value = value; }
     mode.title = [
-      'Norn 始终负责工程索引和关系树。',
-      available ? `${verification.enabled ? '已启用' : '可启用'}共享 clangd 服务，校验 C/C++ 定义、标准引用查询和重命名。`
+      available ? (value === 'clangd' ? '已启用 clangd 语义补充。' : '当前仅使用 Norn。')
         : verification?.reason || '未检测到可用的共享 clangd 服务。',
-      value === 'offline' && '当前仅使用 Norn。选择“仅 Norn”可关闭自动恢复校验。',
+      '仅 Norn（默认）使用内置工程索引，独立解析符号、引用和调用关系。',
+      'Norn + clangd 先显示 Norn 结果，再复用官方扩展的现有服务，按需补充 C/C++ 符号、引用和调用关系。',
+      '开启后，C/C++ 重命名需双方结果一致。关闭后仅使用 Norn，不会停止官方服务。',
+      '切换前需要确认。服务中断后回到仅 Norn，恢复后需手动开启。',
     ].filter(Boolean).join('\n');
     mode.setAttribute('aria-description', mode.title);
   }
@@ -368,7 +368,7 @@
     els.typeName.hidden = !context.typeName;
     els.typeName.textContent = context.typeName ? `类型: ${context.typeName}` : '';
 
-    const notice = contextNoticeText(context);
+    const notice = [context.notice, truncationNotice(context)].filter(Boolean).join(' · ');
     els.contextNotice.hidden = !notice;
     els.contextNotice.textContent = notice;
 
@@ -522,7 +522,7 @@
     return result;
   }
 
-  function contextNoticeText(context) {
+  function truncationNotice(context) {
     if (context.truncatedTop && context.truncatedBottom) {
       return `显示第 ${context.startLine + 1}–${context.endLine + 1} 行（上下方已省略）`;
     }
@@ -1198,7 +1198,7 @@
     renderVerification(verification);
     if (!verification?.root || (value !== 'norn' && value !== 'clangd')) { return; }
     const enabled = value === 'clangd';
-    if (enabled === verification.enabled || (enabled && !verification.available)) { return; }
+    if (!verification.available || enabled === verification.enabled) { return; }
     post({ type: 'setVerification', enabled, root: verification.root });
   });
   els.indexButton.addEventListener('click', () => post({ type: 'rebuildIndex' }));

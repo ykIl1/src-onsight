@@ -3,7 +3,11 @@ import { availableParallelism } from 'node:os';
 import { LanguageClient, State, type LanguageClientOptions } from 'vscode-languageclient/node';
 import { indexExclusions } from './indexExclusions';
 import { watchGitHead } from './gitChanges';
-import { ClangdVerifier } from './clangd';
+import { ClangdVerifier, mergeLocations } from './clangd';
+import { ClangdMode } from './clangdMode';
+import { SemanticQueue, type SemanticQuery, type Scope } from './semantic';
+import { showProjectSearch } from './symbolViews';
+import type { CallHierarchyItem } from 'vscode-languageclient/node';
 import type { IndexStatus } from './indexCoverage';
 
 function readExclusions(folder: vscode.WorkspaceFolder) {
@@ -16,7 +20,8 @@ export interface Location {
   range: { start: {line: number; character: number}; end: {line: number; character: number} };
 }
 export interface Entry extends Location {
-  clangd?:'confirmed'|'different';
+  clangd?:'confirmed'|'different'|'supplement';
+  hierarchy?:CallHierarchyItem;
   data: { file: string; name: string; line: number; symbolId?:string };
   name: string; file: string; line: number; endLine: number; kind: string;
   declaration: boolean; type?: string;
@@ -34,7 +39,6 @@ export interface IndexDelta {
   names: Set<string>;
 }
 function logging() { return vscode.workspace.getConfiguration('source-onsight').get<boolean>('performanceLogging',false); }
-interface Scope { include: string[]; exclude: string[] }
 const glob = '**/*.{c,h,C,H,cpp,hpp,cxx,hxx,cc,hh,c++,h++,ipp,inl,tcc,ixx,cppm,asm,ASM,s,S,inc,INC}';
 const accepted = /\.(?:[cChH]|cc|hh|[ch](?:pp|xx|\+\+)|ipp|inl|tcc|ixx|cppm|[sS]|asm|ASM|inc|INC)$/;
 function inputKey(uri:vscode.Uri) {
@@ -60,6 +64,7 @@ const status = (phase: IndexStatus['phase'], current = 0, total = 0): IndexStatu
 class Engine {
   private readonly client: LanguageClient;
   private readonly clangd: ClangdVerifier;
+  readonly semantic: SemanticQueue;
   private readonly watcher: vscode.FileSystemWatcher;
   private readonly handles: vscode.Disposable[] = [];
   private readonly started: Promise<void>;
@@ -83,9 +88,15 @@ class Engine {
   private readonly indexed = new Promise<void>(resolve => { this.ready = resolve; });
 
   constructor(readonly folder: vscode.WorkspaceFolder, bin: string, private log: vscode.OutputChannel,
-              private progress: (s: IndexStatus) => void, private changed: (delta:IndexDelta) => void) {
+              private progress: (s: IndexStatus) => void, private changed: (delta:IndexDelta) => void, mode:ClangdMode) {
     this.exclusions = readExclusions(folder);
-    this.clangd = new ClangdVerifier(folder,log,uri=>this.belongs(uri));
+    const enabled=()=>mode.isEnabled(folder);
+    this.clangd = new ClangdVerifier(folder,log,uri=>this.belongs(uri),enabled);
+    this.semantic = new SemanticQueue(enabled,uri=>this.belongs(uri),()=>this.ask<Scope>('si/scope',{}));
+    this.handles.push(mode.onDidChange(()=>{
+      this.semantic.reset();
+      this.clangd.configure();
+    }));
     const pattern = new vscode.RelativePattern(folder, glob);
     // One subscription per root, including nonstandard names such as *.def and
     // extensionless includes. queue() filters before scheduling any work.
@@ -110,6 +121,12 @@ class Engine {
                 await this.flushFiles();
               }
               await this.flush();
+            }
+            if (method==='textDocument/definition' || method==='textDocument/references') {
+              const native=await next(type,params,token);
+              const recent=this.semantic.recent(method,params);
+              if (recent && (Array.isArray(native) || native===null)) { return mergeLocations((native ?? []) as Location[],recent) as typeof native; }
+              return native;
             }
             return this.clangd.verify(method,params,()=>next(type,params,token),token);
           },
@@ -152,8 +169,8 @@ class Engine {
         if (e.newState === State.Stopped) { this.ready(); }
       }),
       vscode.workspace.onDidChangeConfiguration(e=>{
-        if (e.affectsConfiguration('source-onsight.clangd',folder.uri) || e.affectsConfiguration('clangd.enable',folder.uri)) {
-          this.clangd.configure();
+        if (e.affectsConfiguration('source-onsight',folder.uri) || e.affectsConfiguration('clangd',folder.uri)) {
+          this.semantic.reset();
         }
         if (e.affectsConfiguration('source-onsight.index',folder.uri) || e.affectsConfiguration('source-onsight.maxIndexFileSize',folder.uri)) {
           this.exclusions = readExclusions(folder);
@@ -169,7 +186,10 @@ class Engine {
       vscode.workspace.onDidSaveTextDocument(doc=>{
         if (this.belongs(doc.uri)) { this.dirty.delete(doc.uri.toString()); }
       }),
-      vscode.workspace.onDidCloseTextDocument(doc=>this.dirty.delete(doc.uri.toString())),
+      vscode.workspace.onDidCloseTextDocument(doc=>{
+        this.dirty.delete(doc.uri.toString());
+        if (this.belongs(doc.uri)) { this.semantic.reset(); }
+      }),
       ...[this.watcher.onDidChange,this.watcher.onDidCreate,this.watcher.onDidDelete].map(event=>event(uri=>this.queue(uri))));
     this.progress(status('scanning'));
     this.started = this.client.start();
@@ -192,6 +212,7 @@ class Engine {
       vscode.workspace.getWorkspaceFolder(uri)?.uri.toString()===this.folder.uri.toString() && !this.ignores(uri);
   }
   private edit(uri:vscode.Uri) {
+    this.semantic.reset();
     this.dirty.add(uri.toString());
     clearTimeout(this.edits);
     this.edits=setTimeout(async ()=>{
@@ -221,6 +242,7 @@ class Engine {
   indexedVersion(uri:string) { return this.versions.get(uri); }
   private publish(stats:Stats) {
     if (this.closed || (stats.generation!==undefined && stats.generation<this.generation)) { return; }
+    this.semantic.reset();
     if (stats.generation!==undefined) { this.generation=stats.generation; }
     if (stats.versions) {
       this.versions=new Map(Object.entries(stats.versions).map(([u,v])=>[vscode.Uri.parse(u).toString(),v]));
@@ -247,6 +269,7 @@ class Engine {
       this.needsSync=true;
     } else if (this.belongs(uri)) { this.files.add(uri.toString()); }
     else { return; }
+    this.semantic.reset();
     clearTimeout(this.pending);
     this.pending=setTimeout(async ()=>{
       if (this.closed) { return; }
@@ -304,6 +327,7 @@ class Engine {
   }
   async sync(scope?: Scope, force=false) {
     this.clangd.reset();
+    this.semantic.reset();
     this.progress(status('updating'));
     try {
       const stats=await this.ask<Stats>(scope ? 'si/setScope' : force ? 'source-onsight/rebuild' : 'si/sync', scope ?? this.indexOptions());
@@ -323,6 +347,7 @@ class Engine {
   }
   async stop() {
     this.closed = true;
+    this.semantic.reset();
     this.clangd.reset();
     this.progressLabel?.dispose();
     clearTimeout(this.edits);
@@ -336,8 +361,10 @@ class Engine {
   }
 }
 
-/** One native Norn process per local folder. All panel and search data comes from it. */
+/** One native Norn process per local folder. Optional read-only overlays use the shared client. */
 export class ProjectIndex {
+  readonly mode:ClangdMode;
+  get onSemanticChange() { return this.mode.onDidChange; }
   private engines = new Map<string, Engine>();
   private progress = new vscode.EventEmitter<IndexStatus>();
   private updated = new vscode.EventEmitter<IndexDelta>();
@@ -350,7 +377,10 @@ export class ProjectIndex {
   indexStatus = status('idle');
   private shutdown?: Promise<void>;
   private readonly folders: vscode.Disposable;
-  constructor(private context: vscode.ExtensionContext, private log: vscode.OutputChannel) {
+  constructor(private context: vscode.ExtensionContext, private log: vscode.OutputChannel,
+              confirm?:(enabled:boolean,scope:string)=>Thenable<boolean>) {
+    this.mode=new ClangdMode(log,confirm,context.workspaceState,
+      context.extensionMode===vscode.ExtensionMode.Test ? ()=>true : undefined);
     const select=(editor?:vscode.TextEditor)=>{
       const root=editor && vscode.workspace.getWorkspaceFolder(editor.document.uri);
       if (!root || root.uri.scheme!=='file') { return; }
@@ -398,7 +428,7 @@ export class ProjectIndex {
         if (this.activeFolder!==key) { return; }
         this.indexStatus = s;
         this.progress.fire(s);
-      }, delta => this.updated.fire(delta));
+      }, delta => this.updated.fire(delta),this.mode);
       this.engines.set(key,engine);
     }
     return engine;
@@ -429,6 +459,15 @@ export class ProjectIndex {
   }
   ask<T>(method: string, params: unknown, uri?: string, token?:vscode.CancellationToken) {
     return this.select(uri ?? (params as {textDocument?:Location})?.textDocument?.uri).ask<T>(method,params,token);
+  }
+  semanticEnabled(uri:string) {
+    const folder=vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(uri));
+    return !!folder && this.mode.isEnabled(folder);
+  }
+  async semantic<T>(uri:string,position:Location['range']['start'],key:string,
+                    run:(query:SemanticQuery)=>Promise<T>,token?:vscode.CancellationToken):Promise<T|undefined> {
+    if (this.shutdown || !this.semanticEnabled(uri)) { return; }
+    return this.select(uri).semantic.run(uri,position,key,run,token);
   }
   async sync() { await this.select().sync(); }
   async rebuild(fallback?: vscode.TextEditor) {
@@ -462,46 +501,13 @@ export class ProjectIndex {
     await engine.sync({include:scope.include,exclude:scope.exclude.filter(p => p !== choice)});
   }
   async search(fallback?: vscode.TextEditor) {
-    const engine = this.select(fallback?.document.uri.toString());
-    const viewColumn = fallback?.viewColumn;
-    const pick = vscode.window.createQuickPick<vscode.QuickPickItem & {entry:Entry}>();
-    pick.title = 'Source Onsight · Norn 工程符号 · ' + engine.folder.name;
-    pick.placeholder = '输入符号名、缩写或多个词，例如 udi 或 dma uart';
-    let token = 0;
-    const update = async (query: string) => {
-      const id = ++token;
-      pick.busy = true;
-      try {
-        const hits = await engine.ask<Entry[]>('si/search',{query,limit:120});
-        if (id === token) {
-          pick.items = hits.map(entry => ({entry,label:entry.name,description:entry.kind + (entry.declaration ? ' · 声明' : ''),
-            detail:entry.file + ':' + entry.line,alwaysShow:true}));
-        }
-      } catch(e) { if (id === token) { void vscode.window.showErrorMessage(String(e)); } }
-      finally { if (id === token) { pick.busy = false; } }
-    };
-    let timer:NodeJS.Timeout|undefined;
-    pick.onDidChangeValue(query=>{
-      token++;
-      clearTimeout(timer);
-      timer=setTimeout(()=>void update(query),100);
-    });
-    pick.onDidAccept(async () => {
-      const hit = pick.selectedItems[0]?.entry;
-      if (!hit) { return; }
-      pick.hide();
-      const {start,end}=hit.range;
-      await vscode.window.showTextDocument(vscode.Uri.parse(hit.uri),{
-        viewColumn,selection:new vscode.Range(start.line,start.character,end.line,end.character),preview:false});
-    });
-    pick.onDidHide(() => { token++; clearTimeout(timer); pick.dispose(); });
-    pick.show();
-    void update('');
+    return showProjectSearch(this,this.select(fallback?.document.uri.toString()).folder,fallback);
   }
   stop() {
     return this.shutdown ??= Promise.all([...this.engines.values()].map(e => e.stop())).then(() => {});
   }
   dispose() {
+    this.mode.dispose();
     this.git.dispose();
     this.folders.dispose();
     this.editorListener.dispose();

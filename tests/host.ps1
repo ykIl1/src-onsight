@@ -35,6 +35,14 @@ try {
     # Configure only the official extension, in this test profile.
     @{ 'clangd.path'=$clangd; 'clangd.checkUpdates'=$false; 'clangd.arguments'=@('-j=2') } |
       ConvertTo-Json | Set-Content -LiteralPath "$settings\settings.json" -Encoding utf8
+    @(
+      'struct Reading { int value; }; int adjust(int n) { return n+1; }',
+      'Reading operator+(Reading a, Reading b) { return {adjust(a.value)+b.value}; }',
+      'int measure(Reading a, Reading b) { return (a + b).value; }',
+      '#define DECLARE_READER(NAME) int read_##NAME(int i) { return i; }',
+      'DECLARE_READER(board)',
+      'int run(int x) { return read_board(x); }'
+    ) | Set-Content -Encoding ascii -LiteralPath "$work\semantic.cpp"
     $env:SOURCE_ONSIGHT_TEST_CLANGD='1'
   } else { $env:SOURCE_ONSIGHT_TEST_CLANGD=$null }
   $arguments=@('--new-window','--disable-extensions','--disable-workspace-trust','--skip-welcome','--skip-release-notes','--disable-updates','--disable-telemetry',

@@ -45,7 +45,7 @@ export interface HostSymbol {
   baseType?: string;
   pointerLevel?: number;
   tags?: string[];
-  /** Internal C declaration backing this symbol (project index only). */
+  /** Norn entry or a transient read-only clangd result. */
   entry: Entry;
 }
 
@@ -57,6 +57,7 @@ export interface HostReference {
   lineText: string;
   caller?: HostSymbol;
   callerName: string;
+  clangd?:'supplement';
 }
 
 export interface HostNodeSite {
@@ -95,6 +96,9 @@ export interface HostRelationTree {
   counts: RelationCounts;
   warnings: string[];
   nodeMap: Map<string, HostNode>;
+  /** Only layers touched by clangd, for synchronous restoration on opt-out. */
+  nativeLayers?: Map<string,HostNode[]>;
+  nativeWarnings?: string[];
   mode: RelationMode;
   depth: number;
   /** Total nodes before truncation. */

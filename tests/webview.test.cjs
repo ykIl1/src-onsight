@@ -294,11 +294,14 @@ test('floating search and rebuild select the same engine, active editor takes pr
     onDidChangeValue(){},onDidAccept(){},onDidHide(){},show(){}
   })};
   const api = {window,Uri:{parse:s=>s},workspace:{workspaceFolders:folders,
-    getWorkspaceFolder:uri=>folders.find(f=>uri.toString().startsWith(f.uri.toString()+'/'))}};
+    getWorkspaceFolder:uri=>folders.find(f=>uri.toString()===f.uri.toString() || uri.toString().startsWith(f.uri.toString()+'/'))}};
   const {SourceOnsightController} = load('../src/controller.ts',api);
-  const {ProjectIndex} = load('../src/projectIndex.ts',api,{'vscode-languageclient/node':{}});
+  const {ProjectIndex} = load('../src/projectIndex.ts',api,{
+    'vscode-languageclient/node':{},'./symbolViews':load('../src/symbolViews.ts',api),
+  });
   const controller = Object.create(SourceOnsightController.prototype);
   const index = controller.projectIndex = Object.create(ProjectIndex.prototype);
+  index.mode={onDidChange:()=>({dispose(){}})};
   index.engines = new Map(folders.map(folder=>[folder.uri.toString(),{
     folder,ignores:()=>false,ask:async method=>{calls.push([folder.name,method]);return [];},
     sync:async (scope,force)=>calls.push([folder.name,'sync',force]),
@@ -380,14 +383,18 @@ test('overlapping and independent floating windows advertise and perform the rig
   }
 });
 
-test('navigation dropdown gates shared verification and waits for host confirmation in every layout',()=>{
+test('a single unlabelled dropdown explains semantic supplementation and waits for confirmation',()=>{
+  const setting=contributes.configuration.properties['source-onsight.clangd.enabled'];
+  assert.equal(setting.default,false);
+  assert.match(setting.markdownDescription,/\n\n- /);
+  assert.match(setting.markdownDescription,/默认关闭.*关闭.*仅使用 Norn.*开启.*异步补充符号、引用与调用关系.*重命名.*确认.*手动开启/s);
   for (const mode of [undefined,'both','context','relation']) {
     const p=page(mode), select=p.node('navigation-mode'), clangd=p.node('verify-clangd');
-    assert.match(p.html,/<select id="navigation-mode" aria-label="导航模式" disabled>/);
+    assert.match(p.html,/<select id="navigation-mode" aria-label="符号分析模式" disabled>/);
+    assert.doesNotMatch(p.html,/>导航<|校验暂停|value="offline"/);
     assert(p.html.indexOf('id="navigation-mode"') < p.html.indexOf('id="toolbar-extras"'));
     assert.match(p.html,/<option value="norn" selected>仅 Norn<\/option>/);
-    assert.match(p.html,/<option [^>]*id="verify-clangd"[^>]*disabled>Norn \+ clangd 校验<\/option>/);
-    assert.match(p.html,/<option value="offline" hidden disabled>仅 Norn（校验暂停）<\/option>/);
+    assert.match(p.html,/<option [^>]*id="verify-clangd"[^>]*disabled>Norn \+ clangd<\/option>/);
     const send=verification=>p.receive({type:'state',display:mode,state:{verification}});
     const choose=value=>{select.value=value; select.change();};
     const root='file:///first', reason='官方 clangd 服务未就绪';
@@ -411,8 +418,7 @@ test('navigation dropdown gates shared verification and waits for host confirmat
       send(ready);
       assert.equal(select.disabled,false);
       assert.equal(clangd.disabled,false);
-      assert.match(select.title,/Norn 始终负责工程索引和关系树/);
-      assert.match(select.title,/可启用共享 clangd.*标准引用查询/);
+      assert.match(select.title,/仅 Norn（默认）.*先显示 Norn.*补充 C\/C\+\+ 符号、引用和调用关系.*重命名.*确认.*手动开启/s);
       assert(!select.title.includes(reason));
       choose('norn');
       choose('clangd');
@@ -420,7 +426,7 @@ test('navigation dropdown gates shared verification and waits for host confirmat
       assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setVerification',enabled:true,root}]);
       send({...ready,enabled:true});
       assert.equal(select.value,'clangd');
-      assert.match(select.title,/已启用共享 clangd/);
+      assert.match(select.title,/已启用 clangd 语义补充/);
       choose('clangd');
       choose('norn');
       assert.equal(select.value,'clangd');
@@ -429,7 +435,7 @@ test('navigation dropdown gates shared verification and waits for host confirmat
   }
 });
 
-test('navigation can disable a paused verification preference and follow recovery or workspace changes',()=>{
+test('a lost service has no third mode and a recovered client needs an explicit opt-in',()=>{
   const p=page(), select=p.node('navigation-mode'), clangd=p.node('verify-clangd');
   const root='file:///new';
   const send=verification=>p.receive({type:'state',state:{verification}});
@@ -437,22 +443,25 @@ test('navigation can disable a paused verification preference and follow recover
   send({...offline,root:'file:///previous',available:true});
   send(offline);
   assert.equal(select.disabled,false);
-  assert.equal(select.value,'offline');
+  assert.equal(select.value,'norn');
   assert.equal(clangd.disabled,true);
   assert(select.title.includes(offline.reason));
-  assert.match(select.title,/选择“仅 Norn”/);
-  for(const value of ['clangd','offline','unknown']) {
+  assert.match(select.title,/恢复后需手动开启/);
+  for(const value of ['norn','clangd','offline','unknown']) {
     select.value=value;
     select.change();
-    assert.equal(select.value,'offline');
+    assert.equal(select.value,'norn');
   }
   assert.equal(p.sent.length,0);
-  select.value='norn';
-  select.change();
-  assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setVerification',enabled:false,root}]);
   send({...offline,enabled:false});
+  send({root,enabled:false,available:true});
   assert.equal(select.value,'norn');
-  send(offline);
+  assert.equal(clangd.disabled,false);
+  assert.equal(p.sent.length,0);
+  select.value='clangd';
+  select.change();
+  assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setVerification',enabled:true,root}]);
+  assert.equal(select.value,'norn');
   send({root,enabled:true,available:true});
   assert.equal(select.value,'clangd');
   assert.equal(clangd.disabled,false);
@@ -472,6 +481,20 @@ test('narrow layout moves the same controls into More and restores them on resiz
     p.node('settings-button').click();
     assert.equal(p.sent.shift().type,'openSettings');
   }
+});
+
+test('Context shows the clangd source alongside truncation and clears it on a native result',()=>{
+  const p=page(), notice=p.node('context-notice');
+  const context={languageId:'cpp',lines:[{line:0,text:'int foo;'}],matches:[],
+    availableViews:['definition'],activeView:'definition',startLine:0,endLine:0,targetStartLine:0,targetEndLine:0};
+  p.render({...context,notice:'clangd 补充'});
+  assert.equal(notice.hidden,false);
+  assert.equal(notice.textContent,'clangd 补充');
+  p.render({...context,notice:'clangd 补充',truncatedBottom:true,totalLines:2});
+  assert.match(notice.textContent,/clangd 补充.*下方已省略/);
+  p.render(context);
+  assert.equal(notice.hidden,true);
+  assert.equal(notice.textContent,'');
 });
 
 test('Context colors access chains without changing methods, strings, comments or escaped code',()=>{
