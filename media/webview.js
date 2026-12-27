@@ -11,6 +11,8 @@
     loadingBar: $('loading-bar'),
     providerState: $('provider-state'),
     trackingState: $('tracking-state'),
+    engineNorn: $('engine-norn'),
+    engineClangd: $('engine-clangd'),
     followButton: $('follow-button'),
     indexButton: $('index-button'),
     settingsButton: $('settings-button'),
@@ -214,8 +216,21 @@
     els.indexButton.disabled = busy;
   }
 
+  function renderEngine(engine) {
+    const available = Boolean(engine?.available && engine.root);
+    const shared = available && engine.current === 'clangd';
+    els.engineNorn.setAttribute('aria-pressed', String(!shared));
+    els.engineClangd.setAttribute('aria-pressed', String(shared));
+    els.engineNorn.title = engine?.enabled ? '只使用 Norn，关闭此工程的 clangd 校验' : '当前使用 Norn 索引和导航';
+    els.engineClangd.disabled = !available;
+    els.engineClangd.title = available
+      ? (shared ? '当前使用 Norn 索引和共享 clangd 语义校验' : '保留 Norn 索引，启用共享 clangd 语义校验')
+      : engine?.reason || '未检测到可用的共享 clangd 服务';
+  }
+
   function render() {
     renderIndex(state.indexStatus);
+    renderEngine(state.engine);
     const display = renderPanes();
     const data = display === 'context' ? Boolean(state.context)
       : display === 'relation' ? Boolean(state.relation) : hasData();
@@ -1126,7 +1141,7 @@
   /* ------------------------------------------------------------- events */
 
   // Keep one set of controls (including live index status) across both layouts.
-  const compactToolbar = window.matchMedia('(max-width: 620px)');
+  const compactToolbar = window.matchMedia('(max-width: 740px)');
   const extras = $('toolbar-extras');
   function layoutToolbar() {
     $('toolbar-more').hidden = !compactToolbar.matches;
@@ -1170,6 +1185,18 @@
     }
   }
 
+  // The host owns the workspace setting and publishes the actual active
+  // engine after a switch. Never flip the indicator optimistically.
+  els.engineNorn.addEventListener('click', () => {
+    if (state.engine?.enabled && state.engine.root) {
+      post({ type: 'setEngine', engine: 'norn', root: state.engine.root });
+    }
+  });
+  els.engineClangd.addEventListener('click', () => {
+    if (!els.engineClangd.disabled && state.engine?.current !== 'clangd') {
+      post({ type: 'setEngine', engine: 'clangd', root: state.engine.root });
+    }
+  });
   els.indexButton.addEventListener('click', () => post({ type: 'rebuildIndex' }));
   els.settingsButton.addEventListener('click', () => post({ type: 'openSettings' }));
   els.relationRefreshButton.addEventListener('click', () => post({ type: 'refresh', pane: 'relation' }));

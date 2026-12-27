@@ -13,7 +13,7 @@ async function until(f) {
     if(f(data)) return data;
     await wait(100);
   }
-  throw Error('View timed out '+ JSON.stringify({debug:data?.debug,err:data?.state.error,notice:data?.state.notice,status:data?.state.status,mode:data?.state.relation?.mode}));
+  throw Error('View timed out '+ JSON.stringify({debug:data?.debug,engine:data?.state.engine,err:data?.state.error,notice:data?.state.notice,status:data?.state.status,mode:data?.state.relation?.mode}));
 }
 async function show(file,line,col) {
   const uri=v.Uri.joinPath(v.workspace.workspaceFolders[0].uri,file);
@@ -133,14 +133,50 @@ async function testClangd(){
   const status=async()=>(await cmd('__query','si/status',{})).clangd;
   assert.equal((await status()).enabled,false);
   assert.equal((await status()).checked,0);
-  if (!process.env.SOURCE_ONSIGHT_TEST_CLANGD) return;
+  assert.equal(config.get('path'),undefined);
+  const official=v.extensions.getExtension('llvm-vs-code-extensions.vscode-clangd');
+  const sharing=!!process.env.SOURCE_ONSIGHT_TEST_CLANGD;
+  assert.equal(!!official,sharing,'Unexpected extensions in the isolated host');
   const editor=await show('batch.c',2,30);
   const target={textDocument:{uri:editor.document.uri.toString()},position:{line:1,character:29}};
   const ask=async(method,opts={})=>cmd('__query',method,{...target,...opts});
+  const api=official && await official.activate();
+  const client=()=>api?.getApi(1).languageClient;
+  await cmd('focusContext');
+  const root=v.workspace.getWorkspaceFolder(editor.document.uri).uri.toString();
+  const ready=(await until(d=>d.webviewReady && d.state.engine?.root===root &&
+    d.state.engine.available===sharing)).state.engine;
+  assert.equal(ready.current,'norn');
+  assert.equal(ready.enabled,false);
+  const initial=client();
+  if (sharing) { assert(initial?.isRunning(),'Official clangd client did not start'); }
   try {
-    await config.update('enabled',true,v.ConfigurationTarget.Workspace);
+    await cmd('__setEngine','clangd',root+'/stale');
+    assert.equal((await status()).enabled,false,'stale root changed configuration');
+    await cmd('__setEngine','clangd',root);
+    if (sharing) {
+      await until(d=>d.state.engine?.current==='clangd');
+      assert.equal(v.workspace.getConfiguration('source-onsight.clangd',editor.document.uri).get('enabled'),true);
+    } else {
+      assert.equal((await status()).enabled,false,'unavailable service enabled by stale click');
+      assert(ready.reason);
+      // A user can still opt in via settings when the extension is absent.
+      await config.update('enabled',true,v.ConfigurationTarget.Workspace);
+      await until(d=>d.state.engine?.enabled && !d.state.engine.available && d.state.engine.current==='norn');
+    }
     const before=await status();
-    assert(before.enabled && !before.failed);
+    assert(before.enabled);
+    if (!sharing) {
+      assert.equal((await ask('source-onsight/resolve'))[0].name,'leaf');
+      assert.equal(await ask('textDocument/prepareRename'),null);
+      assert.equal(await ask('textDocument/rename',{newName:'renamed_leaf'}),null);
+      const unavailable=await status();
+      assert(unavailable.failed && !unavailable.checked);
+      await cmd('__setEngine','norn',root);
+      assert.equal((await status()).enabled,false);
+      log('Unavailable button blocked, Norn navigation and guarded rename OK');
+      return;
+    }
     const resolved=await ask('source-onsight/resolve');
     assert.equal(resolved[0]?.clangd,'confirmed',JSON.stringify({resolved,clangd:await status()}));
     assert.equal(resolved[0].name,'leaf');
@@ -157,7 +193,25 @@ async function testClangd(){
     assert.equal(moved[0]?.range.start.line,1);
     const after=await status();
     assert(after.checked>=before.checked+6 && !after.failed,JSON.stringify(after));
-    log('clangd definitions, references, rename verification and unsaved document OK '+JSON.stringify(after));
+    assert.equal(client(),initial);
+    log('Shared clangd definitions, references, rename verification and unsaved document OK '+JSON.stringify(after));
+    // A restart by the owner invalidates its old LanguageClient. The next
+    // request should discover the new one without toggling Source Onsight.
+    await v.commands.executeCommand('clangd.shutdown');
+    await until(d=>d.state.engine?.current==='norn' && d.state.engine.enabled && !d.state.engine.available);
+    assert.equal((await ask('source-onsight/resolve'))[0]?.clangd,undefined);
+    await v.commands.executeCommand('clangd.restart');
+    await until(d=>d.state.engine?.current==='clangd' && d.state.engine.available);
+    const replacement=client();
+    assert(replacement && replacement!==initial && replacement.isRunning());
+    assert.equal((await ask('source-onsight/resolve'))[0]?.clangd,'confirmed');
+    await cmd('__setEngine','norn',root);
+    await until(d=>d.state.engine?.current==='norn' && !d.state.engine.enabled && d.state.engine.available);
+    assert.equal((await status()).enabled,false);
+    assert.equal((await ask('source-onsight/resolve'))[0]?.clangd,undefined);
+    assert.equal(client(),replacement);
+    assert(replacement.isRunning());
+    log('Shared service reconnect and ownership after disabling verification OK');
   } finally {
     await config.update('enabled',undefined,v.ConfigurationTarget.Workspace);
     if (editor.document.isDirty) { await v.commands.executeCommand('workbench.action.files.revert'); }
@@ -168,6 +222,13 @@ async function suite(){
   assert(ext);
   await ext.activate();
   log('activated '+ext.extensionPath);
+  // Other providers alter the global hover and navigation tests. Run
+  // shared-client checks in their own profile, using Norn's direct requests.
+  if (process.env.SOURCE_ONSIGHT_TEST_CLANGD) {
+    await testClangd();
+    log('PASS');
+    return;
+  }
   const ed=await show('scope.c',9,12);
   const stats=await cmd('__query','si/status',{});
   log('engine '+JSON.stringify(stats));

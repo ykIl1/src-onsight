@@ -1,12 +1,14 @@
-// Optional, private LSP connection. Registering another VS Code provider would
-// feed results back into the extension and obscure their source.
+// Use vscode-clangd's public v1 API. The extension owns its connection,
+// document synchronization, compiler options and process lifecycle.
 import * as vscode from 'vscode';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { dirname, isAbsolute } from 'node:path';
-import { createMessageConnection, ResponseError, type MessageConnection, type Range, type TextEdit, type WorkspaceEdit } from 'vscode-languageclient/node';
+import type { BaseLanguageClient, Range, TextEdit, WorkspaceEdit } from 'vscode-languageclient/node';
 import type { Entry, Location } from './projectIndex';
+import type { EngineState } from './protocol';
 
-type Params = {textDocument:{uri:string}; position:{line:number;character:number}; enclosing?:boolean};
+type Params = {
+  textDocument:{uri:string}; position:{line:number;character:number}; enclosing?:boolean;
+  context?:{includeDeclaration:boolean}; newName?:string;
+};
 type Edit = {uri:string; edits:TextEdit[]};
 
 function uriKey(uri:string) {
@@ -52,96 +54,75 @@ export function verifyLocations(native:Entry[], peer:Location[], references:bool
   return {rows:[...confirmed.map(hit=>({...hit,clangd:'confirmed'})),...companions],disagreement:false};
 }
 
-async function deadline<T>(job:Promise<T>) {
+async function deadline<T>(job:PromiseLike<T>, cancel?:()=>void) {
   let timer:NodeJS.Timeout|undefined;
   try {
     return await Promise.race([job,new Promise<never>((_,reject)=>{
-      timer=setTimeout(()=>reject(new Error('clangd 请求超时')),10000);
+      timer=setTimeout(()=>{ reject(new Error('clangd 请求超时')); cancel?.(); },10000);
     })]);
   } finally { clearTimeout(timer); }
 }
 
-class Peer {
-  private readonly process:ChildProcessWithoutNullStreams;
-  private readonly rpc:MessageConnection;
-  private readonly ready:Promise<void>;
-  private readonly open=new Map<string,{document:vscode.TextDocument;version:number}>();
-  private closed=false;
+// https://github.com/clangd/vscode-clangd/blob/master/api/vscode-clangd.d.ts
+// Keep the integration optional and use only the public client methods.
+const extensionId='llvm-vs-code-extensions.vscode-clangd';
+type Client = Pick<BaseLanguageClient,'isRunning'|'sendRequest'|'clientOptions'|'initializeResult'|'code2ProtocolConverter'>;
+interface ClangdExtension {
+  getApi(version:1): {languageClient?:Client};
+}
 
-  constructor(path:string, folder:vscode.WorkspaceFolder, database?:string) {
-    if (!isAbsolute(path)) { throw new Error('请在用户设置中指定 clangd 可执行文件的绝对路径'); }
-    this.process=spawn(path,['-j=2','--log=error'],{cwd:folder.uri.fsPath,windowsHide:true});
-    this.process.stderr.resume();
-    this.rpc=createMessageConnection(this.process.stdout,this.process.stdin);
-    this.process.on('error',()=>this.dispose());
-    this.rpc.onClose(()=>this.dispose());
-    this.rpc.listen();
-    this.ready=this.initialize(folder.uri.toString(),database);
+const isAssembly=(uri:vscode.Uri)=>/\.(?:s|asm)$/i.test(uri.fsPath);
+const optedIn=(uri:vscode.Uri)=>vscode.workspace.getConfiguration('source-onsight.clangd',uri).get<boolean>('enabled',false)===true;
+
+function officialExtension(uri:vscode.Uri) {
+  if (!vscode.workspace.isTrusted) { throw new Error('请先信任当前工作区。'); }
+  const extension=vscode.extensions.getExtension<ClangdExtension>(extensionId);
+  if (!extension || vscode.workspace.getConfiguration('clangd',uri).get<boolean>('enable',true)!==true) {
+    throw new Error('请安装并启用官方 clangd 扩展。');
   }
+  return extension;
+}
 
-  private async initialize(rootUri:string, compilationDatabasePath?:string) {
-    const init=await this.rpc.sendRequest<{offsetEncoding?:string;capabilities:{positionEncoding?:string}}>('initialize',{
-      processId:process.pid,rootUri,capabilities:{
-        general:{positionEncodings:['utf-16']},offsetEncoding:['utf-16'],textDocument:{rename:{prepareSupport:true}},
-      },initializationOptions:{compilationDatabasePath},
-    });
-    if ((init.capabilities.positionEncoding??init.offsetEncoding??'utf-16')!=='utf-16') {
-      throw new Error('clangd 位置编码不一致');
-    }
-    await this.rpc.sendNotification('initialized',{});
+function runningClient(extension:vscode.Extension<ClangdExtension>, target?:vscode.TextDocument) {
+  if (!extension.isActive) { throw new Error('请打开 C/C++ 文件，等待官方 clangd 服务启动。'); }
+  const api=extension.exports;
+  if (typeof api?.getApi!=='function') { throw new Error('请更新官方 clangd 扩展以使用共享接口。'); }
+  const client=api.getApi(1).languageClient;
+  if (!client?.isRunning()) { throw new Error('官方 clangd 服务尚未就绪。'); }
+  const selector=client.clientOptions.documentSelector;
+  if (target && selector && !vscode.languages.match(selector as vscode.DocumentSelector,target)) {
+    throw new Error('官方 clangd 服务未接管此文档。');
   }
-
-  async request(method:string, params:Params, documents:vscode.TextDocument[], token?:vscode.CancellationToken) {
-    await this.ready;
-    if (this.closed) { throw new Error('clangd 已停止'); }
-    if (token?.isCancellationRequested) { throw new vscode.CancellationError(); }
-    // Queue a complete document sync and its query without yielding to a
-    // different version of the same document in another concurrent request.
-    const writes:Promise<void>[]=[];
-    const wanted=new Set(documents);
-    for (const [uri,{document}] of this.open) {
-      if (!wanted.has(document)) {
-        this.open.delete(uri);
-        writes.push(this.rpc.sendNotification('textDocument/didClose',{textDocument:{uri}}));
-      }
-    }
-    for (const document of documents) {
-      const uri=document.uri.toString(), version=document.version;
-      const prev=this.open.get(uri);
-      if (prev?.version===version) { continue; }
-      if (!prev) {
-        writes.push(this.rpc.sendNotification('textDocument/didOpen',{
-          textDocument:{uri,version,languageId:document.languageId,text:document.getText()},
-        }));
-      } else {
-        writes.push(this.rpc.sendNotification('textDocument/didChange',{
-          textDocument:{uri,version},contentChanges:[{text:document.getText()}],
-        }));
-      }
-      this.open.set(uri,{document,version});
-    }
-    const result=this.rpc.sendRequest(method,params,...(token?[token]:[]));
-    const [,answer]=await Promise.all([Promise.all(writes),result]);
-    return answer;
+  const init=client.initializeResult as {offsetEncoding?:string;capabilities?:{positionEncoding?:string}}|undefined;
+  if ((init?.capabilities?.positionEncoding??init?.offsetEncoding??'utf-16')!=='utf-16') {
+    throw new Error('clangd 位置编码不一致。');
   }
+  // The official extension replaces its LanguageClient on restart. Never
+  // reuse an old client or apply a response that crossed this boundary.
+  const current=()=>extension.isActive && api.getApi(1).languageClient===client && client.isRunning();
+  return {client,current};
+}
 
-  dispose() {
-    if (this.closed) { return; }
-    this.closed=true;
-    this.rpc.dispose();
-    this.open.clear();
-    if (this.process.exitCode===null) { this.process.kill(); }
+// Reading toolbar state never activates another extension or starts a server.
+export function engineState(folder?:vscode.WorkspaceFolder, doc?:vscode.TextDocument):EngineState {
+  const root=folder?.uri.toString();
+  const enabled=!!folder && optedIn(folder.uri);
+  try {
+    if (!folder) { throw new Error('请先打开本地工程文件夹。'); }
+    if (doc && isAssembly(doc.uri)) { throw new Error('汇编文件使用 Norn。'); }
+    runningClient(officialExtension(doc?.uri??folder.uri),doc);
+    return {root,enabled,current:enabled?'clangd':'norn',available:true};
+  } catch (error) {
+    return {root,enabled,current:'norn',available:false,reason:error instanceof Error ? error.message : String(error)};
   }
 }
 
 const isRename=(method:string)=>method==='textDocument/prepareRename'||method==='textDocument/rename';
 
 export class ClangdVerifier {
-  private peer?:Peer;
   private enabled=false;
-  private path='';
-  private database?:string;
-  private failed=false;
+  private failure?:string;
+  private readonly pending=new Set<vscode.CancellationTokenSource>();
   private epoch=0;
   private checked=0;
   private disagreements=0;
@@ -149,23 +130,15 @@ export class ClangdVerifier {
               private includes:(uri:vscode.Uri)=>boolean) { this.configure(); }
   configure() {
     this.reset();
-    const settings=vscode.workspace.getConfiguration('source-onsight.clangd',this.folder.uri);
-    this.enabled=vscode.workspace.isTrusted && settings.get<boolean>('enabled',false);
-    this.path=settings.get('path','');
-  }
-  setInputs(inputs:string[]) {
-    const file=inputs.find(uri=>/\/compile_(commands\.json|flags\.txt)$/i.test(uri));
-    const directory=file?dirname(vscode.Uri.parse(file).fsPath):undefined;
-    if (this.database!==directory) { this.database=directory; this.reset(); }
+    this.enabled=vscode.workspace.isTrusted && optedIn(this.folder.uri);
   }
   reset() {
-    this.peer?.dispose();
-    this.peer=undefined;
     this.epoch++;
-    this.failed=false;
+    for (const source of this.pending) { source.cancel(); }
+    this.failure=undefined;
   }
   status() {
-    return {enabled:this.enabled,checked:this.checked,disagreements:this.disagreements,failed:this.failed};
+    return {enabled:this.enabled,checked:this.checked,disagreements:this.disagreements,failed:!!this.failure};
   }
   async verify<T>(method:string, params:unknown, native:()=>Promise<T>, token?:vscode.CancellationToken):Promise<T> {
     const p=params as Params;
@@ -175,33 +148,49 @@ export class ClangdVerifier {
       return native();
     }
     const targetUri=vscode.Uri.parse(p.textDocument.uri);
-    if (/\.(?:s|asm)$/i.test(targetUri.fsPath)) { return native(); }
-    const eligible=(doc:vscode.TextDocument)=>this.includes(doc.uri) && !/\.(?:s|asm)$/i.test(doc.fileName);
+    if (isAssembly(targetUri)) { return native(); }
+    const eligible=(doc:vscode.TextDocument)=>this.includes(doc.uri) && !isAssembly(doc.uri);
     const docs=vscode.workspace.textDocuments.filter(eligible);
     const target=docs.find(d=>d.uri.toString()===targetUri.toString());
     if (!target) { return rename ? null as T : native(); }
-    // Only mirror the queried document and unsaved dependencies. Avoid
-    // parsing every read-only file ever opened by the preview pane.
-    const documents=docs.filter(d=>d===target || d.isDirty);
+    // A clean header can change while a lookup is pending. Even for
+    // navigation, never let a stale response discard other candidates.
     const epoch=this.epoch;
-    // A clean file can gain a reference while clangd is working. Its change
-    // may still be queued in the language client at the final native check.
-    const versions=new Map((rename ? docs : documents).map(d=>[d,d.version]));
+    const versions=new Map(docs.map(d=>[d,d.version]));
     const changed=()=>{
       if (epoch!==this.epoch || token?.isCancellationRequested) { return true; }
       for (const [d,version] of versions) {
         if (d.isClosed || d.version!==version) { return true; }
       }
-      return rename && vscode.workspace.textDocuments.some(d=>d.isDirty && !versions.has(d) && eligible(d));
+      return vscode.workspace.textDocuments.some(d=>d.isDirty && !versions.has(d) && eligible(d));
     };
     const result=await native();
     const fallback=()=>rename ? null as T : result;
-    if (!result || this.failed || changed() || (Array.isArray(result) && !result.length)) { return fallback(); }
+    if (!result || changed() || (Array.isArray(result) && !result.length)) { return fallback(); }
     try {
-      this.peer??=new Peer(this.path,this.folder,this.database);
+      const extension=officialExtension(target.uri);
+      if (!extension.isActive) { await deadline(extension.activate()); }
+      const {client,current}=runningClient(extension,target);
+      if (changed() || !current()) { return fallback(); }
       const op=method==='source-onsight/resolve'?'textDocument/definition':method;
-      const answer=await deadline(this.peer.request(op,p,documents,token));
-      if (changed()) { return fallback(); }
+      const request={
+        textDocument:client.code2ProtocolConverter.asTextDocumentIdentifier(target),position:p.position,
+        ...(op==='textDocument/references'?{context:p.context??{includeDeclaration:false}}:{}),
+        ...(op==='textDocument/rename'?{newName:p.newName}:{}),
+      };
+      const source=new vscode.CancellationTokenSource();
+      this.pending.add(source);
+      const relay=token?.onCancellationRequested(()=>source.cancel());
+      let answer:unknown;
+      try {
+        answer=await deadline(client.sendRequest(op,request,source.token),()=>source.cancel());
+      } finally {
+        this.pending.delete(source);
+        relay?.dispose();
+        source.dispose();
+      }
+      if (changed() || !current()) { return fallback(); }
+      this.failure=undefined;
       this.checked++;
       if (rename) {
         const agrees=method==='textDocument/rename'
@@ -212,7 +201,7 @@ export class ClangdVerifier {
           // Recheck disk hashes after waiting for the compiler. A rename
           // must never apply edits to files changed during a slow request.
           const fresh=await native();
-          if (!changed() && fresh && agreeEdits(fresh as WorkspaceEdit,answer as WorkspaceEdit)) { return fresh; }
+          if (!changed() && current() && fresh && agreeEdits(fresh as WorkspaceEdit,answer as WorkspaceEdit)) { return fresh; }
         }
         this.disagreements++;
         this.log.appendLine('Norn 与 clangd 的重命名范围不一致，已停止编辑。');
@@ -230,12 +219,13 @@ export class ClangdVerifier {
       return rows as T;
     } catch (err) {
       if (!changed()) {
-        this.log.appendLine('clangd 校验失败，保留 Norn 导航并停止重命名。'+String(err));
-        // A rejected operation is a valid semantic response, not a server failure.
-        if (!(err instanceof ResponseError)) {
-          this.reset();
-          this.failed=true;
+        // The extension can become available again without a settings
+        // change. Retry on the next query and suppress repeated diagnostics.
+        const reason=String(err);
+        if (this.failure!==reason) {
+          this.log.appendLine('共享 clangd 校验不可用，保留 Norn 导航并暂停需要校验的重命名。'+reason);
         }
+        this.failure=reason;
       }
       return fallback();
     }

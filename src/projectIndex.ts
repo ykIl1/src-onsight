@@ -152,7 +152,9 @@ class Engine {
         if (e.newState === State.Stopped) { this.ready(); }
       }),
       vscode.workspace.onDidChangeConfiguration(e=>{
-        if (e.affectsConfiguration('source-onsight.clangd',folder.uri)) { this.clangd.configure(); }
+        if (e.affectsConfiguration('source-onsight.clangd',folder.uri) || e.affectsConfiguration('clangd.enable',folder.uri)) {
+          this.clangd.configure();
+        }
         if (e.affectsConfiguration('source-onsight.index',folder.uri) || e.affectsConfiguration('source-onsight.maxIndexFileSize',folder.uri)) {
           this.exclusions = readExclusions(folder);
           clearTimeout(this.settingsTimer);
@@ -226,7 +228,6 @@ class Engine {
     // Remember previously indexed inputs too, so recreating a deleted
     // header can make it discoverable again.
     for (const u of stats.extraInputs ?? []) { this.extraInputs.add(inputKey(vscode.Uri.parse(u))); }
-    if (stats.extraInputs) { this.clangd.setInputs(stats.extraInputs); }
     if (stats.includeNames) { this.includeNames=new Set(stats.includeNames.map(n=>n.toLowerCase())); }
     this.changed({
       root:this.folder.uri.toString(),generation:this.generation,versions:this.versions,

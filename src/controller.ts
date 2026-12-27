@@ -1,5 +1,6 @@
 // Source Onsight adaptation of prvlI (MIT). See licenses/prvlI.txt.
 import * as vscode from 'vscode';
+import { engineState } from './clangd';
 import type {
   Arrangement,
   ContextMatchView,
@@ -100,6 +101,9 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   private pendingFocus: 'context' | 'relation' | undefined;
   private debounceTimer: NodeJS.Timeout | undefined;
   private refreshTimer?: NodeJS.Timeout;
+  private engineTimer?: NodeJS.Timeout;
+  private lastEngine?: PanelState['engine'];
+  private disposed=false;
   private analysisRevision = 0;
   private lastAnalysisKey = '';
   private analyzing?: {
@@ -211,6 +215,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         if (editor && this.isSupportedDocument(editor.document)) {
           if (editor !== this.lastEditor) { this.hoverTarget = undefined; }
           this.lastEditor = editor;
+          this.checkEngine();
           this.onEditorMoved();
         }
       }),
@@ -225,7 +230,12 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         // Replacing a qualifier need not move the selection at all.
         if (contentChanges.length && document===this.activeEditor()?.document) { this.onEditorMoved(); }
       }),
+      vscode.workspace.onDidChangeWorkspaceFolders(()=>this.checkEngine()),
+      vscode.extensions.onDidChange(()=>this.checkEngine()),
       vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration('clangd.enable') || event.affectsConfiguration('source-onsight.clangd')) {
+          this.checkEngine();
+        }
         if (!event.affectsConfiguration('source-onsight')) {
           return;
         }
@@ -971,7 +981,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       status: this.contextState || this.tab.tree ? 'ready' : 'loading',
       updatedAt: Date.now(),
     };
-    this.postState();
+    this.postState(true);
 
     try {
       const resolution = await this.service.resolveEditorSymbol(
@@ -1230,6 +1240,21 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       if (['context', 'relation'].includes(message.stage) && Number.isFinite(message.ms) && Number.isFinite(message.rows)) {
         this.timing(`render ${message.stage} rows=${message.rows}`, message.ms);
       }
+      return;
+    }
+    if (message.type === 'setEngine') {
+      const {folder,engine}=this.panelEngine();
+      // A delayed click from a floating window must not change another
+      // workspace, or enable a provider that has since stopped.
+      if (folder && message.root===engine.root &&
+          (message.engine==='norn' || (message.engine==='clangd' && engine.available))) {
+        const enabled=message.engine==='clangd';
+        if (enabled!==engine.enabled) {
+          const scope=vscode.workspace.workspaceFile ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Workspace;
+          await vscode.workspace.getConfiguration('source-onsight.clangd',folder.uri).update('enabled',enabled,scope);
+        }
+      }
+      this.postState();
       return;
     }
     if (message.type === 'setPaneVisible') {
@@ -1858,7 +1883,54 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     if (this.state.performanceLogging) { this.log.appendLine(`[perf] ${stage} ${ms.toFixed(1)}ms`); }
   }
 
-  private postState(): void {
+  private panelEngine() {
+    const doc=this.activeEditor()?.document;
+    const document=doc && !doc.isClosed && this.isSupportedDocument(doc) ? doc : undefined;
+    const roots=vscode.workspace.workspaceFolders?.filter(f=>f.uri.scheme==='file');
+    const folder=document ? vscode.workspace.getWorkspaceFolder(document.uri) : roots?.length===1 ? roots[0] : undefined;
+    return {folder,engine:engineState(folder,document)};
+  }
+
+  private checkEngine() {
+    if (!this.disposed && (this.view?.visible || this.windows.visible) &&
+        JSON.stringify(this.lastEngine)!==JSON.stringify(this.panelEngine().engine)) {
+      this.postState();
+    }
+  }
+
+  private watchEngine() {
+    // vscode-clangd can replace its client without an extension/config event.
+    // Passively check only while a panel is visible. Never activate it here.
+    if (this.engineTimer || this.disposed || !(this.view?.visible || this.windows.visible)) { return; }
+    this.engineTimer=setTimeout(()=>{
+      this.engineTimer=undefined;
+      this.checkEngine();
+      this.watchEngine();
+    },1500);
+  }
+
+  private postState(startingAnalysis = false): void {
+    if (this.disposed) { return; }
+    const previous=this.lastEngine;
+    const engine=this.lastEngine=this.panelEngine().engine;
+    this.state.engine=engine;
+    this.watchEngine();
+    if (previous && previous.root===engine.root && previous.current!==engine.current) {
+      this.lastAnalysisKey='';
+      this.invalidateViews();
+      // A manual query can be the first observer of a newly available
+      // client. Let it start. If already in flight, preserve its manual flag
+      // and retry it even when automatic cursor tracking is disabled.
+      if (!startingAnalysis) {
+        const running=this.analyzing;
+        if (running?.revision===this.analysisRevision && !running.cancel.token.isCancellationRequested) {
+          running.retry=true;
+          running.cancel.cancel();
+        } else if (this.viewVisible && this.followCursor && this.trackingMode!=='off') {
+          this.scheduleAnalysis(false,0);
+        }
+      }
+    }
     this.scheduleRefresh();
     this.state.performanceLogging = vscode.workspace.getConfiguration('source-onsight').get<boolean>('performanceLogging', false);
     this.state.indexStatus = this.projectIndex.indexStatus;
@@ -1963,6 +2035,8 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   }
 
   dispose(): void {
+    this.disposed=true;
+    clearTimeout(this.engineTimer);
     this.analyzing?.cancel.cancel();
     this.analysisRevision += 1;
     clearTimeout(this.refreshTimer);

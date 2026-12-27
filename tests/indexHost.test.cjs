@@ -10,14 +10,10 @@ function load(name, vscode={}, dependencies={}) {
   return mod.exports;
 }
 const uri='file:///src/a.cpp';
-const parse=s=>({fsPath:s.slice(7),toString:()=>s});
-const doc={uri:parse(uri),fileName:'a.cpp',version:1};
-const api={
-  Uri:{parse},
-  workspace:{getConfiguration:()=>({get:key=>key==='enabled'}),isTrusted:true,textDocuments:[doc]},
-};
-const lib={'vscode-languageclient/node':{ResponseError:Error}};
-const {ClangdVerifier,verifyLocations,agreeEdits}=load('clangd',api,lib);
+const parse=s=>({scheme:'file',fsPath:s.slice(7),toString:()=>s});
+const api={Uri:{parse}};
+const lib={'vscode-languageclient/node':{ResponseError:class extends Error {}}};
+const {verifyLocations,agreeEdits}=load('clangd',api,lib);
 const location=(n,id,decl=false)=>({
   uri,range:{start:{line:1,character:n},end:{line:1,character:n+3}},
   data:{symbolId:id},declaration:decl,
@@ -63,47 +59,325 @@ test('rename checks every file and exact UTF-16 span and refuses extra edits and
   assert(!agreeEdits(native,other));
 });
 
-test('a delayed rename cannot outlive an editor or disk change, untrusted workspaces never start the peer',async()=>{
-  const params={textDocument:{uri},position:location(1).range.start};
-  const edit={changes:{[uri]:[{range:location(1).range,newText:'renamed'}]}};
-  const run=async(request,native=async()=>edit)=>{
-    const verifier=new ClangdVerifier({}, {appendLine(){}},()=>true);
-    verifier.peer={request};
-    return verifier.verify('textDocument/rename',params,native);
+const position=location(1).range.start;
+const params={textDocument:{uri},position};
+const edit={changes:{[uri]:[{range:location(1).range,newText:'renamed'}]}};
+
+class CancellationTokenSource {
+  listeners=new Set();
+  token={isCancellationRequested:false,onCancellationRequested:f=>{
+    this.listeners.add(f);
+    return {dispose:()=>this.listeners.delete(f)};
+  }};
+  cancel() {
+    if (this.token.isCancellationRequested) { return; }
+    this.token.isCancellationRequested=true;
+    for (const callback of this.listeners) { callback(); }
+  }
+  dispose() { this.listeners.clear();this.token.disposed=true; }
+}
+
+// Exercise the official extension API boundary. The shared client can disappear
+// or change identity on restart, and owns its entire document lifecycle.
+function shared(options={}) {
+  const state={enabled:true,clangdEnabled:true,trusted:true,installed:true,activations:0,
+    requests:[],sideEffects:[],messages:[],request:async()=>edit,...options};
+  const doc={uri:parse(uri),fileName:'a.cpp',languageId:'cpp',version:1};
+  const track=name=>()=>state.sideEffects.push(name);
+  const selector=[{scheme:'file',language:'cpp'}];
+  const client={
+    clientOptions:{documentSelector:selector},
+    initializeResult:{capabilities:{positionEncoding:'utf-16'}},
+    isRunning:()=>true,
+    code2ProtocolConverter:{asTextDocumentIdentifier:d=>({uri:d.uri.toString()}),asPosition:p=>p},
+    async sendRequest(method,p,token) {
+      state.requests.push(method);
+      return state.request(method,p,token);
+    },
+    sendNotification:track('notification'),start:track('start'),stop:track('stop'),dispose:track('dispose'),
   };
-  assert.equal(await run(async()=>edit),edit);
-  assert.equal(await run(async()=>{doc.version++;return edit;}),null);
-  let calls=0;
-  assert.equal(await run(async()=>edit,async()=>++calls===1?edit:null),null);
-  assert.equal(calls,2);
-  api.workspace.isTrusted=false;
-  try {
-    assert.equal(await run(()=>assert.fail('unexpected clangd request')),edit);
-  } finally { api.workspace.isTrusted=true; }
+  state.client=client;
+  const extension={
+    isActive:false,
+    exports:{getApi(version) {
+      assert.equal(version,1);
+      return {languageClient:state.client};
+    }},
+    async activate() {
+      state.activations++;
+      this.isActive=true;
+      return this.exports;
+    },
+  };
+  const workspace={
+    isTrusted:state.trusted,textDocuments:[doc],
+    getConfiguration:section=>({get(key,fallback){
+      if (key==='path') { state.sideEffects.push('path'); }
+      if (section==='source-onsight.clangd' && key==='enabled') { return state.enabled; }
+      if (section==='clangd' && key==='enable') { return state.clangdEnabled; }
+      return fallback;
+    }}),
+  };
+  const localApi={...api,workspace,CancellationTokenSource,CancellationError:class extends Error {},
+    extensions:{getExtension:id=>state.installed && id==='llvm-vs-code-extensions.vscode-clangd'?extension:undefined},
+    languages:{match:(filters,d)=>filters.some(f=>f.language===d.languageId)?10:0},
+  };
+  const childProcess={spawn:track('spawn')};
+  const {ClangdVerifier,engineState}=load('clangd',localApi,{...lib,'node:child_process':childProcess,child_process:childProcess});
+  const folder={uri:parse('file:///src')};
+  const verifier=new ClangdVerifier(folder,{appendLine:m=>state.messages.push(m)},u=>u.fsPath.startsWith('/src/'));
+  const rename=(native=async()=>edit)=>verifier.verify('textDocument/rename',{...params,newName:'renamed'},native);
+  return {verifier,state,doc,docs:workspace.textDocuments,rename,extension,client,engineState,folder};
+}
+
+test('one opt-in switch, no executable path, no activation when disabled or untrusted',async()=>{
+  const settings=require('../package.json').contributes.configuration.properties;
+  assert.equal(settings['source-onsight.clangd.enabled'].default,false);
+  assert(!('source-onsight.clangd.path' in settings));
+  for (const options of [{enabled:false},{enabled:'false'},{enabled:1},{trusted:false}]) {
+    const {state,rename}=shared(options);
+    assert.equal(await rename(),edit);
+    assert.equal(state.activations,0);
+    assert.deepEqual(state.requests,[]);
+    assert.deepEqual(state.sideEffects,[]);
+  }
+});
+
+test('an engine transition preserves manual queries even when automatic tracking is off',async()=>{
+  const {SourceOnsightController}=load('controller',{
+    workspace:{getConfiguration:()=>({get:()=>false})},CancellationTokenSource,
+  },{'./relationBuilder':{availableModesFor:()=>[],defaultModeFor:()=>'references'}});
+  for (const timing of ['before','during']) {
+    const c=Object.create(SourceOnsightController.prototype);
+    const editor={document:{uri:parse(uri)}};
+    const prior={root:'file:///src',current:'norn',available:false,enabled:true};
+    const online={...prior,current:'clangd',available:true};
+    let mode=timing==='before'?online:prior;
+    const calls=[];
+    Object.assign(c,{
+      followCursor:false,trackingMode:'off',analysisRevision:0,panes:{context:true,relation:false},
+      state:{},tab:{},lastEngine:prior,windows:{showState(){}},shortcuts:{},
+      projectIndex:{snapshot:()=>({root:prior.root})},activeEditor:()=>editor,isSupportedDocument:()=>true,
+      selectionKey:()=>uri,panelEngine:()=>({engine:mode}),panelStateFields:()=>({}),
+      watchEngine(){},invalidateViews(){},scheduleRefresh(){},updateStatusBar(){},resetContextHistory(){},
+      service:{
+        async resolveEditorSymbol(_editor,_tracking,manual,stale){
+          calls.push([manual,stale()]);
+          if (timing==='during' && mode===prior) { mode=online; c.postState(); }
+          return {symbol:{key:'leaf'},matches:[],matchSymbols:[]};
+        },
+        async findDeclarationFromReferences(){},
+        async getContext(){return {name:'leaf'};},
+      },
+    });
+    await c.runAnalysis(true);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(calls,timing==='before'?[[true,false]]:[[true,false],[true,false]]);
+    assert.equal(c.state.status,'ready');
+    assert.equal(c.contextState.symbol.key,'leaf');
+    assert.equal(c.state.engine.current,'clangd');
+  }
+});
+
+test('engine status is passive and observes the current service after restart',()=>{
+  const {engineState,folder,doc,extension,state,client}=shared({enabled:false});
+  const read=()=>engineState(folder,doc);
+  assert.equal(engineState(undefined).current,'norn');
+  assert.equal(read().current,'norn');
+  assert.equal(read().enabled,false);
+  assert.equal(read().available,false);
+  state.enabled=true;
+  assert.equal(read().available,false);
+  assert.equal(state.activations,0);
+  state.enabled=false;
+  extension.isActive=true;
+  assert.equal(read().current,'norn');
+  assert.equal(read().available,true);
+  state.enabled=true;
+  assert.equal(read().root,folder.uri.toString());
+  assert.equal(read().current,'clangd');
+  state.client=undefined;
+  assert.equal(read().available,false);
+  state.client={...client};
+  assert.equal(read().current,'clangd');
+  assert.equal(state.activations,0);
+  assert.deepEqual(state.requests,[]);
+  assert.deepEqual(state.sideEffects,[]);
+  state.enabled='false';
+  assert.equal(read().enabled,false);
+  assert.equal(read().current,'norn');
+  const untrusted=shared({trusted:false});
+  untrusted.extension.isActive=true;
+  const locked=untrusted.engineState(untrusted.folder,untrusted.doc);
+  assert.equal(locked.available,false);
+  assert.equal(locked.current,'norn');
+});
+
+test('assembly stays on Norn even when VS Code associates it with C++',async()=>{
+  const {engineState,folder,doc,extension,state,verifier}=shared();
+  extension.isActive=true;
+  for (const name of ['startup.S','entry.asm']) {
+    doc.uri=parse('file:///src/'+name);
+    doc.fileName=name;
+    const engine=engineState(folder,doc);
+    assert.equal(engine.current,'norn');
+    assert.equal(engine.available,false);
+    assert.match(engine.reason,/汇编/);
+    const native=[location(1,'start')];
+    const query={...params,textDocument:{uri:doc.uri.toString()}};
+    assert.equal(await verifier.verify('textDocument/definition',query,async()=>native),native);
+  }
+  assert.deepEqual(state.requests,[]);
+});
+
+test('shared clangd verifies panel and editor results without syncing or owning the service',async()=>{
+  const {state,doc,verifier,rename,client}=shared();
+  const hit=location(1,'a'),alternative=location(5,'b');
+  const native=async()=>[alternative,hit];
+  doc.isDirty=true;
+  const textDocument={uri:'file:///canonical/a.cpp'};
+  client.code2ProtocolConverter.asTextDocumentIdentifier=()=>textDocument;
+  const context={includeDeclaration:true};
+  const sent=[];
+  state.request=async(method,p)=>{sent.push(p);return [hit];};
+  for (const method of ['source-onsight/resolve','textDocument/definition']) {
+    const result=await verifier.verify(method,{...params,enclosing:false},native);
+    assert.deepEqual(result,[{...hit,clangd:'confirmed'}]);
+  }
+  assert.deepEqual(await verifier.verify('textDocument/references',{...params,context},native),[hit,alternative]);
+  assert.deepEqual(sent,[{textDocument,position},{textDocument,position},{textDocument,position,context}]);
+  state.request=async()=>hit.range;
+  const prepare={range:hit.range,placeholder:'old'};
+  assert.equal(await verifier.verify('textDocument/prepareRename',params,async()=>prepare),prepare);
+  state.request=async(method,p)=>{assert.deepEqual(p,{textDocument,position,newName:'renamed'});return edit;};
+  assert.equal(await rename(),edit);
+  assert.deepEqual(state.requests,['textDocument/definition','textDocument/definition',
+    'textDocument/references','textDocument/prepareRename','textDocument/rename']);
+  assert.equal(state.activations,1);
+  verifier.reset();
+  state.enabled=false;
+  verifier.configure();
+  assert.deepEqual(state.sideEffects,[]);
+});
+
+test('a delayed panel query cannot certify a definition after a header changes',async()=>{
+  const native=[location(1,'a'),location(5,'b')];
+  const run=async(change)=>{
+    const {state,verifier,doc,docs}=shared();
+    const header={...doc,uri:parse('file:///src/a.h'),fileName:'a.h',isDirty:false};
+    docs.push(header);
+    state.request=async()=>{
+      await Promise.resolve();
+      change(header,docs);
+      return [native[1]];
+    };
+    const result=await verifier.verify('source-onsight/resolve',params,async()=>native);
+    assert.deepEqual(state.requests,['textDocument/definition']);
+    return result;
+  };
+  const openDirty=path=>(header,docs)=>docs.push({...header,uri:parse(path),isDirty:true});
+  assert.deepEqual(await run(header=>{header.version++;header.isDirty=true;}),native);
+  assert.deepEqual(await run(openDirty('file:///src/new.h')),native);
+  assert.deepEqual(await run(openDirty('file:///other/new.h')),[{...native[1],clangd:'confirmed'}]);
+});
+
+test('timeout, parent cancellation and reset cancel only the borrowed request',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const cause of ['timeout','parent','reset']) {
+    const {verifier,state}=shared();
+    const parent=new CancellationTokenSource();
+    const started=Promise.withResolvers();
+    const hits=[location(1,'a')];
+    state.request=async(_op,_p,token)=>{
+      started.resolve(token);
+      return new Promise((_,reject)=>token.onCancellationRequested(()=>reject(new Error('cancelled'))));
+    };
+    const answer=verifier.verify('textDocument/definition',params,async()=>hits,parent.token);
+    const child=await Promise.race([started.promise,answer.then(()=>assert.fail('no request'))]);
+    assert(child && child!==parent.token);
+    if (cause==='parent') { parent.cancel(); }
+    else if (cause==='reset') { verifier.reset(); }
+    else { t.mock.timers.tick(10001); }
+    assert.deepEqual(await answer,hits,cause);
+    assert.equal(child.isCancellationRequested,true,cause);
+    assert.equal(child.disposed,true,cause);
+    assert.equal(parent.listeners.size,0,cause);
+    assert.equal(parent.token.isCancellationRequested,cause==='parent');
+    assert.deepEqual(state.sideEffects,[]);
+  }
+});
+
+test('unavailable shared service preserves navigation, blocks verified edits and can recover',async()=>{
+  const hits=[location(1,'a')];
+  for (const unavailable of [
+    s=>{s.state.installed=false;},
+    s=>{s.state.clangdEnabled=false;},
+    s=>{s.extension.exports={};},
+    s=>{s.state.client=undefined;},
+    s=>{s.client.isRunning=()=>false;},
+    s=>{s.client.clientOptions.documentSelector=[{language:'c'}];},
+    s=>{s.client.initializeResult.capabilities.positionEncoding='utf-8';},
+  ]) {
+    const s=shared();
+    s.extension.isActive=true;
+    unavailable(s);
+    const status=s.engineState(s.folder,s.doc);
+    assert.equal(status.available,false);
+    assert.equal(status.current,'norn');
+    assert(status.reason);
+    assert.equal(s.state.activations,0);
+    assert.deepEqual(await s.verifier.verify('textDocument/definition',params,async()=>hits),hits);
+    assert.equal(await s.rename(),null);
+    if (!s.state.clangdEnabled) { assert.equal(s.state.activations,0); }
+    assert.deepEqual(s.state.requests,[]);
+    assert.deepEqual(s.state.sideEffects,[]);
+  }
+  const s=shared({request:async()=>{throw new Error('client restarting');}});
+  assert.equal(await s.rename(),null);
+  assert.equal(await s.rename(),null);
+  assert.equal(s.verifier.status().failed,true);
+  assert.equal(s.state.messages.length,1);
+  s.state.client={...s.client,sendRequest:async()=>edit};
+  assert.equal(await s.rename(),edit);
+  assert.equal(s.verifier.status().failed,false);
+  assert.deepEqual(s.state.requests,['textDocument/rename','textDocument/rename']);
+  assert.deepEqual(s.state.sideEffects,[]);
+});
+
+test('a delayed rename cannot outlive an editor, disk, service or settings change',async()=>{
+  const run=async(duringRequest,duringRecheck)=>{
+    const s=shared();
+    s.state.request=async()=>{duringRequest?.(s);return edit;};
+    let calls=0;
+    return s.rename(async()=>++calls===2 && duringRecheck ? duringRecheck(s) : edit);
+  };
+  assert.equal(await run(),edit);
+  assert.equal(await run(s=>s.doc.version++),null);
+  assert.equal(await run(undefined,()=>null),null);
+  assert.equal(await run(s=>s.verifier.reset()),null);
+  const restart=s=>{s.state.client={...s.client};return edit;};
+  assert.equal(await run(restart),null);
+  assert.equal(await run(undefined,restart),null);
 });
 
 test('clangd rename guards clean dependencies and newly dirty files through the final native check',async()=>{
-  const params={textDocument:{uri},position:location(1).range.start};
   const otherUri='file:///src/b.cpp';
   const edits=[{range:location(1).range,newText:'renamed'}];
   const edit={changes:{[uri]:edits,[otherUri]:edits}};
   const run=async(duringPeer,duringRecheck)=>{
-    const other={uri:parse(otherUri),fileName:'b.cpp',version:1,isDirty:false};
-    const docs=[doc,other];
-    const localApi={...api,workspace:{...api.workspace,textDocuments:docs}};
-    const {ClangdVerifier}=load('clangd',localApi,lib);
-    const verifier=new ClangdVerifier({}, {appendLine(){}},u=>u.fsPath.startsWith('/src/'));
-    let mirrored, calls=0;
-    verifier.peer={async request(_method,_params,documents){
-      mirrored=documents.map(d=>d.uri.toString());
+    const {state,docs,doc,rename}=shared();
+    const other={...doc,uri:parse(otherUri),fileName:'b.cpp',isDirty:false};
+    docs.push(other);
+    let calls=0;
+    state.request=async()=>{
       duringPeer?.(other,docs);
       return edit;
-    }};
-    const result=await verifier.verify('textDocument/rename',params,async()=>{
+    };
+    const result=await rename(async()=>{
       if (++calls===2) { duringRecheck?.(other); }
       return edit;
     });
-    assert.deepEqual(mirrored,[uri]);
+    assert.deepEqual(state.sideEffects,[]);
     return result;
   };
   const modify=d=>{d.version++;d.isDirty=true;};

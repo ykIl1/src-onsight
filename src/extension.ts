@@ -146,6 +146,11 @@ export function activate(context: vscode.ExtensionContext): void {
   if (process.env.SOURCE_ONSIGHT_TEST === '1') {
     register('source-onsight.__query', (method, params) => controller.engine.ask(String(method), params));
     register('source-onsight.__getState', () => controller.getStateForTests());
+    register('source-onsight.__setEngine', (engine,root) => {
+      if ((engine==='norn' || engine==='clangd') && typeof root==='string') {
+        return controller.onWebviewMessage({type:'setEngine',engine,root});
+      }
+    });
     register('source-onsight.__tileAction', (type, fromTab) => {
       if ((type === 'refresh' || type === 'toggleLock') && typeof fromTab === 'string') {
         return controller.onWebviewMessage({ type, pane: 'relation', fromTab });

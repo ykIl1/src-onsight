@@ -574,13 +574,7 @@
           "type": "boolean",
           "scope": "resource",
           "default": false,
-          "markdownDescription": "在受信任的工程中启动独立的 clangd，核实 C/C++ 定义、引用和重命名。启用后，两边的编辑范围必须一致才允许重命名。请同时设置 #source-onsight.clangd.path#。"
-        },
-        "source-onsight.clangd.path": {
-          "type": "string",
-          "scope": "machine",
-          "default": "",
-          "markdownDescription": "本机 clangd 可执行文件的绝对路径，例如 \u0060C:\\LLVM\\bin\\clangd.exe\u0060。仅在 #source-onsight.clangd.enabled# 开启时使用。"
+          "markdownDescription": "在受信任的工作区复用[官方 clangd 扩展](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.vscode-clangd)校验 C/C++ 定义、引用和重命名。无需配置路径。服务不可用时保留 Norn 导航，停止需要校验的重命名。"
         },
         "source-onsight.index.excludeDirectories": {
           "order": 2,

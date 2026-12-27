@@ -77,13 +77,12 @@ Source Onsight 适用于 Windows x64，要求 VS Code 1.90 或以上。打开扩
 
 ## 可选的 clangd 语义校验
 
-默认只启动 Norn。已有可用 C/C++ 构建配置的工程，可以先在用户设置 `source-onsight.clangd.path` 填写本机 clangd 可执行文件的绝对路径（如 `C:\LLVM\bin\clangd.exe`），再为需要的工作区文件夹开启 `source-onsight.clangd.enabled`。安装包不包含 clangd。
+**默认选中 Norn，clangd 校验关闭。** 工具栏的“当前引擎”可在 Norn 和 clangd 之间切换。选中 clangd 会为当前工程文件夹启用 `source-onsight.clangd.enabled`，切回 Norn 会关闭它。也可在 Source Onsight 设置中修改同一个选项。
 
-在受信任的工作区中，首次需要校验时为该根目录启动独立的 clangd 进程。若活动配置已指定 `compile_commands.json` 或 `compile_flags.txt`，会向 clangd 提供相应的[编译数据库目录](https://clangd.llvm.org/extensions)。其他情况下由 clangd 自行查找编译命令，工程宏与构建环境可能存在差异。两套索引需要额外的内存和 CPU。关闭该选项会停止对应的校验进程。
-
-- 打开文件的定义跳转和面板光标跟随优先使用双方确认的定义。若定义位置不一致，保留 Norn 候选并记录差异。查找引用会优先排列双方都找到的位置，保留 Norn 找到的跨语言引用。
-- 校验时同步查询文档和工程内受支持的未保存 C/C++ 文档。重命名要求双方返回完全一致的文件、位置和替换文本。若校验失败或文档已变化，停止该次编辑。可在输出面板的 Source Onsight 通道查看错误，修正路径或构建配置后重新同步。
-- 工程搜索、跨语言关系图、汇编浏览和条件分支浏览继续使用 Norn。该选项不要求安装其他 VS Code 语言扩展。
+- 使用 clangd 时，请在受信任的工作区中安装并启用[官方 clangd 扩展](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.vscode-clangd)，打开 C/C++ 文件并等待服务就绪。服务不可用或当前文档不受支持时，clangd 按钮置灰，悬停可查看原因。若已开启校验，服务恢复后会自动重新连接。需要持续只用 Norn 时可点击 Norn。
+- Source Onsight 通过[官方扩展接口](https://github.com/clangd/vscode-clangd/blob/master/api/README.md)共享语言服务。编译参数、索引和未保存文档的同步由官方扩展管理。Source Onsight 无需配置可执行文件路径，不会另起或关闭 clangd 进程。旧版的路径设置已移除。
+- 选中 clangd 后，Norn 继续负责工程索引、搜索、关系图、汇编和条件分支浏览。Source Onsight 会用 clangd 校验打开的 C/C++ 文档的定义跳转和光标跟随结果，优先显示双方确认的定义和引用。若服务暂时不可用，保留 Norn 的导航结果。
+- 开启校验时，Source Onsight 只在双方返回的重命名文件、范围和替换文本完全一致时提供编辑。服务不可用、校验期间文档发生变化或结果不一致时，停止该次编辑。详情可查看输出面板的 Source Onsight 通道。其他扩展独立提供的导航和重命名由各自处理。
 
 ## 索引与边界
 
@@ -122,7 +121,11 @@ npm run package
 
 `npm run engine` 构建 Rust 后端并生成依赖许可清单。`npm test` 使用临时样例目录验证 CLI 与 LSP。宿主测试也使用独立的用户数据目录和扩展目录。可运行 `pwsh -File tests/host.ps1 -CodePath "D:\tools\VSCode\Code.exe"` 指定便携版本。调试时可在源码目录按 F5 启动扩展开发宿主。
 
-需要验证可选的编译器校验时，运行 `pwsh -File tests/host.ps1 -ClangdPath "C:\LLVM\bin\clangd.exe"`。测试仅在隔离的目录中启用 clangd，检查定义、引用、重命名预览和未保存编辑。
+默认宿主测试覆盖未安装官方扩展的情形。验证共享服务时，指定已有的官方扩展目录，在隔离的 VS Code 用户配置中运行以下命令。测试用的 `-ClangdPath` 只传给官方扩展，若 `clangd.exe` 在 PATH 中可省略。测试覆盖面板切换、未保存编辑、重命名预览、停服和重启恢复。
+
+```powershell
+pwsh -File tests/host.ps1 -ClangdExtensionPath "C:\path\to\llvm-vs-code-extensions.vscode-clangd-0.6.0" -ClangdPath "C:\LLVM\bin\clangd.exe"
+```
 
 ## GitHub Actions 发布
 

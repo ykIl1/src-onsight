@@ -1,4 +1,4 @@
-param([string]$ExtensionPath,[string]$CodePath,[string]$ClangdPath)
+param([string]$ExtensionPath,[string]$CodePath,[string]$ClangdExtensionPath,[string]$ClangdPath)
 $ErrorActionPreference='Stop'
 $project = Split-Path $PSScriptRoot
 if (!$ExtensionPath) { $ExtensionPath=$project }
@@ -24,15 +24,22 @@ $env:SOURCE_ONSIGHT_TEST='1'
 $env:SOURCE_ONSIGHT_LOG=Join-Path $dir 'result.log'
 Write-Host $dir
 try {
-  if ($ClangdPath) {
+  if ($ClangdExtensionPath -or $ClangdPath) {
+    if (!$ClangdExtensionPath) { throw 'Supply -ClangdExtensionPath with the official vscode-clangd extension directory' }
+    $official=(Resolve-Path -LiteralPath $ClangdExtensionPath).Path
+    $manifest=Get-Content -Raw -LiteralPath (Join-Path $official 'package.json') | ConvertFrom-Json
+    if ($manifest.publisher -ne 'llvm-vs-code-extensions' -or $manifest.name -ne 'vscode-clangd') { throw 'Expected the official vscode-clangd extension' }
     $settings=Join-Path $dir 'user\User'
     New-Item -ItemType Directory -Path $settings | Out-Null
-    $clangd=(Resolve-Path -LiteralPath $ClangdPath).Path
-    @{ 'source-onsight.clangd.path'=$clangd } | ConvertTo-Json | Set-Content -LiteralPath "$settings\settings.json" -Encoding utf8
+    $clangd=if ($ClangdPath) { (Resolve-Path -LiteralPath $ClangdPath).Path } else { (Get-Command clangd.exe -CommandType Application -ErrorAction Stop).Source }
+    # Configure only the official extension, in this test profile.
+    @{ 'clangd.path'=$clangd; 'clangd.checkUpdates'=$false; 'clangd.arguments'=@('-j=2') } |
+      ConvertTo-Json | Set-Content -LiteralPath "$settings\settings.json" -Encoding utf8
     $env:SOURCE_ONSIGHT_TEST_CLANGD='1'
   } else { $env:SOURCE_ONSIGHT_TEST_CLANGD=$null }
   $arguments=@('--new-window','--disable-extensions','--disable-workspace-trust','--skip-welcome','--skip-release-notes','--disable-updates','--disable-telemetry',
    "--user-data-dir=""$dir\user""","--extensions-dir=""$dir\extensions""","--extensionDevelopmentPath=""$ExtensionPath""","--extensionTestsPath=""$PSScriptRoot\host.cjs""","""$work""")
+  if ($ClangdExtensionPath) { $arguments += "--extensionDevelopmentPath=""$official""" }
   $proc = Start-Process -FilePath $code -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir\stdout.txt" -RedirectStandardError "$dir\stderr.txt"
   # Windows PowerShell 5 needs a retained process handle to report ExitCode after exit.
   $null = $proc.Handle

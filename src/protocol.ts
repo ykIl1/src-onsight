@@ -188,7 +188,16 @@ export interface RelationView {
 export type PanelStatus = 'empty' | 'loading' | 'ready' | 'error';
 export type TrackingMode = 'symbol' | 'enclosing' | 'off';
 
+export interface EngineState {
+  root?: string;
+  current: 'norn' | 'clangd';
+  enabled: boolean;
+  available: boolean;
+  reason?: string;
+}
+
 export interface PanelState {
+  engine?: EngineState;
   performanceLogging?: boolean;
   indexStatus?: import('./indexCoverage').IndexStatus;
   shortcuts?: import('./shortcuts').ShortcutLabels;
@@ -346,6 +355,7 @@ export interface ReadyMessage {
 }
 
 export type WebviewMessage =
+  | { type: 'setEngine'; engine: EngineState['current']; root?: string }
   | { type: 'renderTiming'; stage: 'context' | 'relation'; ms: number; rows: number }
   | { type: 'setPaneVisible'; pane: Pane; visible: boolean }
   | { type: 'arrange'; arrangement: Arrangement }

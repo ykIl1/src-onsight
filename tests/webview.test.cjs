@@ -380,6 +380,54 @@ test('overlapping and independent floating windows advertise and perform the rig
   }
 });
 
+test('engine switch follows its root, gates unavailable clangd and waits for host confirmation in every layout',()=>{
+  for (const mode of [undefined,'both','context','relation']) {
+    const p=page(mode), norn=p.node('engine-norn'), clangd=p.node('engine-clangd');
+    assert.match(p.html,/aria-label="当前引擎"/);
+    assert(p.html.indexOf('id="engine-clangd"') < p.html.indexOf('id="toolbar-extras"'));
+    assert.match(p.html,/<button [^>]*id="engine-clangd"[^>]*disabled[^>]*>clangd<\/button>/);
+    const send=engine=>p.receive({type:'state',display:mode,state:{engine}});
+    const selected=shared=>{
+      assert.equal(norn['aria-pressed'],String(!shared));
+      assert.equal(clangd['aria-pressed'],String(shared));
+    };
+    const root='file:///first', second='file:///second', reason='官方 clangd 服务未就绪';
+    const active={root,current:'norn',enabled:false,available:true};
+    selected(false);
+    assert.equal(clangd.disabled,true);
+    clangd.click();
+    norn.click();
+    assert.equal(p.sent.length,0);
+    for (const compact of [true,false]) {
+      p.media.matches=compact;
+      p.media.change();
+      send({...active,available:false,reason});
+      selected(false);
+      assert.equal(clangd.disabled,true);
+      assert.equal(clangd.title,reason);
+      clangd.click();
+      assert.equal(p.sent.length,0);
+      send(active);
+      assert.equal(clangd.disabled,false);
+      assert.match(clangd.title,/Norn.*clangd/);
+      clangd.click();
+      selected(false);
+      assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setEngine',engine:'clangd',root}]);
+      send({...active,enabled:true,current:'clangd'});
+      selected(true);
+      clangd.click();
+      norn.click();
+      assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setEngine',engine:'norn',root}]);
+      send({...active,root:second,enabled:true,available:false,reason});
+      selected(false);
+      assert.equal(clangd.disabled,true);
+      clangd.click();
+      norn.click();
+      assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setEngine',engine:'norn',root:second}]);
+    }
+  }
+});
+
 test('narrow layout moves the same controls into More and restores them on resize',()=>{
   const p = page('both');
   for (const compact of [true,false,true]) {
