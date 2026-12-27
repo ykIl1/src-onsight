@@ -530,3 +530,30 @@ test('trailing C++ return types are not member access',()=>{
   assert.deepEqual([...html.matchAll(/class="tok-field">(\w+)</g)].map(m=>m[1]),['valid','field']);
   for (const type of ['int','bool','std','Result']) assert(html.includes(`class="tok-type">${type}</`));
 });
+
+test('other Norn positions remain reachable, retain original indices and reset per root in every layout',()=>{
+  for (const layout of ['horizontal','vertical','outline']) {
+    const {graph,tree}=relationGraph();
+    const toggle=graph.tile.querySelector('.relation-alternatives');
+    const node=(id,sites)=>({id,name:id,kindLabel:'函数',sites,role:'caller',children:[]});
+    const item=line=>({role:'call',line,alternative:true});
+    const view={layout,treeId:1,nodeScope:1,mode:'both',depth:1,counts:{callers:1,callees:1},graph:{},
+      root:node('root'),left:[node('fallback',[item(10)])],right:[node('mixed',[item(13),{role:'call',line:24}])]};
+    graph.update(view);
+    assert.equal(toggle.hidden,false);
+    assert.match(toggle.textContent,/2 个位置/);
+    assert(!tree.innerHTML.includes('fallback'));
+    assert(tree.innerHTML.includes('data-site-index="1"'));
+    assert(!tree.innerHTML.includes('data-site-index="0"'));
+    toggle.click();
+    assert(tree.innerHTML.includes('fallback'));
+    assert(tree.innerHTML.includes('data-site-index="0"'));
+    assert(tree.innerHTML.includes('data-site-index="1"'));
+    graph.update({...view,treeId:2});
+    assert(tree.innerHTML.includes('fallback'));
+    graph.update({...view,treeId:3,nodeScope:2});
+    assert(!tree.innerHTML.includes('fallback'));
+    graph.update({...view,treeId:4,left:[],right:[]});
+    assert.equal(toggle.hidden,true);
+  }
+});

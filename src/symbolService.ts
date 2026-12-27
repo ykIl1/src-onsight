@@ -47,7 +47,11 @@ function toSymbol(e: Entry): HostSymbol {
 type QueryGuard = (()=>boolean) & {token?:vscode.CancellationToken};
 function check(stale:()=>boolean) { if (stale()) { throw new AnalysisCancelledError(); } }
 interface Use { owner?: Entry; site:Location; text:string; call?:boolean; clangd?:'supplement' }
-export type RelationRow = {entries?:Entry[]; uses?:Use[]};
+export type RelationRow = {
+  entries?:Entry[];
+  uses?:Use[];
+  ranking?:Map<Location,'confirmed'|'supplement'|'alternative'>;
+};
 function roleAt(text:string, at:number, end:number):HostNodeSite['role'] {
   if (/^\s*(?:\+\+|--|(?:>>|<<|[-+*/%&|^])?=(?!=))/.test(text.slice(end)) || /(?:\+\+|--)\s*$/.test(text.slice(0,at))) { return 'write'; }
   if (/(?:^|[^&])&\s*$/.test(text.slice(0,at))) { return 'address'; }
@@ -118,7 +122,7 @@ export class SymbolService {
       }
       return symbol;
     });
-    return {symbol:matchSymbols[0],matchSymbols,confirmedUse:peers.includes(merged[0]),
+    return {symbol:matchSymbols[0],matchSymbols,confirmedUse:peers.includes(merged[0]) && !!merged[0].clangd,
       matches:matchSymbols.map((s,index)=>({index,label:s.name,kindLabel:s.kindLabel,detail:s.detail}))};
   }
   async supplementRelations(s:HostSymbol,direction:Direction,stale:QueryGuard,anchor?:SourceLocation) {
@@ -139,9 +143,6 @@ export class SymbolService {
       ? {uses:await this.related<Use>(s,direction,undefined,false,stale)}
       : {entries:await this.relation(s,direction,stale)};
     if (stale()) { return; }
-    if (native.uses && native.uses.length>=config.maxReferences) { return; }
-    if (direction==='callers' && native.entries &&
-        native.entries.reduce((n,e)=>n+(e.sites?.length ?? 0),0)>=config.maxReferences) { return; }
     const merged=mergeRelations(native,peer,direction,config.maxReferences,s);
     if (merged!==native) { return merged; }
   }
@@ -208,7 +209,13 @@ export class SymbolService {
   }
   async getReferences(s:HostSymbol,stale:QueryGuard,mode:'callers'|'references',row?:RelationRow) {
     const config=readConfig();
-    const items:HostReference[]=[];
+    const items:HostReference[]=[], additions:HostReference[]=[];
+    const push=(ref:HostReference,site:Location)=>{
+      const rank=row?.ranking?.get(site);
+      if (rank==='alternative') { ref.alternative=true; }
+      else if (rank) { ref.clangd=rank; }
+      (rank==='supplement'?additions:items).push(ref);
+    };
     if (mode==='callers' && !isLocal(s)) {
       const callers=row?.entries ?? await this.relation(s,'callers',stale);
       check(stale);
@@ -216,7 +223,7 @@ export class SymbolService {
         const caller=toSymbol(e);
         if (config.excludeMacros && e.viaMacro) { continue; }
         for (const site of e.sites??[]) {
-          items.push({location:location(site),role:'call',lineText:'',caller,callerName:caller.name});
+          push({location:location(site),role:'call',lineText:'',caller,callerName:caller.name},site);
         }
       }
     } else {
@@ -226,17 +233,29 @@ export class SymbolService {
         const caller=u.owner?toSymbol(u.owner):undefined;
         const l=location(u.site);
         const role=u.call?'call':s.isVariable && (!u.clangd || u.text)?roleAt(u.text,l.startCharacter,l.endCharacter):'reference';
-        items.push({location:l,role,lineText:u.text,caller,clangd:u.clangd,callerName:caller?.name??fileNameFromUri(l.uri)});
+        push({location:l,role,lineText:u.text,caller,clangd:u.clangd,callerName:caller?.name??fileNameFromUri(l.uri)},u.site);
       }
     }
     const excluded=new Set(config.excludedSymbols);
-    const valid=items.filter(i=>!excluded.has(i.callerName) && !(config.excludeMacros && i.caller?.isMacro));
-    const merged=row?.uses?.some(u=>u.clangd) || row?.entries?.some(e=>e.clangd==='supplement');
-    const itemsToShow=merged ? valid.slice(0,config.maxReferences) : valid;
+    const allowed=(i:HostReference)=>!excluded.has(i.callerName) && !(config.excludeMacros && i.caller?.isMacro);
+    const valid=items.filter(allowed), limit=config.maxReferences;
+    const byFile=(a:HostReference,b:HostReference)=>a.location.uri.localeCompare(b.location.uri)||a.location.startLine-b.location.startLine;
+    if (config.sortReferencesByFile) { valid.sort(byFile); }
+    const native=valid.slice(0,limit);
+    if (!row?.ranking) { return {items:native,truncated:valid.length>limit}; }
+    // Keep every previously displayed position reachable. Use the exact
+    // native page (including its tie order), not the unsorted limit+1 rows.
+    const extra=additions.filter(allowed);
+    const confirmed=valid.filter(r=>r.clangd==='confirmed');
+    const others=native.filter(r=>!r.clangd && !r.alternative);
+    const preferred=confirmed.concat(extra,others).slice(0,limit);
+    const visible=new Set(preferred);
+    const alternatives=native.filter(r=>!visible.has(r));
+    for (const ref of alternatives) { ref.alternative=true; }
     if (config.sortReferencesByFile) {
-      itemsToShow.sort((a,b)=>a.location.uri.localeCompare(b.location.uri)||a.location.startLine-b.location.startLine);
+      preferred.sort((a,b)=>Number(!!b.clangd)-Number(!!a.clangd)||byFile(a,b));
     }
-    return {items:itemsToShow.slice(0,config.maxReferences),truncated:valid.length>config.maxReferences};
+    return {items:preferred,alternatives,truncated:valid.length>limit || extra.some(r=>!visible.has(r))};
   }
   async getCallees(s:HostSymbol,stale:QueryGuard,row?:RelationRow) {
     const entries=row?.entries ?? await this.relation(s,'callees',stale);
@@ -279,7 +298,8 @@ export class SymbolService {
     for (const e of entries) { await walk(e,e,[],new Set()); }
     return expanded.map(e=>({
       symbol:toSymbol(e),count:e.sites?.length||e.lines?.length||1,siteName:e.viaMacro||e.through||e.data.name,
-      sites:(e.sites??[]).map(site=>({location:location(site),role:'call' as const}))}));
+      sites:(e.sites??[]).map(site=>({location:location(site),role:'call' as const,
+        alternative:row?.ranking?.get(site)==='alternative' || undefined}))}));
   }
   async getType(s:HostSymbol,stale:QueryGuard) {
     if (supplemental(s)) { return; }

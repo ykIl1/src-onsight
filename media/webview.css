@@ -1125,6 +1125,17 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   min-height: 0;
 }
 
+.relation-alternatives {
+  align-self: flex-start;
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  color: var(--vscode-textLink-foreground, var(--si-accent));
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.relation-alternatives:hover { text-decoration: underline; }
+
 .graph-scroll {
   flex: 1 1 auto;
   min-width: 0;

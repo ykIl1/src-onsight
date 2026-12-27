@@ -59,12 +59,14 @@ export interface HostReference {
   lineText: string;
   caller?: HostSymbol;
   callerName: string;
-  clangd?:'supplement';
+  clangd?:'supplement'|'confirmed';
+  alternative?:boolean;
 }
 
 export interface HostNodeSite {
   location: SourceLocation;
   role: Exclude<HostReferenceRole, 'declaration'>;
+  alternative?:boolean;
 }
 
 export interface HostNode {

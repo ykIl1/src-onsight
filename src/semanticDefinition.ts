@@ -12,12 +12,19 @@ const local=(e:Entry)=>e.kind==='local' || e.kind==='parameter';
 // clangd's definition request at a definition can intentionally toggle to
 // the declaration. Never interpret this toggle as a new relation root.
 function pinnedBinding(native:Entry[],uri:string,position:SemanticQuery['position'],word?:string) {
-  return native.some(e=>{
-    if (local(e)) { return true; }
+  if (native.some(local)) { return []; }
+  const hits=native.filter(e=>{
     const {start,end}=e.range;
     return !e.declaration && matches(e,word) && start.line===position.line && start.character<=position.character &&
       position.character<end.character && normalizeUriForComparison(e.uri)===normalizeUriForComparison(uri);
   });
+  if (!hits.length) { return; }
+  // A workspace-wide name lookup may put an inactive overload or even a
+  // different architecture first. Only a single spelled definition wins.
+  const [hit]=hits;
+  return hits.length===1 && hit!==native[0] && hit.kind==='function' && word===hit.data.name &&
+    hit.range.end.line===position.line && hit.range.end.character-hit.range.start.character===word.length
+    ? [hit] : [];
 }
 
 // clangd can report a declaration and definition as one symbol. A matching
@@ -101,9 +108,10 @@ function spellsBody(text:string,name:string) {
 }
 
 export async function semanticDefinitions(query:SemanticQuery, native:Entry[], word?:string) {
-  if (pinnedBinding(native,query.uri,query.position,word)) {
+  const pinned=pinnedBinding(native,query.uri,query.position,word);
+  if (pinned!==undefined) {
     query.retainLocations?.('textDocument/definition',[]);
-    return [];
+    return pinned;
   }
   const point={textDocument:{uri:query.uri},position:query.position};
   const response=await query.request<Location|Array<Location|LocationLink>|null>('textDocument/definition',point);

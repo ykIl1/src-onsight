@@ -16,6 +16,7 @@ function relationName(name, limit = 64) {
 // Each tile owns its own DOM, node IDs, scroll position and expansion state.
 function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNodeMenu, closeNodeMenu }) {
   const els = {
+    alternatives: tile.querySelector('.relation-alternatives'),
     graphScroll: tile.querySelector('.graph-scroll'),
     graphStage: tile.querySelector('.graph-stage'),
     connectors: tile.querySelector('.connectors'),
@@ -24,6 +25,8 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
   const post = message => send({ ...message, fromTab: tabId, fromTree: current.treeId });
   const collapsedNodes = new Set();
   const deferredLoading = new Set();
+  let showAlternatives = false;
+  let alternativeCount = 0;
   let selectedNodeId = '';
   let lastRelationIdentity = '';
   let layout;
@@ -48,6 +51,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     // Rebuilding the same root can assign an old ID to a different branch.
     if (identity !== lastRelationIdentity || relation.nodeScope !== previous?.nodeScope) {
       collapsedNodes.clear();
+      showAlternatives = false;
       selectedNodeId = '';
     }
     if (identity !== lastRelationIdentity) {
@@ -58,6 +62,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     // Each tree ID covers all node data, including badges and declarations.
     if (newTree) {
       nodeMap.clear();
+      alternativeCount = 0;
       nodeMap.set(relation.root.id, relation.root);
       if (relation.declaration) {
         nodeMap.set(relation.declaration.id, relation.declaration);
@@ -89,12 +94,25 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
 
   function indexNodes(node) {
     nodeMap.set(node.id, node);
+    for (const site of node.sites || []) { if (site.alternative) { alternativeCount++; } }
     for (const child of node.children) {
       indexNodes(child);
     }
   }
 
+  els.alternatives.addEventListener('click', () => {
+    showAlternatives = !showAlternatives;
+    renderRelationTree(current);
+  });
+
+  function visible(node) {
+    return showAlternatives || !node.sites?.length || node.sites.some(site => !site.alternative);
+  }
+
   function renderRelationTree(relation) {
+    els.alternatives.hidden = !alternativeCount;
+    els.alternatives.setAttribute('aria-expanded', String(showAlternatives));
+    els.alternatives.textContent = (showAlternatives ? '▾ 收起' : '▸ 展开') + '其他 Norn 候选（' + alternativeCount + ' 个位置）';
     if (layout === 'outline') {
       els.tree.className = 'tree outline-layout';
       els.tree.innerHTML = renderOutline(relation);
@@ -173,7 +191,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
   }
 
   function renderOutlineNodes(nodes, depth) {
-    return nodes.map((node) => {
+    return nodes.filter(visible).map((node) => {
       const children = collapsedNodes.has(node.id)
         ? ''
         : renderOutlineNodes(node.children, depth + 1);
@@ -239,7 +257,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
   }
 
   function renderForest(nodes, side) {
-    return nodes.map((node) => renderTreeNode(node, side)).join('');
+    return nodes.filter(visible).map((node) => renderTreeNode(node, side)).join('');
   }
 
   function renderTreeNode(node, side) {
@@ -276,7 +294,8 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       return '';
     }
     const rows = node.sites.map((site, index) => {
-      const role = site.role === 'call'
+      if (site.alternative && !showAlternatives) { return ''; }
+      const role = site.alternative ? 'Norn 候选' : site.role === 'call'
         ? '调用'
         : site.role === 'read'
           ? '读'
@@ -338,8 +357,10 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
 
   function nodeBadges(node, compact = false) {
     const parts = [];
-    if (node.count && node.count > 1) {
-      parts.push(`<span class="count-badge">×${node.count}</span>`);
+    const count = !showAlternatives && node.sites?.length
+      ? node.sites.filter(site => !site.alternative).length : node.count;
+    if (count && count > 1) {
+      parts.push(`<span class="count-badge">×${count}</span>`);
     }
     if (node.readCount) {
       parts.push(`<span class="count-badge read">读×${node.readCount}</span>`);

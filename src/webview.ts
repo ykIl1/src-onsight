@@ -274,6 +274,8 @@ export function getWebviewHtml(
                 <button class="tool-button relation-refresh" type="button">${refreshIcon}刷新</button>
                 <button class="icon-button tile-max" type="button" title="最大化此视图" aria-label="最大化此视图">⛶</button>
               </div>
+              <button class="relation-alternatives" type="button" hidden aria-expanded="false"
+                title="保留 Norn 的其他候选和超出首屏的位置。展开可查看、跳转或继续分析。"></button>
               <div class="graph-scroll">
                 <div class="graph-stage">
                   <svg class="connectors" aria-hidden="true"></svg>

@@ -211,7 +211,7 @@ test('shorter operator ranges do not duplicate references or calls and new locat
   }
 });
 
-test('a supplemental truncation marker cannot evict native references or call sites after file sorting',async()=>{
+test('semantic pages retain every displaced native site as a selectable alternative after sorting',async()=>{
   const {mergeRelations}=setup();
   const vscode={
     Uri:{parse:u=>({toString:()=>u})},
@@ -227,12 +227,13 @@ test('a supplemental truncation marker cannot evict native references or call si
       : {entries:[{...symbol().entry,kind:'function',file:'main.cpp',line:1,endLine:30,clangd,sites}]};
     const native=row(nativeSites), peer=row(compilerSites,'supplement');
     const merged=mergeRelations(native,peer,mode,20);
-    const {items,truncated}=await service.getReferences(symbol(),()=>false,mode,merged);
-    assert(truncated);
-    assert.deepEqual(items.map(i=>i.location.startLine),[3,...nativeSites.map(s=>s.range.start.line)]);
-    const full=mergeRelations(native,peer,mode,19);
-    const all=mode==='references'?full.uses.map(u=>u.site):full.entries.flatMap(e=>e.sites);
-    assert.deepEqual(all,[...nativeSites,compilerSites[0]]);
+    const {items,alternatives,truncated}=await service.getReferences(symbol(),()=>false,mode,merged);
+    assert.equal(truncated,false); // folded positions are still accessible
+    assert.deepEqual(items.map(i=>i.location.startLine),[0,2,3,...nativeSites.slice(0,17).map(s=>s.range.start.line)]);
+    assert.deepEqual(alternatives.map(i=>i.location.startLine),[27,28]);
+    assert(alternatives.every(i=>i.alternative));
+    assert.deepEqual([...items,...alternatives].filter(i=>!i.clangd).map(i=>i.location.startLine),
+      nativeSites.map(s=>s.range.start.line));
   }
 });
 
@@ -388,4 +389,107 @@ test('virtual method declarations are not new uses of an override',async()=>{
   replies.references=[loc(1,12),...calls];
   const {uses}=await queryRelations(symbol(),'references',query,config);
   assert.deepEqual(uses.map(u=>u.site),calls);
+});
+
+function relationService(maxReferences=20,sortReferencesByFile=true) {
+  const {mergeRelations}=setup();
+  const vscode={Uri:{parse:u=>({toString:()=>u})},workspace:{
+    getConfiguration:()=>({get:k=>({maxReferences,sortReferencesByFile})[k]}),
+  }};
+  const {SymbolService}=load('symbolService',{vscode,'./core':core,'./semanticDefinition':{},
+    './semanticRelations':{mergeRelations},'./contextSnapshots':{ContextSnapshots:class{}},'./projectIndex':{}});
+  return {mergeRelations,service:new SymbolService({})};
+}
+
+const fn=(name,line,sites)=>({...symbol(item(name,line)).entry,kind:'function',file:'main.cpp',
+  line:line+1,endLine:line+2,sites,declaration:false});
+
+test('full native pages plus the limit sentinel preserve exact native visibility and allow late hits in both modes',async()=>{
+  for (const sorted of [false,true]) for (const mode of ['references','callers']) {
+    const {service,mergeRelations}=relationService(20,sorted);
+    const row=(sites,clangd)=>mode==='references'?{uses:sites.map(site=>({site,text:'',clangd}))}:
+      {entries:[{...fn('owner',0,sites),clangd}]};
+    const native=row(Array.from({length:21},(_,i)=>loc(30-i,1)));
+    const before=structuredClone(native);
+    const peer=row([loc(18,1),loc(50,1),loc(51,1),loc(51,1)],'supplement');
+    const display=r=>service.getReferences(symbol(),()=>false,mode,r);
+    const original=(await display(native)).items.map(r=>r.location.startLine);
+    const {items,alternatives,truncated}=await display(mergeRelations(native,peer,mode,20));
+    assert(truncated);
+    assert.equal(items.length,20);
+    assert.deepEqual(items.slice(0,3).map(r=>r.location.startLine),[18,50,51]);
+    assert.equal(alternatives.length,2);
+    const all=items.concat(alternatives).map(r=>r.location.startLine);
+    assert(original.every(n=>all.includes(n)));
+    assert.equal(new Set(all).size,22);
+    assert.deepEqual(native,before);
+  }
+});
+
+test('a competing overload is folded at the proven site only, keeping macros, pointers and other calls',async()=>{
+  const {mergeRelations,service}=relationService();
+  const use=loc(10,2),unrelated=loc(10,12);
+  const a=fn('f',1,[use,unrelated]),b=fn('f',3,[use]);
+  const otherName=fn('g',5,[use]);
+  const native={entries:[a,b,otherName,{...a,through:'indirect'},{...a,viaMacro:'WRAP'},{...a,pointer:true}]};
+  const previous=structuredClone(native);
+  const merged=mergeRelations(native,{entries:[{...b,sites:[loc(10,2)]}]},'callees');
+  const groups=await service.getCallees(symbol(),()=>false,merged);
+  assert.deepEqual(groups.map(g=>g.sites.map(s=>!!s.alternative)),
+    [[true,false],[false],[false],[false,false],[false,false],[false,false]]);
+  assert.deepEqual(native,previous);
+  assert.equal(mergeRelations(native,{entries:[a,b]},'callees'),native);
+  const duplicate=id=>({...b,data:{...b.data,symbolId:id}});
+  const ambiguous={entries:[a,duplicate('x'),duplicate('y')]};
+  assert.equal(mergeRelations(ambiguous,{entries:[b]},'callees'),ambiguous);
+});
+
+test('a corrected incoming owner preserves the old binding and never hides other uses of that caller',async()=>{
+  const {mergeRelations,service}=relationService();
+  const a=fn('first',1,[loc(8,3),loc(10,2)]),b={...fn('second',7,[loc(8,3)]),clangd:'supplement'};
+  const row=mergeRelations({entries:[a]},{entries:[b]},'callers',20);
+  const {items,alternatives}=await service.getReferences(symbol(),()=>false,'callers',row);
+  const hits=refs=>refs.map(r=>[r.callerName,r.location.startLine]);
+  assert.deepEqual(hits(items),[['second',8],['first',10]]);
+  assert.deepEqual(hits(alternatives),[['first',8]]);
+  assert.equal(alternatives[0].caller.entry.data,a.data);
+  assert.equal(a.sites.length,2);
+});
+
+test('ambiguous hierarchy anchors never select the first generated overload by spelling',async()=>{
+  const {queryRelations,query,replies,requests}=setup();
+  replies.prepareCallHierarchy=[hub,{...hub,data:'different'}];
+  assert.deepEqual(await queryRelations(symbol(),'callees',query,config),{});
+  assert.deepEqual(requests.map(r=>r[0]),['textDocument/prepareCallHierarchy']);
+});
+
+test('the overlay keeps native site indices across repeated updates and opt-out, including at the graph limit',async()=>{
+  const {RelationBuilder}=load('relationBuilder',{'./core':core,'./internal':load('internal')});
+  const location=line=>({uri:file,startLine:line,startCharacter:1,endLine:line,endCharacter:4});
+  const make=(name,line)=>({key:name,name,isFunction:true,kindLabel:'function',definition:location(line),entry:{data:{name}}});
+  const root=make('root',0),first=make('first',1),second=make('second',4);
+  const ref=(caller,line)=>({caller,callerName:caller.name,location:location(line),role:'call'});
+  const original=[ref(first,8),ref(first,9)];
+  const service={getReferences:async(_s,_stale,_mode,row)=>row ? {
+    items:[{...ref(second,8),clangd:'supplement'},ref(first,9)],
+    alternatives:[{...ref(first,8),alternative:true}],
+  } : {items:original}};
+  for (const maxRelationNodes of [2,3]) {
+    const builder=new RelationBuilder(service,()=>({...config,maxRelationNodes}));
+    const tree=await builder.build(root,'callers',1,()=>false);
+    const old=tree.right[0];
+    for(let pass=0;pass<2;pass++) {
+      await builder.supplement(tree,tree.root,'callers',{},()=>false);
+      const same=tree.nodeMap.get(old.id);
+      assert.equal(same.symbol,first);
+      assert.deepEqual(same.sites.map(s=>s.location.startLine),[8,9]);
+      assert.deepEqual(same.sites.map(s=>!!s.alternative),[maxRelationNodes===3,false]);
+      assert.equal(tree.nodeMap.size,maxRelationNodes);
+      assert.equal(old.sites[0].alternative,undefined);
+    }
+    assert(builder.restoreNative(tree));
+    assert.equal(tree.nodeMap.size,2);
+    assert.equal(tree.right[0],old);
+    assert.equal(old.sites[0].alternative,undefined);
+  }
 });

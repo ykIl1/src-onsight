@@ -1637,7 +1637,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     if (!node) {
       return;
     }
-    const site = node.sites[siteIndex ?? 0] ?? node.sites[0];
+    const site = (siteIndex===undefined ? undefined : node.sites[siteIndex]) ?? node.sites.find(s=>!s.alternative) ?? node.sites[0];
     await this.openLocation(site?.location ?? node.openLocation);
   }
 
@@ -1654,7 +1654,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       return;
     }
     const root = this.tab.tree?.root.symbol;
-    const site = node.sites[siteIndex ?? 0] ?? node.sites[0];
+    const site = (siteIndex===undefined ? undefined : node.sites[siteIndex]) ?? node.sites.find(s=>!s.alternative) ?? node.sites[0];
     if (site && root) {
       const owner = node.symbol ?? root;
       await this.rebuildContext(
@@ -2078,6 +2078,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         ? node.sites.map((site) => ({
             line: site.location.startLine + 1,
             role: site.role,
+            alternative:site.alternative,
           }))
         : undefined,
       expandable: node.expandable || node.children.length > 0,

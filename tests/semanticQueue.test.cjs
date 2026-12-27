@@ -571,3 +571,19 @@ test('a verified missing C++ overload is only appended and cannot redirect refer
   assert.equal(merged[1].clangd,'supplement');
   assert.equal(queue.recent(definition,params),undefined);
 });
+
+test('a single function definition at the caret wins over inactive variants without a declaration toggle',async()=>{
+  const {resolve,requests,mergeDefinitions,queue}=setup();
+  const wrong=entry(2), here={...entry(position.line),range:span(position.line,16,3)};
+  const native=[wrong,here];
+  const selected=await resolve(native,'foo');
+  assert.deepEqual(mergeDefinitions(native,selected),[here,wrong]);
+  assert.deepEqual(native,[wrong,here]);
+  assert.equal(requests.length,0);
+  assert.equal(queue.recent(definition,params),undefined);
+  for (const other of [{...here,data:{...here.data,symbolId:'second'}},{...here,kind:'macro'},
+                       {...here,kind:'parameter'},{...here,kind:'local'}]) {
+    assert.deepEqual(await setup().resolve([...native,other],'foo'),[]);
+  }
+  assert.deepEqual(await setup().resolve([wrong,{...here,range:span(position.line,15,12)}],'foo'),[]);
+});

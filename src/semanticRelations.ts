@@ -40,7 +40,9 @@ function asEntry(item:CallHierarchyItem):Entry {
 }
 
 async function prepare(s:HostSymbol,query:SemanticQuery) {
-  if (s.entry.hierarchy && usable(query,s.entry.hierarchy)) { return s.entry.hierarchy; }
+  const cached=s.entry.hierarchy;
+  if (cached && usable(query,cached) && identifier(cached.name)===identifier(s.entry.data.name) &&
+      siteKey({uri:cached.uri,range:cached.selectionRange})===siteKey(s.entry)) { return cached; }
   const items=await query.request<CallHierarchyItem[] | null>('textDocument/prepareCallHierarchy',point(query));
   if (query.stale() || !Array.isArray(items)) { return; }
   const candidates=items.filter(item=>usable(query,item));
@@ -49,8 +51,10 @@ async function prepare(s:HostSymbol,query:SemanticQuery) {
   const definition=siteKey(s.entry), declaration=declarationKey(s);
   // A unique name match can still be a static in an unrelated source file.
   // A known prototype is an alternate anchor for the same native definition.
-  return candidates.find(item=>sameName(item) && key(item)===definition) ??
-    (declaration ? candidates.find(item=>sameName(item) && key(item)===declaration) : undefined);
+  const exact=candidates.filter(item=>sameName(item) && key(item)===definition);
+  if (exact.length) { return exact.length===1 ? exact[0] : undefined; }
+  const linked=declaration ? candidates.filter(item=>sameName(item) && key(item)===declaration) : [];
+  return linked.length===1 ? linked[0] : undefined;
 }
 
 function lineText(doc:vscode.TextDocument | undefined, line:number) {
@@ -249,18 +253,17 @@ export async function queryRelations(s:HostSymbol,direction:Direction,query:Sema
   return {entries};
 }
 
-/** Reserve all native sites before filling remaining slots. At most one
- *  extra site goes last so SymbolService can report truncation before sorting.
- *  Returning the original object signals that no repaint is needed. */
+// Peer results are bounded at collection. Keep the native page intact until
+// SymbolService has applied exclusions and the user's native sort order.
+// The map belongs to this overlay only, never to a cached Norn/clangd object.
 export function mergeRelations(native:RelationRow,peer:RelationRow,direction:Direction,
                                maxReferences=Infinity,root?:HostSymbol):RelationRow {
+  const ranking:NonNullable<RelationRow['ranking']>=new Map();
   if (direction==='references') {
-    let room=maxReferences-(native.uses?.length ?? 0);
-    if (!peer.uses?.length || room<0) { return native; }
+    if (!peer.uses?.length) { return native; }
     let candidates=peer.uses;
     if (root && (root.entry.kind==='local' || root.entry.kind==='parameter')) {
-      // Norn's source range for a local covers its declaration only. The
-      // owning function on its uses gives the upper bound on the binding.
+      // A local's declaration range alone does not delimit its binding.
       const file=uriKey(root.entry.uri), line=root.entry.range.start.line+1;
       const owner=native.uses?.find(u=>u.owner?.kind==='function' && uriKey(u.owner.uri)===file &&
         u.owner.line<=line && u.owner.endLine>=line)?.owner;
@@ -270,66 +273,99 @@ export function mergeRelations(native:RelationRow,peer:RelationRow,direction:Dir
     }
     const bySite=new Map(candidates.map(use=>[siteKey(use.site),use]));
     const owners=new Map<string,Entry>();
-    const uses:Use[]=[], remaining:Use[]=[];
-    for (const use of native.uses ?? []) {
-      (bySite.delete(siteKey(use.site))?uses:remaining).push(use);
+    const original=native.uses ?? [];
+    const confirmed:Use[]=[],remaining:Use[]=[];
+    for (const use of original) {
+      if (bySite.delete(siteKey(use.site))) {
+        ranking.set(use.site,'confirmed');
+        confirmed.push(use);
+      } else { remaining.push(use); }
       if (use.owner) { owners.set(targetKey(use.owner),use.owner); }
     }
-    if (!bySite.size) { return native; }
-    // Keep the same native owner (and its expandable identity) when a
-    // filtered request found more uses in a function already on screen.
-    let overflow:Use|undefined;
+    if (!bySite.size && confirmed.every((use,i)=>original[i]===use)) { return native; }
+    // At overflow, preserve source order until the native page is known.
+    const overflowing=original.length>maxReferences;
+    const uses=overflowing ? original.slice() : confirmed;
+    let added=0;
     for (const use of bySite.values()) {
-      if (room<=0) { overflow=use; break; }
-      room--;
       const owner=use.owner && owners.get(targetKey(use.owner));
       uses.push(owner?{...use,owner}:use);
+      ranking.set(use.site,'supplement');
+      if (++added>maxReferences) { break; }
     }
-    uses.push(...remaining);
-    if (overflow) { uses.push(overflow); }
-    return uses.every((use,i)=>use===native.uses?.[i])?native:{...native,uses};
+    return {...native,uses:overflowing ? uses : uses.concat(remaining),ranking};
   }
   if (!peer.entries?.length) { return native; }
   const entries=[...native.entries ?? []];
-  let room=direction==='callers'?maxReferences:Infinity;
   const indices=new Map<string,number>();
   const seen=new Map<string,Set<string>>();
-  for (const [i,entry] of entries.entries()) {
-    room-=entry.sites?.length ?? 0;
-    if (room<0) { return native; }
+  // An alternative requires positive, unique evidence at this exact call
+  // site. Absence from a partial clangd response is never negative evidence.
+  const targets=new Map<string,string|null>();
+  const ambiguous=new Set<string>();
+  const nativeIds=new Map<string,string>();
+  for (const entry of entries) {
+    if (!entry.data.symbolId || entry.viaMacro || entry.through || entry.pointer) { continue; }
     const key=targetKey(entry);
-    if (!entry.viaMacro && !entry.through && !entry.pointer) { indices.set(key,i); }
+    if (nativeIds.has(key) && nativeIds.get(key)!==entry.data.symbolId) { ambiguous.add(key); }
+    nativeIds.set(key,entry.data.symbolId);
+  }
+  const incoming=direction==='callers';
+  const direct=(e:Entry)=>!e.viaMacro && !e.through && !e.pointer && e.kind==='function' && !e.declaration;
+  const evidenceKey=(e:Entry,site:Location)=>incoming ? siteKey(site) : siteKey(site)+'#'+identifier(e.data.name);
+  for (const entry of peer.entries) {
+    if (!direct(entry)) { continue; }
+    const key=targetKey(entry);
+    for (const site of entry.sites ?? []) {
+      const id=evidenceKey(entry,site);
+      targets.set(id,ambiguous.has(key) || (targets.has(id) && targets.get(id)!==key) ? null : key);
+    }
+  }
+  let changed=false;
+  for (const [i,entry] of entries.entries()) {
+    const key=targetKey(entry);
+    if (!entry.viaMacro && !entry.through && !entry.pointer && !ambiguous.has(key)) { indices.set(key,i); }
     const sites=seen.get(key) ?? new Set<string>();
-    for (const site of entry.sites ?? []) { sites.add(siteKey(site)); }
+    const rankable=direct(entry) && !ambiguous.has(key);
+    let copied:Location[]|undefined;
+    for (const [j,site] of (entry.sites ?? []).entries()) {
+      sites.add(siteKey(site));
+      if (!rankable) { continue; }
+      const target=targets.get(evidenceKey(entry,site));
+      if (!target) { continue; }
+      if (target===key) { ranking.set(site,'confirmed'); }
+      else {
+        // A single Location object can be shared by several overloads.
+        // Only this particular edge should move to the alternatives.
+        copied ??= entry.sites!.slice();
+        copied[j]={...site};
+        ranking.set(copied[j],'alternative');
+        changed=true;
+      }
+    }
+    if (copied) { entries[i]={...entry,sites:copied}; }
     seen.set(key,sites);
   }
   const additions=new Map<string,Location[]>();
-  let overflow:Entry|undefined;
   for (const entry of peer.entries) {
     const key=targetKey(entry);
     const known=seen.get(key) ?? new Set<string>();
-    const extra:Location[]=[];
     for (const site of entry.sites ?? []) {
       const id=siteKey(site);
       if (known.has(id)) { continue; }
-      if (room<=0) { overflow={...entry,sites:[site]}; break; }
-      room--;
       known.add(id);
-      extra.push(site);
+      seen.set(key,known);
+      let sites=additions.get(key);
+      if (!sites) {
+        const i=indices.get(key) ?? entries.length;
+        const prior=entries[i];
+        sites=prior?.sites?.slice() ?? [];
+        entries[i]={...(prior ?? entry),sites,hierarchy:entry.hierarchy,clangd:'supplement'};
+        additions.set(key,sites);
+      }
+      sites.push(site);
+      ranking.set(site,'supplement');
     }
-    if (overflow && !extra.length) { break; }
-    if (!extra.length) { continue; }
-    seen.set(key,known);
-    if (!additions.has(key)) {
-      const i=indices.get(key) ?? entries.length;
-      const prior=entries[i];
-      const sites=prior?.sites?.slice() ?? [];
-      entries[i]={...(prior ?? entry),sites,hierarchy:entry.hierarchy,clangd:'supplement'};
-      additions.set(key,sites);
-    }
-    additions.get(key)!.push(...extra);
-    if (overflow) { break; }
   }
-  if (overflow) { entries.push(overflow); }
-  return additions.size || overflow ? {...native,entries} : native;
+  return additions.size || changed ? {...native,entries,ranking} : native;
 }

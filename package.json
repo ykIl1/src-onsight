@@ -710,7 +710,7 @@
           "default": 300,
           "minimum": 20,
           "maximum": 2000,
-          "description": "限制每个符号的引用位置数。Norn 单次最多返回 2000 个位置。"
+          "description": "限制每个符号首屏显示的引用位置数。开启 clangd 后，可展开其他 Norn 候选查看原首屏保留的位置。Norn 单次最多返回 2000 个位置。"
         },
         "source-onsight.maxRelationNodes": {
           "order": 1,

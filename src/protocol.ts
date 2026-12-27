@@ -113,6 +113,7 @@ export interface RelationNodeSiteView {
   /** One-based line number at the use/call site. */
   line: number;
   role: ReferenceSiteRole;
+  alternative?:boolean;
 }
 
 export interface RelationNodeView {

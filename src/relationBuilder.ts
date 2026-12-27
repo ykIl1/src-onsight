@@ -382,7 +382,8 @@ export class RelationBuilder {
             const known=new Set(original.sites.map(key));
             const extra=node.sites.filter(site=>!known.has(key(site)))
               .slice(0,Math.max(0,node.sites.length-original.sites.length));
-            node.sites=original.sites.concat(extra);
+            const alternatives=new Set(node.sites.filter(s=>s.alternative).map(key));
+            node.sites=original.sites.map(site=>alternatives.has(key(site)) ? {...site,alternative:true} : site).concat(extra);
             node.count=original.count+extra.length;
             node.readCount=original.readCount+extra.filter(site=>site.role==='read').length;
             node.writeCount=original.writeCount+extra.filter(site=>site.role==='write').length;
@@ -397,6 +398,13 @@ export class RelationBuilder {
       }
       layer.push(node);
       tree.nodeMap.set(node.id,node);
+    }
+    // Never fold a previously visible edge if its replacement could not
+    // fit in the graph. Leave expanded native branches reachable too.
+    for (const node of layer) {
+      if ((state.truncated || node.children.length) && node.sites.some(s=>s.alternative)) {
+        node.sites=node.sites.map(s=>s.alternative ? {...s,alternative:undefined} : s);
+      }
     }
     // The per-symbol cap can omit a native row from the fresh candidates.
     // Preserve all previously displayed rows, including unexpanded leaves.
@@ -534,11 +542,11 @@ export class RelationBuilder {
       state.truncated = state.truncated || state.nodeCount >= state.options.maxNodes;
       return [];
     }
-    const { items, truncated } = await this.service.getReferences(symbol, isStale, mode, prefetched);
+    const { items, alternatives, truncated } = await this.service.getReferences(symbol, isStale, mode, prefetched);
     if (truncated) {
-      state.warnings.add(`部分引用已截断，每个符号最多显示 ${items.length} 个有效位置。可调整 maxReferences。`);
+      state.warnings.add('部分引用已截断，可调整 maxReferences 查看更多位置。');
     }
-    const groups = groupReferences(items);
+    const groups = groupReferences(alternatives?.length ? items.concat(alternatives) : items);
     const siblings = this.siblings(groups,group=>group.caller,mode,ancestors,state,isStale);
     const nodes: HostNode[] = [];
     let index = 0;
@@ -568,7 +576,8 @@ export class RelationBuilder {
         group.references.length,
       );
       if (group.references.some(r=>r.clangd)) {
-        node.tags=Array.from(new Set([...(node.tags ?? []),'clangd 补充']));
+        const tag=group.references.some(r=>r.clangd==='supplement') ? 'clangd 补充' : 'clangd 确认';
+        node.tags=Array.from(new Set([...(node.tags ?? []),tag]));
         if (!caller) { node.kindLabel='引用位置'; }
       }
       node.readCount = group.reads;
@@ -997,6 +1006,7 @@ export class RelationBuilder {
 }
 
 interface ReferenceGroup {
+  priority: number;
   caller?: HostSymbol;
   /** Used when the reference has no recognized enclosing symbol. */
   fileLabel?: string;
@@ -1028,6 +1038,7 @@ function groupReferences(references: HostReference[]): ReferenceGroup[] {
         caller,
         fileLabel: caller ? undefined : fileNameFromUri(reference.location.uri),
         references: [],
+        priority: 2,
         sites: [],
         calls: 0,
         reads: 0,
@@ -1035,9 +1046,11 @@ function groupReferences(references: HostReference[]): ReferenceGroup[] {
       };
       groups.set(key, group);
     }
+    group.priority = Math.min(group.priority, reference.clangd ? 0 : reference.alternative ? 2 : 1);
     group.references.push(reference);
     group.sites.push({
       location: reference.location,
+      ...(reference.alternative && {alternative:true}),
       role: reference.role === 'declaration'
         ? 'reference'
         : reference.role,
@@ -1062,6 +1075,7 @@ function groupReferences(references: HostReference[]): ReferenceGroup[] {
     });
   }
   return [...groups.values()].sort((a, b) => {
+    if (a.priority!==b.priority) { return a.priority-b.priority; }
     const nameA = a.caller?.name ?? a.fileLabel ?? '';
     const nameB = b.caller?.name ?? b.fileLabel ?? '';
     const byName = nameA.localeCompare(nameB);
