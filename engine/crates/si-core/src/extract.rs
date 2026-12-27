@@ -10,6 +10,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::num::NonZeroU16;
 use tree_sitter::{Language, Node, Parser, Point, Range};
 
+mod hot;
+pub(crate) use hot::HotFiles;
+
 struct Ids {
     identifier: u16,
     type_identifier: u16,
@@ -356,6 +359,8 @@ struct Walk<'a> {
     quiet: Vec<(usize, usize)>,
     out: FileFacts,
     names: FxHashMap<&'a [u8], u32>,
+    tracing: bool,
+    trace: Vec<u32>,
     /// Start bytes of identifier nodes already consumed as a def name or call target.
     skip: FxHashSet<usize>,
     locals: FxHashSet<&'a [u8]>,
@@ -365,6 +370,8 @@ struct Walk<'a> {
     /// The declaration in force for each local name of the function being
     /// read, as an index into the facts' `locals`.
     local_ids: FxHashMap<&'a [u8], u32>,
+    /// Key by declaration, so shadowing follows the same binding stack.
+    local_scalars: FxHashMap<u32, crate::overload::Type>,
     bindings: Vec<Binding<'a>>,
     scope: Option<Scope>,
     /// Name position of each expanding-macro use, and the definition it
@@ -440,6 +447,11 @@ impl Extractor {
     /// root's index) are taken rather than made again, if every macro they
     /// asked about discards what it did then. Says whether they were.
     pub fn extract_reusing(&mut self, path: &str, src: &[u8], transparent: &MacroSets, reuse: &dyn Fn(u64) -> Option<FileFacts>) -> (FileFacts, bool) {
+        self.read(path, src, transparent, reuse, None)
+    }
+
+    fn read(&mut self, path: &str, src: &[u8], transparent: &MacroSets, reuse: &dyn Fn(u64) -> Option<FileFacts>,
+            mut edit: Option<&mut hot::Edit<'_>>) -> (FileFacts, bool) {
         if crate::assembly::supports(path) {
             return (crate::assembly::extract(path, src), false);
         }
@@ -466,7 +478,7 @@ impl Extractor {
         out.hash = xxhash_rust::xxh3::xxh3_64(src);
         out.bytes = src.len() as u32;
         let file_name = out.push_name(path);
-        out.defs.push(Def { name: file_name, line: 1, end_line: 0, kind: kind::FILE, flags: 0 });
+        out.defs.push(Def { offset: NONE, name: file_name, line: 1, end_line: 0, kind: kind::FILE, flags: 0 });
 
         let mut names = mask::defined_names(src);
         names.sort_unstable();
@@ -479,6 +491,7 @@ impl Extractor {
             let id = out.push_name(&String::from_utf8_lossy(&src[a as usize..e as usize]));
             out.includes.push(id);
             out.include_conditional.push(conditional);
+            out.include_quoted.push(src[a as usize - 1] == b'"');
         }
         out.inactive = inactive_lines(src, &lexed.skipped);
         out.undecided = undecided_lines(src, &lexed.undecided);
@@ -513,10 +526,13 @@ impl Extractor {
             quiet: Vec::new(),
             out,
             names: FxHashMap::default(),
+            tracing: false,
+            trace: Vec::new(),
             skip: FxHashSet::default(),
             locals: FxHashSet::default(),
             strings: FxHashSet::default(),
             local_ids: FxHashMap::default(),
+            local_scalars: FxHashMap::default(),
             bindings: Vec::new(),
             scope: None,
             site_defs: lexed
@@ -561,12 +577,18 @@ impl Extractor {
         let mut parse_ns = 0;
         let pieces = pieces(&lexed.masked, chunk_min());
         let cut = pieces.len() > 1;
+        if cut {
+            edit = None;
+        }
         for range in pieces {
             let tp = std::time::Instant::now();
             if cut {
                 parser.set_included_ranges(&[range]).expect("ranges in order");
             }
-            let tree = parser.parse(&lexed.masked, None);
+            let tree = match edit.as_deref_mut() {
+                Some(e) => e.parse(parser, src, &lexed.masked, cpp),
+                None => parser.parse(&lexed.masked, None),
+            };
             parse_ns += tp.elapsed().as_nanos() as u64;
             let Some(tree) = tree else {
                 w.out.has_error = true;
@@ -574,19 +596,9 @@ impl Extractor {
             };
             let root = tree.root_node();
             w.out.has_error |= root.has_error();
-            let mut cursor = root.walk();
-            'outer: loop {
-                if w.visit(cursor.node()) && cursor.goto_first_child() {
-                    continue;
-                }
-                loop {
-                    if cursor.goto_next_sibling() {
-                        break;
-                    }
-                    if !cursor.goto_parent() {
-                        break 'outer;
-                    }
-                }
+            match edit.as_deref_mut() {
+                Some(e) => e.walk(&mut w, tree),
+                None => w.subtree(root),
             }
         }
         if cut {
@@ -644,6 +656,20 @@ struct Displaced {
 }
 
 impl<'a, 't> Walk<'a> {
+    fn subtree(&mut self, root: Node<'t>) {
+        let mut cursor = root.walk();
+        loop {
+            if self.visit(cursor.node()) && cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return;
+                }
+            }
+        }
+    }
+
     // Reader-style lexical intervals. Save just the displaced binding, not
     // the whole symbol table, so ending a scope costs O(declarations).
     fn enter_binding(&mut self, name: Node<'t>) {
@@ -734,21 +760,19 @@ impl<'a, 't> Walk<'a> {
     }
 
     fn intern(&mut self, s: &'a [u8]) -> u32 {
-        if let Some(&id) = self.names.get(s) {
-            return id;
-        }
-        let id = self.out.push_name(&String::from_utf8_lossy(s));
-        self.names.insert(s, id);
+        let id = *self.names.entry(s).or_insert_with(|| self.out.push_name(&String::from_utf8_lossy(s)));
+        if self.tracing { self.trace.push(id); }
         id
     }
 
     /// A name made here rather than read (`operator==` from `operator ==`).
     fn intern_str(&mut self, s: &str) -> u32 {
-        if let Some(&id) = self.made_names.get(s) {
-            return id;
-        }
-        let id = self.out.push_name(s);
-        self.made_names.insert(s.to_string(), id);
+        let id = self.made_names.get(s).copied().unwrap_or_else(|| {
+            let id = self.out.push_name(s);
+            self.made_names.insert(s.to_string(), id);
+            id
+        });
+        if self.tracing { self.trace.push(id | hot::MADE); }
         id
     }
 
@@ -812,6 +836,20 @@ impl<'a, 't> Walk<'a> {
             }
         }
         (parts, n)
+    }
+
+    /// Preserve all written parts so that a::impl::x and b::impl::x can
+    /// remain distinct. A leading :: still has an empty scope for ::x.
+    fn note_ref_scope(&mut self, parts: &[&'a [u8]]) {
+        let Some(&part) = parts.last() else { return };
+        let q = if parts.len() == 1 {
+            self.intern(part)
+        } else {
+            let text = parts.iter().filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p)).collect::<Vec<_>>().join("::");
+            self.intern_str(&text)
+        };
+        let at = self.out.refs.len() as u32 - 1;
+        self.out.cxx_mut().ref_quals.push((at, q));
     }
 
     /// C++: the scope written in a declarator's name (`A::B` of
@@ -964,6 +1002,7 @@ impl<'a, 't> Walk<'a> {
         let at = name;
         let name = self.def_name(name);
         self.out.defs.push(Def {
+            offset: at.start_byte() as u32,
             name,
             line: span.start_position().row as u32 + 1,
             end_line: span.end_position().row as u32 + 1,
@@ -975,6 +1014,51 @@ impl<'a, 't> Walk<'a> {
             self.note_arity(def, at);
         }
         def
+    }
+
+    /// Keep the actual parameter type tokens (including pointers/references)
+    /// and trailing member qualifiers. A declaration may omit argument names,
+    /// supply defaults, or use different whitespace than the definition.
+    fn note_signature(&mut self, def: u32, p: Node<'t>, list: Node<'t>, params: &[Node<'t>]) {
+        let mut signature = String::from("(");
+        for &q in params {
+            if q.kind() == "parameter_declaration" && self.text(q) == b"void" { continue; }
+            let declarator = q.child_by_field_id(self.ids.f_declarator.get());
+            let skip = declarator.and_then(|d| self.decl_name(d)).map(|(id, _)| id.byte_range());
+            let by_value = declarator.is_none_or(|d| d.kind() == "identifier");
+            let end = q.child_by_field_name("default_value")
+                .and_then(|value| value.prev_sibling()).map_or(q.end_byte(), |eq| eq.start_byte());
+            let mut cursor = q.walk();
+            'tokens: loop {
+                let node = cursor.node();
+                if node.start_byte() >= end { break; }
+                // Top-level const/volatile on a value parameter does not
+                // participate in overload identity. Keep pointer qualifiers.
+                let ignored_cv = by_value && node.kind() == "type_qualifier" && node.parent() == Some(q);
+                if !ignored_cv && !node.is_extra() && skip.as_ref() != Some(&node.byte_range()) {
+                    if cursor.goto_first_child() { continue; }
+                    signature.push_str(&String::from_utf8_lossy(self.text(node)));
+                    signature.push(' ');
+                }
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() { break 'tokens; }
+                }
+            }
+            signature.push(',');
+        }
+        // Ellipses can be anonymous tree-sitter tokens.
+        if self.text(list).trim_ascii_end().strip_suffix(b")").is_some_and(|b| b.trim_ascii_end().ends_with(b"...")) {
+            signature.push_str("...");
+        }
+        signature.push(')');
+        let mut cursor = p.walk();
+        for q in p.named_children(&mut cursor) {
+            if q.start_byte() >= list.end_byte() && matches!(q.kind(), "type_qualifier" | "ref_qualifier" | "requires_clause") {
+                signature.push_str(&String::from_utf8_lossy(self.text(q)));
+            }
+        }
+        let sig = self.intern_str(&signature);
+        self.out.cxx_mut().signatures.push((def, sig));
     }
 
     /// C++: how many arguments the function whose name is at `name` takes,
@@ -989,6 +1073,7 @@ impl<'a, 't> Walk<'a> {
                     let (mut least, mut most) = (0u8, 0u8);
                     let mut c = list.walk();
                     let params: Vec<Node<'t>> = list.named_children(&mut c).filter(|q| !q.is_extra()).collect();
+                    self.note_signature(def, p, list, &params);
                     for q in params {
                         let at = most;
                         match q.kind() {
@@ -1007,6 +1092,9 @@ impl<'a, 't> Walk<'a> {
                         let pointer = q.child_by_field_id(ids.f_declarator.get()).is_some_and(|d| matches!(d.kind(), "pointer_declarator" | "abstract_pointer_declarator"));
                         let builtin = q.child_by_field_id(ids.f_type).filter(|t| matches!(t.kind(), "primitive_type" | "sized_type_specifier"));
                         if most != at && most != u8::MAX {
+                            if let Some(ty) = crate::overload::Type::declared(q, q.child_by_field_id(ids.f_declarator.get()), self.orig) {
+                                self.out.cxx_mut().builtin_params.push((def, at, ty));
+                            }
                             let t = match builtin {
                                 Some(b) if pointer && self.text(b).ends_with(b"char") => self.intern_str("\"\""),
                                 Some(_) if !pointer => self.intern_str("0"),
@@ -1067,6 +1155,21 @@ impl<'a, 't> Walk<'a> {
         let mut c = list.walk();
         let args: Vec<Node<'t>> = list.named_children(&mut c).filter(|a| !a.is_extra()).collect();
         for (i, a) in args.into_iter().enumerate() {
+            // Do not strip casts, subscripts or dereferences here. The
+            // original expression need not have its operand's type.
+            let mut expr = a;
+            while expr.kind_id() == self.ids.parenthesized_expression {
+                let Some(inner) = expr.named_child(0) else { break };
+                expr = inner;
+            }
+            let ty = if expr.kind_id() == self.ids.identifier {
+                self.local_ids.get(self.text(expr)).and_then(|id| self.local_scalars.get(id)).copied()
+            } else {
+                crate::overload::Type::literal(expr.kind(), self.text(expr))
+            };
+            if let (Some(ty), Ok(at)) = (ty, u8::try_from(i)) {
+                self.out.cxx_mut().builtin_args.push((r, at, ty));
+            }
             let a = self.strip(a);
             let t = match a.kind() {
                 "string_literal" | "concatenated_string" | "raw_string_literal" => self.intern_str("\"\""),
@@ -1111,7 +1214,7 @@ impl<'a, 't> Walk<'a> {
             }
             for &(member, name, hint) in self.local_sources.get(&local).into_iter().flatten() {
                 let kind = if member { refkind::ICALL } else { refkind::PCALL };
-                self.out.refs.push(Ref { name, line, scope, kind });
+                self.out.refs.push(Ref { column: NONE, name, line, scope, kind });
                 if hint != NONE {
                     self.out.ref_hints.push((self.out.refs.len() as u32 - 1, hint));
                 }
@@ -1119,6 +1222,7 @@ impl<'a, 't> Walk<'a> {
         }
         self.bindings.clear();
         self.local_ids.clear();
+        self.local_scalars.clear();
         self.local_sources.clear();
         self.params.clear();
         self.local_types.clear();
@@ -1318,7 +1422,7 @@ impl<'a, 't> Walk<'a> {
         }
         let name = self.intern_str(&format!("operator{}", String::from_utf8_lossy(op)));
         let scope = self.scope.map_or(0, |s| s.def);
-        self.out.refs.push(Ref { name, line: at.start_position().row as u32 + 1, scope, kind: refkind::CALL });
+        self.out.refs.push(Ref { column: NONE, name, line: at.start_position().row as u32 + 1, scope, kind: refkind::CALL });
         let at = self.out.refs.len() as u32 - 1;
         self.out.cxx_mut().operators.push((at, l, r, right.is_some()));
     }
@@ -1374,7 +1478,7 @@ impl<'a, 't> Walk<'a> {
     /// so named, with `hint` saying whose) made at `at`.
     fn push_construction(&mut self, class: u32, at: Node<'t>, hint: u32, args: Option<u8>) {
         let scope = self.scope.map_or(0, |s| s.def);
-        self.out.refs.push(Ref { name: class, line: at.start_position().row as u32 + 1, scope, kind: refkind::CALL });
+        self.out.refs.push(Ref { column: NONE, name: class, line: at.start_position().row as u32 + 1, scope, kind: refkind::CALL });
         let r = self.out.refs.len() as u32 - 1;
         if hint != NONE {
             self.out.ref_hints.push((r, hint));
@@ -1560,7 +1664,7 @@ impl<'a, 't> Walk<'a> {
                 Event::Macro(m) => {
                     let name = self.intern(self.tok_text(&m.name));
                     let flags = if m.conditional { flag::CONDITIONAL } else { 0 } | if m.name.call { flag::CALLABLE } else { 0 };
-                    self.out.defs.push(Def { name, line: m.name.line, end_line: m.end_line, kind: kind::MACRO, flags });
+                    self.out.defs.push(Def { offset: m.name.start, name, line: m.name.line, end_line: m.end_line, kind: kind::MACRO, flags });
                     let scope = (self.out.defs.len() - 1) as u32;
                     for t in &m.refs {
                         self.push_tok_ref(t, scope);
@@ -1593,7 +1697,7 @@ impl<'a, 't> Walk<'a> {
                             let braced = !t.member && self.next_byte(t.end as usize) == Some(b'{') && !self.tag_before(t.start as usize);
                             if self.declares_object_after(t.end as usize) || braced {
                                 let name = self.intern(self.tok_text(t));
-                                self.out.refs.push(Ref { name, line: t.line, scope, kind: refkind::CALL });
+                                self.out.refs.push(Ref { column: self.tok_column(t), name, line: t.line, scope, kind: refkind::CALL });
                                 let r = self.out.refs.len() as u32 - 1;
                                 self.out.cxx_mut().constructs.push(r);
                             }
@@ -1611,7 +1715,7 @@ impl<'a, 't> Walk<'a> {
                                     None => NONE,
                                 };
                                 let name = self.intern_str("operator=");
-                                self.out.refs.push(Ref { name, line: t.line, scope, kind: refkind::CALL });
+                                self.out.refs.push(Ref { column: self.tok_column(t), name, line: t.line, scope, kind: refkind::CALL });
                                 let at = self.out.refs.len() as u32 - 1;
                                 self.out.cxx_mut().operators.push((at, left, right, true));
                             }
@@ -1623,7 +1727,7 @@ impl<'a, 't> Walk<'a> {
                                 let ty = self.intern(ty);
                                 let left = self.push_hint(root::TYPE, ty, &[]);
                                 let name = self.intern_str("operator<<");
-                                self.out.refs.push(Ref { name, line: t.line, scope, kind: refkind::CALL });
+                                self.out.refs.push(Ref { column: self.tok_column(t), name, line: t.line, scope, kind: refkind::CALL });
                                 let at = self.out.refs.len() as u32 - 1;
                                 self.out.cxx_mut().operators.push((at, left, NONE, true));
                             }
@@ -2108,6 +2212,10 @@ impl<'a, 't> Walk<'a> {
         &self.orig[t.start as usize..t.end as usize]
     }
 
+    fn tok_column(&self, t: &Tok) -> u32 {
+        self.orig[..t.start as usize].iter().rev().take_while(|&&b| b != b'\n').count() as u32
+    }
+
     fn push_tok_ref(&mut self, t: &Tok, scope: u32) {
         let name = self.intern(self.tok_text(t));
         let kind = match (t.member, t.call) {
@@ -2116,7 +2224,7 @@ impl<'a, 't> Walk<'a> {
             (false, true) => refkind::CALL,
             (false, false) => refkind::USE,
         };
-        self.out.refs.push(Ref { name, line: t.line, scope, kind });
+        self.out.refs.push(Ref { column: self.tok_column(t), name, line: t.line, scope, kind });
     }
 
     fn push_ref(&mut self, n: Node, kind: u8) {
@@ -2124,7 +2232,7 @@ impl<'a, 't> Walk<'a> {
         let kind = if matches!(kind, refkind::CALL | refkind::PCALL | refkind::ICALL) && self.quiet.iter().any(|&(a, e)| a <= at && at < e) { refkind::USE } else { kind };
         let name = self.intern(self.text(n));
         let scope = self.scope.map_or(0, |s| s.def);
-        self.out.refs.push(Ref { name, line: n.start_position().row as u32 + 1, scope, kind });
+        self.out.refs.push(Ref { column: n.start_position().column as u32, name, line: n.start_position().row as u32 + 1, scope, kind });
     }
 
     fn in_fn(&self) -> bool {
@@ -2278,7 +2386,7 @@ impl<'a, 't> Walk<'a> {
         for f in fns {
             let func = self.intern(self.text(f));
             let line = f.start_position().row as u32 + 1;
-            self.out.binds.push(Bind { slot, index, func, line, scope, var, unit: NONE, hint });
+            self.out.binds.push(Bind { object: NONE, slot, index, func, line, scope, var, unit: NONE, hint });
         }
     }
 
@@ -2505,7 +2613,18 @@ impl<'a, 't> Walk<'a> {
                     }
                 }
             } else {
+                let start = self.out.binds.len();
                 self.init_list(value, type_name, array, var, scope, false);
+                if var != NONE && inner.kind_id() == ids.identifier && start < self.out.binds.len()
+                    && self.storage_flags(decl) & flag::STATIC != 0 && !value.has_error() {
+                    let mut c = decl.walk();
+                    let immutable = decl.named_children(&mut c).any(|q| q.kind() == "type_qualifier" && self.text(q) == b"const");
+                    if immutable {
+                        for b in &mut self.out.binds[start..] {
+                            b.object = var;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2518,6 +2637,14 @@ impl<'a, 't> Walk<'a> {
         let ids = self.ids;
 
         if self.cpp {
+            if node.kind() == "template_declaration" || k == ids.function_definition && {
+                let mut c = node.walk();
+                let dependent = node.children(&mut c).any(|n| matches!(n.kind(), "placeholder_type_specifier" | "type_qualifier")
+                    && matches!(self.text(n), b"auto" | b"decltype(auto)" | b"constexpr" | b"consteval"));
+                dependent
+            } {
+                self.out.cxx_mut().dependent_body = true;
+            }
             if k == ids.namespace_definition {
                 // (What it spans is read from the text: `namespace_spans`.)
                 if let Some(name) = node.child_by_field_id(ids.f_name).filter(|n| n.kind() == "namespace_identifier" && !n.byte_range().is_empty()) {
@@ -2533,6 +2660,19 @@ impl<'a, 't> Walk<'a> {
 
         if k == ids.identifier {
             let taken = self.skip.remove(&node.start_byte());
+            if !taken && self.cpp {
+                // Explicit qualification bypasses a same-named local.
+                if let Some(mut p) = node.parent().filter(|p| p.kind_id() == ids.qualified_identifier
+                    && p.child_by_field_id(ids.f_name) == Some(node)) {
+                    while let Some(outer) = p.parent().filter(|outer| outer.kind_id() == ids.qualified_identifier) {
+                        p = outer;
+                    }
+                    let (parts, _) = self.qualified_parts(p);
+                    self.push_ref(node, refkind::USE);
+                    self.note_ref_scope(&parts);
+                    return false;
+                }
+            }
             if self.in_fn() && self.locals.contains(self.text(node)) {
                 // (Its own declaration is not a use of it.)
                 if !taken {
@@ -2640,9 +2780,8 @@ impl<'a, 't> Walk<'a> {
                         self.skip.insert(name.start_byte());
                         self.push_ref(name, refkind::CALL);
                         self.note_args(node.child_by_field_id(ids.f_arguments));
-                        if let Some(q) = parts.last().filter(|_| qualified) {
-                            let (q, at) = (self.intern(q), self.out.refs.len() as u32 - 1);
-                            self.out.cxx_mut().ref_quals.push((at, q));
+                        if qualified {
+                            self.note_ref_scope(&parts);
                         }
                     }
                 }
@@ -2720,6 +2859,11 @@ impl<'a, 't> Walk<'a> {
         }
         if k == ids.field_declaration {
             let typedef_name = node.child_by_field_id(ids.f_type).filter(|t| t.kind_id() == ids.type_identifier);
+            let mutable = if self.cpp && {
+                let mut c = node.walk();
+                let found = node.children(&mut c).any(|child| self.text(child) == b"mutable");
+                found
+            } { flag::MUTABLE } else { 0 };
             while self.open_records.last().is_some_and(|r| node.start_byte() >= r.0) {
                 self.open_records.pop();
             }
@@ -2740,15 +2884,20 @@ impl<'a, 't> Walk<'a> {
                         }
                         def
                     } else if self.declares_function(d) {
-                        self.push_def(name, node, kind::FIELD, flag::CALLABLE)
+                        self.push_def(name, node, kind::FIELD, flag::CALLABLE | mutable)
                     } else {
-                        let def = self.push_def(name, node, kind::FIELD, 0);
+                        let def = self.push_def(name, node, kind::FIELD, mutable);
                         if let Some(t) = typedef_name {
                             let t = self.intern(self.text(t));
                             self.out.field_types.push((def, t));
                         }
                         def
                     };
+                    if self.cpp && self.out.defs[def as usize].kind == kind::FIELD {
+                        if let Some(class) = self.class_at(node.start_byte()) {
+                            self.note_owner(def, &[], Some(class), node.start_byte());
+                        }
+                    }
                     // Its place in the struct being read.
                     if let Some(&(_, r)) = self.open_records.last() {
                         let id = self.out.defs[def as usize].name;
@@ -2818,11 +2967,11 @@ impl<'a, 't> Walk<'a> {
                             // macro makes of it, `name_invoker`.
                             let line = self.out.defs[def as usize].line;
                             let name = self.intern_str(&format!("{test}_invoker"));
-                            self.out.defs.push(Def { name, line, end_line: line, kind: kind::FUNCTION, flags: flag::STATIC });
+                            self.out.defs.push(Def { offset: NONE, name, line, end_line: line, kind: kind::FUNCTION, flags: flag::STATIC });
                             let invoker = self.out.defs.len() as u32 - 1;
                             self.note_owner(invoker, &[], None, node.start_byte());
                             let called = self.intern_str(method);
-                            self.out.refs.push(Ref { name: called, line, scope: invoker, kind: refkind::CALL });
+                            self.out.refs.push(Ref { column: NONE, name: called, line, scope: invoker, kind: refkind::CALL });
                             let r = self.out.refs.len() as u32 - 1;
                             let test = self.intern_str(&test);
                             self.out.cxx_mut().ref_quals.push((r, test));
@@ -2917,6 +3066,13 @@ impl<'a, 't> Walk<'a> {
                             }
                         }
                         self.note_local(name, false);
+                        if self.cpp && !declares_function {
+                            if let Some(ty) = crate::overload::Type::declared(node, Some(d), self.orig) {
+                                if let Some(&id) = self.local_ids.get(self.text(name)) {
+                                    self.local_scalars.insert(id, ty);
+                                }
+                            }
+                        }
                         if self.cpp && !declares_function && self.is_string(node.child_by_field_id(ids.f_type), Some(d)) {
                             self.strings.insert(self.text(name));
                         } else {
@@ -3026,6 +3182,13 @@ impl<'a, 't> Walk<'a> {
                         }
                     }
                     self.note_local(name, true);
+                    if self.cpp {
+                        if let Some(ty) = crate::overload::Type::declared(node, node.child_by_field_id(ids.f_declarator.get()), self.orig) {
+                            if let Some(&id) = self.local_ids.get(self.text(name)) {
+                                self.local_scalars.insert(id, ty);
+                            }
+                        }
+                    }
                     if self.cpp && self.is_string(node.child_by_field_id(ids.f_type), node.child_by_field_id(ids.f_declarator.get())) {
                         self.strings.insert(self.text(name));
                     }
@@ -3089,7 +3252,7 @@ impl<'a, 't> Walk<'a> {
                     if let Some(suffix) = suffix {
                         let name = self.intern_str(&format!("operator\"\"{}", String::from_utf8_lossy(self.text(suffix))));
                         let scope = self.scope.map_or(0, |s| s.def);
-                        self.out.refs.push(Ref { name, line: node.start_position().row as u32 + 1, scope, kind: refkind::CALL });
+                        self.out.refs.push(Ref { column: node.start_position().column as u32, name, line: node.start_position().row as u32 + 1, scope, kind: refkind::CALL });
                     }
                 }
                 _ => {}

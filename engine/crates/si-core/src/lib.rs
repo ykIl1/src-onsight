@@ -12,6 +12,7 @@ pub mod link;
 pub mod mask;
 pub mod model;
 pub mod names;
+mod overload;
 pub mod packed;
 pub mod progress;
 pub mod scope;
@@ -64,6 +65,13 @@ pub fn is_header(name: &str) -> bool {
     matches!(name.rsplit_once('.').map_or("", |(_, e)| e), "h" | "H" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "inl" | "inc" | "INC" | "tcc")
 }
 
+/// An indexed file without a recognized source suffix entered the index only
+/// because a compilation included it. Its static definitions are local to
+/// the translation units reading it, just like definitions from a .h file.
+fn indexed_header(name: &str) -> bool {
+    !is_unit(name) && !assembly::supports(name)
+}
+
 /// A source compiled on its own (a translation unit).
 pub fn is_unit(name: &str) -> bool {
     matches!(name.rsplit_once('.').map_or("", |(_, e)| e), "c" | "cc" | "cpp" | "cxx" | "c++" | "C" | "ixx" | "cppm")
@@ -95,17 +103,22 @@ pub fn scan(root: &Path) -> Vec<PathBuf> {
 /// name (`#include "commands.def"`, `#include "table.inc"`): such files
 /// are C all the same, often the lists that tables are generated from.
 pub fn scan_scope(root: &Path, scope: &scope::Scope) -> Vec<PathBuf> {
-    scan_scope_with(root, scope, &|_, _| None).into_iter().map(|(path, _)| path).collect()
+    scan_configured(root, scope, &cond::Conditions::load(root))
+}
+
+fn scan_configured(root: &Path, scope: &scope::Scope, conditions: &cond::Conditions) -> Vec<PathBuf> {
+    scan_scope_with(root, scope, conditions, &|_, _| None).into_iter().map(|(path, _)| path).collect()
 }
 
 /// A file, and its size and time as the walk of the tree saw them.
 pub(crate) type Seen = (PathBuf, store::Stamp);
+type IncludeNames = Vec<(String, bool)>;
 
 /// The same, each file with its size and time as the walk saw them, and
 /// given what is known already: `known(path, stamp)` is what a file that
 /// is as it was when last read includes (the names as written), and the
 /// file is not read again to find out.
-pub(crate) fn scan_scope_with(root: &Path, scope: &scope::Scope, known: &(dyn Fn(&Path, store::Stamp) -> Option<Vec<String>> + Sync)) -> Vec<Seen> {
+pub(crate) fn scan_scope_with(root: &Path, scope: &scope::Scope, conditions: &cond::Conditions, known: &(dyn Fn(&Path, store::Stamp) -> Option<IncludeNames> + Sync)) -> Vec<Seen> {
     OVERSIZE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let is_c = |p: &Path| is_source_path(p);
     // (Where a directory is listed, the size and time come with each name.)
@@ -118,12 +131,29 @@ pub(crate) fn scan_scope_with(root: &Path, scope: &scope::Scope, known: &(dyn Fn
         .filter(|(at, p)| scope.contains(&rel_path(root, p)) && allowed_size(p, at.0, true))
         .map(|(at, p)| (p, at))
         .partition(|(p, _)| is_c(p));
-    // The other files by name, for the includes that mean them.
-    let mut by_name: rustc_hash::FxHashMap<&std::ffi::OsStr, Vec<&Seen>> = Default::default();
-    for o in &others {
-        by_name.entry(o.0.file_name().unwrap_or_default()).or_default().push(o);
+    // -include, /FI and includeFirst are roots of the include walk too.
+    // Only take paths already admitted by scope, size and symlink checks.
+    let mut forced: rustc_hash::FxHashSet<_> = conditions.include_first().iter().map(|p| cond::path_key(p)).collect();
+    if !conditions.commands.is_empty() {
+        for (p, _) in &files {
+            if let Some(cmd) = conditions.commands.get(&rel_path(root, p)) {
+                forced.extend(cmd.forced().iter().map(|p| cond::path_key(p)));
+            }
+        }
     }
+    let searches = conditions.commands.searches();
+    // The other files by name, for the includes that mean them.
+    let mut by_name: rustc_hash::FxHashMap<_, Vec<&Seen>> = Default::default();
     let mut taken: rustc_hash::FxHashSet<PathBuf> = Default::default();
+    for o in &others {
+        if !forced.is_empty() && forced.contains(cond::path_key(&rel_path(root, &o.0)).as_ref()) {
+            files.push(o.clone());
+            taken.insert(o.0.clone());
+        }
+        if let Some(base) = o.0.file_name().and_then(|b| b.to_str()) {
+            by_name.entry(cond::path_key(base)).or_default().push(o);
+        }
+    }
     let mut look_in: Vec<Seen> = files.clone();
     let mut found_files = Vec::new();
     while !look_in.is_empty() && !by_name.is_empty() {
@@ -132,14 +162,35 @@ pub(crate) fn scan_scope_with(root: &Path, scope: &scope::Scope, known: &(dyn Fn
             .flat_map_iter(|(p, at)| {
                 let names = known(p, *at).unwrap_or_else(|| included(&std::fs::read(p).unwrap_or_default()));
                 let mut out = Vec::new();
-                for name in names {
+                for (name, quoted) in names {
                     if is_source(&name) {
                         continue;
                     }
                     // Beside the file that includes it, or the only one of that name.
                     let beside = p.parent().map(|d| d.join(&name));
-                    let base = std::ffi::OsStr::new(name.rsplit(['/', '\\']).next().unwrap_or(&name));
-                    let Some(same) = by_name.get(base) else { continue };
+                    let base = cond::path_key(name.rsplit(['/', '\\']).next().unwrap_or(&name));
+                    let Some(same) = by_name.get(base.as_ref()) else { continue };
+                    if same.len() > 1 && !conditions.commands.is_empty() {
+                        let from = rel_path(root, p);
+                        let lookup = |rel: &str| {
+                            let key = cond::path_key(rel);
+                            same.iter().position(|s| cond::path_key(&rel_path(root, &s.0)) == key).map(|i| i as u32)
+                        };
+                        if let Some(cmd) = conditions.commands.get(&from) {
+                            if let Some(i) = cmd.find(&from, &name, quoted, lookup) {
+                                out.push(same[i as usize].clone());
+                                continue;
+                            }
+                        } else {
+                            // A shared header can reach different generated lists
+                            // in different TUs. Its readers are known after scan.
+                            for cmd in &searches {
+                                if let Some(i) = cmd.find(&from, &name, quoted, lookup) {
+                                    out.push(same[i as usize].clone());
+                                }
+                            }
+                        }
+                    }
                     match beside.and_then(|b| same.iter().find(|s| s.0 == b)) {
                         Some(&b) => out.push(b.clone()),
                         None if same.len() == 1 => out.push(same[0].clone()),
@@ -160,7 +211,7 @@ pub(crate) fn scan_scope_with(root: &Path, scope: &scope::Scope, known: &(dyn Fn
 /// What a source includes, by name as written: the operands of its
 /// `#include` and `#include_next` lines, in quotes or angle brackets, as
 /// the lexer records them (`FileFacts::includes`).
-fn included(src: &[u8]) -> Vec<String> {
+fn included(src: &[u8]) -> IncludeNames {
     let mut out = Vec::new();
     for line in src.split(|&b| b == b'\n') {
         let Some(rest) = line.trim_ascii_start().strip_prefix(b"#") else { continue };
@@ -173,7 +224,7 @@ fn included(src: &[u8]) -> Vec<String> {
         };
         let Some(end) = rest[1..].iter().position(|&b| b == close) else { continue };
         if let Ok(name) = std::str::from_utf8(&rest[1..1 + end]) {
-            out.push(name.to_string());
+            out.push((name.to_string(), close == b'"'));
         }
     }
     out
@@ -194,6 +245,11 @@ pub fn prescan(files: &[PathBuf]) -> MacroSets {
 /// anything) which names the files `#define` themselves.
 pub fn conditions_of(root: &Path, files: &[PathBuf]) -> cond::Conditions {
     let mut conditions = cond::Conditions::load(root);
+    configure_sources(&mut conditions, files);
+    conditions
+}
+
+fn configure_sources(conditions: &mut cond::Conditions, files: &[PathBuf]) {
     if conditions.assumes() {
         let names: Vec<Vec<Vec<u8>>> = files
             .par_iter()
@@ -201,7 +257,6 @@ pub fn conditions_of(root: &Path, files: &[PathBuf]) -> cond::Conditions {
             .collect();
         conditions.set_in_source(names.into_iter().flatten().collect());
     }
-    conditions
 }
 
 /// What each step of the last prescan took, in milliseconds, in order: for
@@ -234,7 +289,7 @@ pub fn settle(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions)
 /// after an edit takes from (see `settle_changed`).
 pub fn settle_kept(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions, tree: &mut Option<units::Tree>) -> Vec<Vec<mask::Define>> {
     let mut defines = Vec::new();
-    settle_into(root, files, conditions, &mut defines, None, tree, &mut false);
+    settle_into(root, files, conditions, &mut defines, None, tree, &Default::default());
     defines
 }
 
@@ -248,12 +303,16 @@ pub fn settle_kept(root: &Path, files: &[PathBuf], conditions: &mut cond::Condit
 /// compilations that read those files are read again (`units::Tree::again`).
 /// Returns the files read again, and whether it was so.
 pub fn settle_changed(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions, defines: &mut Vec<Vec<mask::Define>>, changed: &[bool], tree: &mut Option<units::Tree>) -> (Vec<bool>, bool) {
-    let mut quick = false;
-    let read = settle_into(root, files, conditions, defines, Some(changed), tree, &mut quick);
-    (read, quick)
+    settle_into(root, files, conditions, defines, Some(changed), tree, &Default::default())
 }
 
-fn settle_into(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions, defines: &mut Vec<Vec<mask::Define>>, changed: Option<&[bool]>, kept: &mut Option<units::Tree>, quickly: &mut bool) -> Vec<bool> {
+type OpenBuffers = std::collections::HashMap<PathBuf, String>;
+
+fn source_text(path: &Path, buffers: &OpenBuffers) -> Vec<u8> {
+    buffers.get(path).map(|s| s.as_bytes().to_vec()).unwrap_or_else(|| std::fs::read(path).unwrap_or_default())
+}
+
+fn settle_into(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions, defines: &mut Vec<Vec<mask::Define>>, changed: Option<&[bool]>, kept: &mut Option<units::Tree>, buffers: &OpenBuffers) -> (Vec<bool>, bool) {
     PRESCAN_STEPS.lock().unwrap().clear();
     PRESCAN_SLOWEST.lock().unwrap().clear();
     let mut t = std::time::Instant::now();
@@ -268,7 +327,7 @@ fn settle_into(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions
             .enumerate()
             .filter(|(i, _)| again.is_none_or(|a| a[*i]))
             .map(|(i, (p, rel))| {
-                let src = std::fs::read(p).unwrap_or_default();
+                let src = source_text(p, buffers);
                 let t = std::time::Instant::now();
                 let d = mask::defines_of(&src, c, Some(rel));
                 ((i, d), (t.elapsed().as_secs_f64() * 1000.0, src.len(), rel))
@@ -290,14 +349,14 @@ fn settle_into(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions
         *kept = None;
         let read = read(conditions, defines, changed);
         step("defines", &mut t);
-        return read;
+        return (read, false);
     }
     // What each condition comes to compilation by compilation, first:
     // which definitions are compiled depends on it. Where only `#if`s
     // around code changed, worked out again from the compilations that
     // read them; else from every one.
     let quick = changed.zip(kept.as_mut()).and_then(|(changed, tree)| {
-        let scripts: Vec<(usize, mask::Script)> = (0..files.len()).filter(|&i| changed[i]).map(|i| (i, mask::script(&std::fs::read(&files[i]).unwrap_or_default()))).collect();
+        let scripts: Vec<(usize, mask::Script)> = (0..files.len()).filter(|&i| changed[i]).map(|i| (i, mask::script(&source_text(&files[i], buffers)))).collect();
         let scripts: Vec<(usize, &mask::Script)> = scripts.iter().map(|(i, s)| (*i, s)).collect();
         let (verdicts, readings) = was.as_ref().map_or_else(Default::default, |s| (s.verdicts().clone(), s.readings().clone()));
         match tree.again(&paths, &scripts, conditions, &verdicts)? {
@@ -306,7 +365,7 @@ fn settle_into(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions
             None => Some(Default::default()),
         }
     });
-    *quickly = quick.is_some();
+    let quickly = quick.is_some();
     if changed.is_some() && std::env::var_os("SI_COND_PROFILE").is_some() {
         eprintln!("units     worked out again {}", if quick.is_some() { "from the compilations that read the files changed" } else { "from every compilation" });
     }
@@ -317,7 +376,7 @@ fn settle_into(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions
                 .par_iter()
                 .zip(&paths)
                 .map(|(p, rel)| {
-                    let src = std::fs::read(p).unwrap_or_default();
+                    let src = source_text(p, buffers);
                     let t = std::time::Instant::now();
                     (mask::script(&src), (t.elapsed().as_secs_f64() * 1000.0, src.len(), rel))
                 })
@@ -338,7 +397,7 @@ fn settle_into(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions
     if std::env::var_os("SI_COND_PROFILE").is_some() {
         eprintln!("decided   {} conditions, by reading each compilation", verdicts.iter().map(Vec::len).sum::<usize>());
         for (file, told) in files.iter().zip(verdicts.iter()).filter(|x| !x.1.is_empty()) {
-            let src = std::fs::read(file).unwrap_or_default();
+            let src = source_text(file, buffers);
             for &(at, holds) in told {
                 let line = src[at as usize..].split(|&b| b == b'\n').next().unwrap_or_default();
                 eprintln!("told      {} {} {}", holds, rel_path(root, file), String::from_utf8_lossy(line).trim());
@@ -347,7 +406,7 @@ fn settle_into(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions
     }
     // From nothing but what each compilation's conditions come to; or,
     // where only some of those changed, from where it stood with them.
-    match was.as_ref().filter(|_| *quickly) {
+    match was.as_ref().filter(|_| quickly) {
         Some(was) => {
             let mut from = (**was).clone();
             from.set_verdicts(verdicts.clone());
@@ -376,9 +435,9 @@ fn settle_into(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions
     drop(was);
     let mut read = read(conditions, defines, again.as_deref());
     step("defines", &mut t);
-    let fresh = settle_from(files, &paths, conditions, defines, (&verdicts, &readings), &tested, &mut t);
+    let fresh = settle_from((files, buffers), &paths, conditions, defines, (&verdicts, &readings), &tested, &mut t);
     read.iter_mut().zip(fresh).for_each(|(r, f)| *r |= f);
-    read
+    (read, quickly)
 }
 
 /// From every file's `#define`s as they are, what the sources settle put
@@ -386,7 +445,7 @@ fn settle_into(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions
 /// again under it, until nothing changes (or four times). `tested`: the
 /// names each file's `#if`s test. Returns the files read again.
 fn settle_from<T: std::borrow::Borrow<[u8]> + Sync>(
-    files: &[PathBuf],
+    (files, buffers): (&[PathBuf], &OpenBuffers),
     paths: &[String],
     conditions: &mut cond::Conditions,
     defines: &mut [Vec<mask::Define>],
@@ -395,7 +454,7 @@ fn settle_from<T: std::borrow::Borrow<[u8]> + Sync>(
     t: &mut std::time::Instant,
 ) -> Vec<bool> {
     let mut fresh = vec![false; files.len()];
-    let read = |c: &cond::Conditions, i: usize| mask::defines_of(&std::fs::read(&files[i]).unwrap_or_default(), c, Some(&paths[i]));
+    let read = |c: &cond::Conditions, i: usize| mask::defines_of(&source_text(&files[i], buffers), c, Some(&paths[i]));
     // Read again: only the files `again` says, the others' as they were.
     let reread = |c: &cond::Conditions, defines: &mut [Vec<mask::Define>], again: &[bool]| {
         let fresh: Vec<(usize, Vec<mask::Define>)> = (0..files.len()).into_par_iter().filter(|&i| again[i]).map(|i| (i, read(c, i))).collect();
@@ -475,12 +534,16 @@ pub fn users_of<D: mask::Mentions>(defines: &[Vec<D>]) -> rustc_hash::FxHashMap<
 /// `defines`, every file's as they are now, rather than from nothing.
 /// Returns the files read again.
 pub fn settle_again(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions, defines: &mut [Vec<mask::Define>]) -> Vec<bool> {
+    settle_again_in(root, files, conditions, defines, &Default::default())
+}
+
+fn settle_again_in(root: &Path, files: &[PathBuf], conditions: &mut cond::Conditions, defines: &mut [Vec<mask::Define>], buffers: &OpenBuffers) -> Vec<bool> {
     let mut t = std::time::Instant::now();
     let Some(source) = conditions.source().cloned() else { return vec![false; files.len()] };
     let paths: Vec<String> = files.iter().map(|p| rel_path(root, p)).collect();
     // (The names a file's `#if`s test, as its `#define`s note them.)
     let tested: Vec<rustc_hash::FxHashSet<Vec<u8>>> = defines.par_iter().map(|d| d.iter().filter(|d| d.test).map(|d| d.name.clone()).collect()).collect();
-    settle_from(files, &paths, conditions, defines, (source.verdicts(), source.readings()), &tested, &mut t)
+    settle_from((files, buffers), &paths, conditions, defines, (source.verdicts(), source.readings()), &tested, &mut t)
 }
 
 /// How each compilation reads the headers compiled more than one way, as
@@ -643,6 +706,8 @@ pub fn use_mimalloc_for_parser() {
 #[derive(Clone, Copy, Debug)]
 pub struct Caller {
     pub caller: u32,
+    /// UTF-8 byte column of the call site, or NONE for an implicit edge.
+    pub column: u32,
     pub line: u32,
     pub ambiguous: bool,
     /// The macro used at `line`, or the member or variable called through,
@@ -679,7 +744,7 @@ pub fn callers_through_macros(g: &graph::Graph, sym: u32) -> Vec<Caller> {
     // call is still to be written by whoever uses the target, indirect)
     let mut work = vec![(sym, None, false, true, None)];
     while let Some((target, via, via_ambiguous, call_pending, slot)) = work.pop() {
-        for e in g.refs_to(target) {
+        for (e, column) in g.sites_to(target) {
             if e.kind() == refkind::BIND {
                 // `target` is stored in `e.other`.
                 if via.is_none() && seen.insert((e.other, true)) {
@@ -698,10 +763,16 @@ pub fn callers_through_macros(g: &graph::Graph, sym: u32) -> Vec<Caller> {
             if slot == Some(target) && !called {
                 continue;
             }
-            let ambiguous = via_ambiguous || e.ambiguous();
+            let exact = if slot == Some(target) && e.kind() == refkind::ICALL {
+                g.slot_target(e.other, target, e.line(), column)
+            } else { None };
+            if exact.is_some_and(|t| t != sym) {
+                continue;
+            }
+            let ambiguous = (via_ambiguous && exact.is_none()) || e.ambiguous();
             let pending = call_pending && !called;
             if !pending {
-                out.push(Caller { caller: e.other, line: e.line(), ambiguous, via, slot, pointer: e.kind() == refkind::PCALL });
+                out.push(Caller { column, caller: e.other, line: e.line(), ambiguous, via, slot, pointer: e.kind() == refkind::PCALL });
             }
             if from_macro && seen.insert((e.other, pending)) {
                 work.push((e.other, Some(e.other), ambiguous, pending, slot));
@@ -716,7 +787,8 @@ pub fn callers_through_macros(g: &graph::Graph, sym: u32) -> Vec<Caller> {
 /// only in part (see [`callers_through_macros`]).
 pub fn users(g: &graph::Graph, sym: u32) -> Vec<Caller> {
     use model::refkind;
-    let of = |e: &model::EdgeHalf| Caller {
+    let of = |(e, column): (&model::EdgeHalf, u32)| Caller {
+        column,
         caller: e.other,
         line: e.line(),
         ambiguous: e.ambiguous(),
@@ -724,13 +796,13 @@ pub fn users(g: &graph::Graph, sym: u32) -> Vec<Caller> {
         slot: None,
         pointer: e.kind() == refkind::PCALL,
     };
-    g.refs_to(sym).iter().filter(|e| e.kind() != refkind::BIND).map(of).collect()
+    g.sites_to(sym).filter(|(e, _)| e.kind() != refkind::BIND).map(of).collect()
 }
 
 /// The functions stored in the member or variable `slot`: what a call
 /// through it may reach.
 pub fn stored_in(g: &graph::Graph, slot: u32) -> Vec<Caller> {
-    let of = |e: &model::EdgeHalf| Caller { caller: e.other, line: 0, ambiguous: e.ambiguous(), via: None, slot: None, pointer: false };
+    let of = |e: &model::EdgeHalf| Caller { column: model::NONE, caller: e.other, line: 0, ambiguous: e.ambiguous(), via: None, slot: None, pointer: false };
     g.refs_from(slot).iter().filter(|e| e.kind() == model::refkind::BIND).map(of).collect()
 }
 
@@ -739,16 +811,22 @@ pub fn stored_in(g: &graph::Graph, slot: u32) -> Vec<Caller> {
 pub fn callees_through_slots(g: &graph::Graph, sym: u32) -> Vec<Caller> {
     use model::refkind;
     let mut out = Vec::new();
-    for e in g.refs_from(sym).iter().filter(|e| matches!(e.kind(), refkind::CALL | refkind::ICALL | refkind::PCALL)) {
+    for (e, column) in g.sites_from(sym).filter(|(e, _)| matches!(e.kind(), refkind::CALL | refkind::ICALL | refkind::PCALL)) {
+        if e.kind() == refkind::ICALL {
+            if let Some(callee) = g.slot_target(sym, e.other, e.line(), column) {
+                out.push(Caller { column, caller: callee, line: e.line(), ambiguous: e.ambiguous(), via: Some(e.other), slot: Some(e.other), pointer: false });
+                continue;
+            }
+        }
         let stored: Vec<_> = g.refs_from(e.other).iter().filter(|b| b.kind() == refkind::BIND).collect();
         if e.kind() != refkind::ICALL {
             let pointer = e.kind() == refkind::PCALL;
-            out.push(Caller { caller: e.other, line: e.line(), ambiguous: e.ambiguous(), via: None, slot: None, pointer });
+            out.push(Caller { column, caller: e.other, line: e.line(), ambiguous: e.ambiguous(), via: None, slot: None, pointer });
         }
         let multiple = stored.len() > 1;
         for b in stored {
             let ambiguous = multiple || e.ambiguous() || b.ambiguous();
-            out.push(Caller { caller: b.other, line: e.line(), ambiguous, via: Some(e.other), slot: Some(e.other), pointer: false });
+            out.push(Caller { column, caller: b.other, line: e.line(), ambiguous, via: Some(e.other), slot: Some(e.other), pointer: false });
         }
     }
     out

@@ -57,6 +57,8 @@ pub mod flag {
     /// A C++ member declared `static`: called by its class's name, from
     /// anywhere, not only on an object of it.
     pub const CLASS_STATIC: u8 = 64;
+    /// A C++ mutable field is writable even on a const object.
+    pub const MUTABLE: u8 = 128;
 }
 
 pub mod refkind {
@@ -137,6 +139,9 @@ pub struct Site {
 /// decided at link time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Bind {
+    /// File-local name of a directly initialized immutable static object.
+    /// NONE for arrays, mutable objects, macro rows and arbitrary stores.
+    pub object: u32,
     /// The member or variable name; or, when `index` is not `NONE`, the name
     /// of the struct type whose `index`-th member is meant (an initializer
     /// without designators).
@@ -220,6 +225,8 @@ pub mod root {
 /// A definition found in one file. `name` indexes the file-local name table.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Def {
+    /// Byte offset of the identifier, or NONE for a synthetic declaration.
+    pub offset: u32,
     pub name: u32,
     pub line: u32,
     pub end_line: u32,
@@ -231,6 +238,8 @@ pub struct Def {
 /// in the same file (0 = the file itself).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Ref {
+    /// Zero-based byte column of the identifier, or NONE for an inferred edge.
+    pub column: u32,
     pub name: u32,
     pub line: u32,
     pub scope: u32,
@@ -299,8 +308,8 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
 
 /// A file's references, packed: per reference, LEB128 varints of its name,
 /// of its line and its scope as zigzagged steps from the reference before,
-/// and its kind. They are only ever read in order, and most are a name
-/// below 16384 a few lines from the last: about 5 bytes rather than 16.
+/// of its byte column plus one, and its kind. They are only ever read in order, and most are a name
+/// below 16384 a few lines from the last: about 6 bytes rather than 20.
 /// Serialized as the `Vec<Ref>` it stands for.
 #[derive(Clone, Debug, Default)]
 pub struct Refs {
@@ -344,6 +353,7 @@ impl Refs {
         put_varint(&mut self.bytes, r.name);
         put_varint(&mut self.bytes, zigzag(self.last.0, r.line));
         put_varint(&mut self.bytes, zigzag(self.last.1, r.scope));
+        put_varint(&mut self.bytes, r.column.wrapping_add(1));
         self.bytes.push(r.kind);
         self.last = (r.line, r.scope);
         self.len += 1;
@@ -399,11 +409,12 @@ impl Iterator for RefIter<'_> {
         let name = get_varint(self.bytes, &mut self.pos);
         let line = unzigzag(self.last.0, get_varint(self.bytes, &mut self.pos));
         let scope = unzigzag(self.last.1, get_varint(self.bytes, &mut self.pos));
+        let column = get_varint(self.bytes, &mut self.pos).wrapping_sub(1);
         let kind = self.bytes[self.pos];
         self.pos += 1;
         self.last = (line, scope);
         self.left -= 1;
-        Some(Ref { name, line, scope, kind })
+        Some(Ref { column, name, line, scope, kind })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -467,6 +478,7 @@ pub struct FileFacts {
     /// For each of them, whether it is under an `#if` (other than the
     /// file's include guard): the file may not be read at all.
     pub include_conditional: Vec<bool>,
+    pub include_quoted: Vec<bool>,
     /// The lines the conditions in force switch off (first, last; from 1):
     /// not compiled, so not indexed, and nothing is to be found from them.
     pub inactive: Vec<(u32, u32)>,
@@ -513,6 +525,9 @@ pub struct FileFacts {
 /// that a C file pays one pointer for it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Cxx {
+    /// An edit to a template, deduced return or constexpr body can
+    /// change how other translation units use this file.
+    pub(crate) dependent_body: bool,
     /// The class (or namespace) a definition is in, as (definition, the
     /// scope as written, its own name): `DBImpl::Get` defined inside
     /// `namespace leveldb` has the scope `leveldb::DBImpl`, and `DBImpl`.
@@ -558,12 +573,18 @@ pub struct Cxx {
     /// Of a function, how many arguments it takes: (definition, fewest,
     /// most), `u8::MAX` for any number.
     pub arity: Vec<(u32, u8, u8)>,
+    /// Canonical C++ parameter list and method qualifiers, by definition.
+    pub signatures: Vec<(u32, u32)>,
     /// Of a call or an object made with arguments in parentheses, how
     /// many: (reference, count).
     pub args: Vec<(u32, u8)>,
     /// Of a function's parameters that are objects of a class or references
     /// to one: (definition, position, the class's name).
     pub params: Vec<(u32, u32, u32)>,
+    /// Scalar parameter and argument types, indexed by (definition or
+    /// reference, ordinal). Unknown types are absent, never wildcards.
+    pub(crate) builtin_params: Vec<(u32, u8, crate::overload::Type)>,
+    pub(crate) builtin_args: Vec<(u32, u8, crate::overload::Type)>,
     /// The objects made as copies of an object of their class (`return s;`
     /// of a function returning a `Status`): by its copy or move constructor,
     /// if it has one written.
@@ -596,6 +617,7 @@ pub struct Forward {
 }
 
 static NO_CXX: Cxx = Cxx {
+    dependent_body: false,
     owners: Vec::new(),
     bases: Vec::new(),
     ref_quals: Vec::new(),
@@ -610,8 +632,11 @@ static NO_CXX: Cxx = Cxx {
     operators: Vec::new(),
     operator_params: Vec::new(),
     arity: Vec::new(),
+    signatures: Vec::new(),
     args: Vec::new(),
     params: Vec::new(),
+    builtin_params: Vec::new(),
+    builtin_args: Vec::new(),
     copies: Vec::new(),
     arg_types: Vec::new(),
     explicit: Vec::new(),
@@ -743,9 +768,30 @@ impl Local {
 }
 
 impl FileFacts {
+    /// The literal #include operands and whether each uses quotes.
+    pub fn include_operands(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.includes.iter().enumerate().map(|(k, &i)| {
+            (self.name(i as usize), self.include_quoted.get(k).copied().unwrap_or(true))
+        })
+    }
+
+    /// A directive skeleton strips canonical include guards. The set of
+    /// names relevant to assumeUndefined also contains those guard names.
+    pub fn same_defined_names(&self, src: &[u8]) -> bool {
+        if !src.contains(&b'#') { return self.defined_names.is_empty(); }
+        let mut names = crate::mask::defined_names(src);
+        names.sort_unstable();
+        names.dedup();
+        names.into_iter().eq(self.defined_names.iter().map(|&n| self.name(n as usize).as_bytes()))
+    }
+
+    pub fn source_hash(text: &[u8]) -> u64 {
+        xxhash_rust::xxh3::xxh3_64(text)
+    }
+
     /// Verify the complete source before deriving workspace edits from saved positions.
     pub fn matches_source(&self, text: &[u8]) -> bool {
-        self.hash == xxhash_rust::xxh3::xxh3_64(text)
+        self.hash == Self::source_hash(text)
     }
 
     /// Look up a reference in source order. A declaration can also be
@@ -867,6 +913,7 @@ impl FileFacts {
         self.refs.shrink();
         exact(&mut self.includes);
         exact(&mut self.include_conditional);
+        exact(&mut self.include_quoted);
         exact(&mut self.inactive);
         exact(&mut self.undecided);
         exact(&mut self.macros);
@@ -896,8 +943,11 @@ impl FileFacts {
             exact(&mut c.operators);
             exact(&mut c.operator_params);
             exact(&mut c.arity);
+            exact(&mut c.signatures);
             exact(&mut c.args);
             exact(&mut c.params);
+            exact(&mut c.builtin_params);
+            exact(&mut c.builtin_args);
             exact(&mut c.copies);
             exact(&mut c.arg_types);
             exact(&mut c.explicit);
@@ -934,13 +984,14 @@ impl FileFacts {
             ("binds", of(&self.binds)),
             ("records", records + of(&self.aliases) + of(&self.field_types) + of(&self.typed) + self.cxx.as_ref().map_or(0, |c| {
                 std::mem::size_of::<Cxx>() + of(&c.owners) + of(&c.bases) + of(&c.ref_quals) + of(&c.namespaces) + of(&c.namespace_aliases) + of(&c.nested) + of(&c.elems)
-                    + of(&c.arity) + of(&c.args) + of(&c.params) + of(&c.copies) + of(&c.arg_types) + of(&c.explicit) + of(&c.forwards)
+                    + of(&c.arity) + of(&c.signatures) + of(&c.args) + of(&c.params) + of(&c.builtin_params) + of(&c.builtin_args)
+                    + of(&c.copies) + of(&c.arg_types) + of(&c.explicit) + of(&c.forwards)
             })),
             ("hints", of(&self.hints) + of(&self.hint_path) + of(&self.ref_hints)),
             ("calls through", of(&self.param_calls) + of(&self.arg_passes)),
             ("locals", of(&self.locals)),
             ("local uses", of(&self.local_uses)),
-            ("rest", self.path.capacity() + of(&self.includes) + of(&self.include_conditional) + of(&self.inactive) + of(&self.undecided) + std::mem::size_of::<FileFacts>()),
+            ("rest", self.path.capacity() + of(&self.includes) + of(&self.include_conditional) + of(&self.include_quoted) + of(&self.inactive) + of(&self.undecided) + std::mem::size_of::<FileFacts>()),
         ]
     }
 
@@ -952,6 +1003,8 @@ impl FileFacts {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Sym {
+    /// Byte offset of the identifier, or NONE for a synthetic declaration.
+    pub offset: u32,
     pub name: u32,
     pub file: u32,
     pub line: u32,
@@ -1024,10 +1077,10 @@ mod tests {
     #[test]
     fn refs_read_back_as_written_and_save_as_a_vec() {
         let refs = vec![
-            Ref { name: 0, line: 10, scope: 0, kind: refkind::CALL },
-            Ref { name: 70000, line: 3, scope: 5, kind: refkind::USE },
-            Ref { name: 1, line: u32::MAX, scope: NONE, kind: 0xff },
-            Ref { name: u32::MAX, line: 0, scope: 0, kind: 0 },
+            Ref { column: 0, name: 0, line: 10, scope: 0, kind: refkind::CALL },
+            Ref { column: 256, name: 70000, line: 3, scope: 5, kind: refkind::USE },
+            Ref { column: NONE, name: 1, line: u32::MAX, scope: NONE, kind: 0xff },
+            Ref { column: 123, name: u32::MAX, line: 0, scope: 0, kind: 0 },
         ];
         let packed: Refs = refs.iter().copied().collect();
         assert_eq!(packed.len(), refs.len());

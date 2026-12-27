@@ -1,5 +1,5 @@
 //! Native graph queries for the Source Onsight panes. Requests carry source coordinates
-//! or Norn's stable file/line/name tuple, never a graph ID across rebuilds.
+//! or Norn's persistent symbol identity, never a graph ID across rebuilds.
 use super::*;
 
 // Filter in the engine, before the extra row used to signal truncation.
@@ -107,7 +107,7 @@ impl Server {
         let mode = p["mode"].as_str().unwrap_or("");
         let limit = (p["limit"].as_u64().unwrap_or(300) as usize).clamp(1, LIMIT + 1);
         if mode == "references" {
-            if let Some(h) = self.local_at(p) {
+            if let Some(h) = self.local_hit(p, true) {
                 let id = self.item_symbol(&json!({"data":{"file":h.file,"line":h.function_line,"name":h.function}}));
                 if id.is_some_and(|i| excluded(self.g(), i, p)) { return json!([]); }
                 let owner = id.map(|i| self.entry(i));
@@ -136,12 +136,12 @@ impl Server {
                 let mut seen = std::collections::HashSet::new();
                 let mut refs = Vec::new();
                 for i in 0..g.refs_to(id).len() {
-                    let e = self.g().refs_to(id)[i];
+                    let (&e, column) = self.g().site_to(id, i);
                     let y = self.g().syms[e.other as usize];
                     if e.kind() == refkind::BIND || e.line() == 0 || hidden[y.file as usize]
-                        || excluded(self.g(), e.other, p) || !seen.insert((e.other, e.line(), e.kind())) { continue; }
+                        || excluded(self.g(), e.other, p) || !seen.insert((e.other, e.line(), column)) { continue; }
                     let file = self.g().file_path(y.file).to_owned();
-                    let site = self.location(&file, e.line(), &name);
+                    let site = self.site_location(&file, e.line(), column, &name);
                     let text = self.line_text(&file, e.line());
                     if p["membersOnly"] == true && !member_site(&text, &site) { continue; }
                     let owner = (y.kind != kind::FILE).then(|| self.entry(e.other));

@@ -213,7 +213,7 @@ enum Step {
     /// `id`: the name's number in [`World::ids`].
     Define { id: u32, name: Box<[u8]>, value: Box<[u8]> },
     Undef { id: u32, name: Box<[u8]> },
-    Include { files: Box<[u32]> },
+    Include { files: Box<[u32]>, operand: Option<Box<(String, bool)>> },
     /// An include, in quotes, of nothing in the tree.
     Unseen,
 }
@@ -238,6 +238,7 @@ struct Why {
 }
 
 struct World<'a> {
+    by_path: &'a crate::cond::IncludePaths<'a>,
     steps: Vec<Vec<Step>>,
     paths: &'a [String],
     /// The steps `SI_COND_WHY` asks about, per file, and what was found.
@@ -382,7 +383,7 @@ impl<'a> Unit<'a> {
             local: Local::default(),
             // A header nothing here includes is included by
             // something out of sight, after who knows what.
-            unseen: crate::is_header(&w.paths[root as usize]),
+            unseen: crate::indexed_header(&w.paths[root as usize]),
             read: FxHashMap::default(),
             outright: first.then(FxHashSet::default),
             reading: FxHashMap::default(),
@@ -400,6 +401,17 @@ impl<'a> Unit<'a> {
             files: Some(FxHashMap::default()),
             unknown_why: FxHashMap::default(),
         };
+        if let Some(command) = w.plain.commands.get(&w.paths[root as usize]) {
+            command.seed(w.plain, &mut unit.local);
+            for path in command.forced() {
+                if let Some(&i) = w.by_path.get(path.as_str()) {
+                    if i != root {
+                        unit.read.insert(i, true);
+                        unit.read(i, false, 0);
+                    }
+                }
+            }
+        }
         for &f in read_first.iter().filter(|&&f| f != root) {
             unit.read.insert(f, true);
             unit.read(f, false, 0);
@@ -426,6 +438,11 @@ impl Unit<'_> {
     /// An `#if` expression, as worked out before where the names it
     /// depends on are as they were then.
     fn worked_out(&self, slot: u32, expr: &[u8]) -> Tri {
+        // Command-line macros are not numbered source steps. A memoized
+        // answer for a different command may therefore have identical states.
+        if self.w.plain.commands.get(&self.w.paths[self.root as usize]).is_some() {
+            return self.conditions().eval_in(&self.local, None, expr);
+        }
         let found = KEPT.with(|k| {
             let mut k = k.borrow_mut();
             // (A thread may have worked for another reading before.)
@@ -708,7 +725,15 @@ impl Unit<'_> {
                 // it were not: what else could it be read as.)
                 Step::Unseen if live == Tri::True => self.unseen = true,
                 Step::Unseen => {}
-                Step::Include { files } => {
+                Step::Include { files, operand } => {
+                    // The include path belongs to the root command even when the
+                    // current file is a shared header. Never cache its choice on
+                    // the header itself.
+                    let selected = operand.as_deref().and_then(|(name,quoted)| {
+                        let cmd = w.plain.commands.get(&w.paths[self.root as usize])?;
+                        cmd.find(&w.paths[file as usize], name, *quoted, |p| w.by_path.get(p).copied())
+                    });
+                    let files = selected.as_slice().first().map_or(&files[..], std::slice::from_ref);
                     if let Some(p) = &mut self.prof {
                         p[4] += files.len() as u64;
                     }
@@ -826,17 +851,17 @@ fn tri(b: u8) -> Tri {
 /// ones of that name nearest to it.
 struct Resolve<'a> {
     paths: &'a [String],
-    by_path: FxHashMap<&'a str, u32>,
-    by_base: FxHashMap<&'a str, Vec<u32>>,
+    by_path: crate::cond::IncludePaths<'a>,
+    by_base: FxHashMap<std::borrow::Cow<'a, str>, Vec<u32>>,
     not_built: &'a [String],
 }
 
 impl<'a> Resolve<'a> {
     fn new(paths: &'a [String], not_built: &'a [String]) -> Resolve<'a> {
-        let by_path = paths.iter().enumerate().map(|(i, p)| (p.as_str(), i as u32)).collect();
-        let mut by_base: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
+        let by_path = crate::cond::IncludePaths::new(paths.iter().map(String::as_str));
+        let mut by_base: FxHashMap<_, Vec<u32>> = FxHashMap::default();
         for (i, p) in paths.iter().enumerate() {
-            by_base.entry(p.rsplit('/').next().unwrap_or(p)).or_default().push(i as u32);
+            by_base.entry(crate::cond::path_key(p.rsplit('/').next().unwrap_or(p))).or_default().push(i as u32);
         }
         Resolve { paths, by_path, by_base, not_built }
     }
@@ -849,10 +874,11 @@ impl<'a> Resolve<'a> {
             return vec![id];
         }
         let tail = join("", &name);
+        let tail = crate::cond::path_key(&tail);
         let named = self.by_base.get(tail.rsplit('/').next().unwrap_or(&tail)).map_or(&[][..], |v| &v[..]);
         let fits = |id: &&u32| {
-            let p = paths[**id as usize].as_str();
-            p == tail || p.ends_with(&tail) && p.as_bytes()[p.len() - tail.len() - 1] == b'/'
+            let p = crate::cond::path_key(&paths[**id as usize]);
+            p == tail || p.ends_with(tail.as_ref()) && p.as_bytes()[p.len() - tail.len() - 1] == b'/'
         };
         let near = |id: u32| dir.split('/').zip(dir_of(&paths[id as usize]).split('/')).take_while(|(a, b)| a == b).count();
         let mut fitting: Vec<u32> = named.iter().filter(fits).copied().collect();
@@ -888,12 +914,22 @@ fn steps_of(script: &Script, path: &str, resolve: &Resolve, asked: &(dyn Fn(&[u8
             Op::Define { .. } | Op::Undef { .. } => continue,
             // (`<assert.h>` is the C library's, not a header of
             // that name somewhere in the tree.)
-            Op::Include { name, quoted: false } if standard_header(name) => continue,
-            Op::Include { name, quoted } => match resolve.files(path, name) {
-                files if !files.is_empty() => Step::Include { files: files.into() },
-                _ if *quoted => Step::Unseen,
-                _ => continue,
-            },
+            Op::Include { name, quoted } => {
+                let operand = (!conditions.commands.is_empty())
+                    .then(|| Box::new((String::from_utf8_lossy(name).into_owned(), *quoted)));
+                let direct = operand.as_deref().and_then(|(name,quoted)| conditions.commands.get(path)?
+                    .find(path, name, *quoted, |p| resolve.by_path.get(p).copied()));
+                let files = match direct {
+                    Some(id) => vec![id],
+                    None if !quoted && standard_header(name) => continue,
+                    None => resolve.files(path, name),
+                };
+                if !files.is_empty() {
+                    Step::Include { files: files.into(), operand }
+                } else if *quoted {
+                    Step::Unseen
+                } else { continue; }
+            }
         });
     }
     Some(out)
@@ -904,7 +940,7 @@ fn steps_of(script: &Script, path: &str, resolve: &Resolve, asked: &(dyn Fn(&[u8
 /// it), when that is not all of them.
 fn narrow(steps: &mut [Step], from_elsewhere: &[u32], dir: &[u32]) {
     for step in steps {
-        if let Step::Include { files } = step {
+        if let Step::Include { files, .. } = step {
             if files.len() > 1 {
                 let most = files.iter().map(|&f| from_elsewhere[dir[f as usize] as usize]).max().unwrap_or(0);
                 let near: Box<[u32]> = files.iter().copied().filter(|&f| from_elsewhere[dir[f as usize] as usize] == most).collect();
@@ -1021,7 +1057,7 @@ fn same_step(a: &Step, b: &Step) -> bool {
         (Step::Else, Step::Else) | (Step::Endif, Step::Endif) | (Step::Unseen, Step::Unseen) => true,
         (Step::Define { id: i, name: n, value: v }, Step::Define { id: j, name: m, value: w }) => i == j && n == m && v == w,
         (Step::Undef { id: i, name: n }, Step::Undef { id: j, name: m }) => i == j && n == m,
-        (Step::Include { files: a }, Step::Include { files: b }) => a == b,
+        (Step::Include { files: a, operand: x }, Step::Include { files: b, operand: y }) => a == b && x == y,
         _ => false,
     }
 }
@@ -1143,7 +1179,7 @@ impl Tree {
         let mut up: Vec<Vec<u32>> = vec![Vec::new(); n];
         for (g, steps) in self.steps.iter().enumerate() {
             for step in steps {
-                if let Step::Include { files } = step {
+                if let Step::Include { files, .. } = step {
                     files.iter().for_each(|&t| up[t as usize].push(g as u32));
                 }
             }
@@ -1161,6 +1197,7 @@ impl Tree {
         }
         let changed: Vec<usize> = fresh.iter().map(|(f, _)| *f).collect();
         let mut w = World {
+        by_path: &resolve.by_path,
             paths,
             why: FxHashMap::default(),
             why_found: Default::default(),
@@ -1314,8 +1351,15 @@ pub fn read_tree_kept(paths: &[String], scripts: &[Script], conditions: &Conditi
     let asks = |name: &[u8]| asked.contains(name);
     let mut steps: Vec<Vec<Step>> = scripts.par_iter().zip(paths).map(|(script, path)| steps_of(script, path, &resolve, &asks, &ids, conditions).expect("every name numbered")).collect();
     for step in steps.iter().flatten() {
-        if let Step::Include { files } = step {
+        if let Step::Include { files, .. } = step {
             files.iter().for_each(|&f| included[f as usize] = true);
+        }
+    }
+    for path in paths {
+        if let Some(command) = conditions.commands.get(path) {
+            for forced in command.forced() {
+                if let Some(&f) = resolve.by_path.get(forced.as_str()) { included[f as usize] = true; }
+            }
         }
     }
     // The directories of the files, numbered.
@@ -1328,7 +1372,7 @@ pub fn read_tree_kept(paths: &[String], scripts: &[Script], conditions: &Conditi
     // it), when that is not all of them.
     let mut from_elsewhere = vec![0u32; n];
     for (f, step) in steps.iter().enumerate().flat_map(|(f, s)| s.iter().map(move |s| (f, s))) {
-        if let Step::Include { files } = step {
+        if let Step::Include { files, .. } = step {
             if let [one] = files[..] {
                 if dir[one as usize] != dir[f] {
                     from_elsewhere[dir[one as usize] as usize] += 1;
@@ -1345,12 +1389,12 @@ pub fn read_tree_kept(paths: &[String], scripts: &[Script], conditions: &Conditi
     // program the configuration leaves out is read as it would be.)
     let folders: Vec<String> = conditions.not_built().iter().filter(|f| f.ends_with('/')).cloned().collect();
     let roots: Vec<u32> = (0..n as u32)
-        .filter(|&i| !crate::is_header(&paths[i as usize]) || !included[i as usize])
+        .filter(|&i| !crate::indexed_header(&paths[i as usize]) || !included[i as usize])
         .filter(|&i| !crate::link::outside(&paths[i as usize], &folders))
         .collect();
     // What every compilation reads before its own file (the build's
     // `-include`).
-    let read_first: Vec<u32> = conditions.include_first().iter().filter_map(|f| paths.iter().position(|p| p == f)).map(|i| i as u32).collect();
+    let read_first: Vec<u32> = conditions.include_first().iter().filter_map(|f| resolve.by_path.get(f).copied()).collect();
     let sizes: Vec<usize> = steps.iter().map(Vec::len).collect();
     let seen = || sizes.iter().map(|&n| (0..n).map(|_| AtomicU8::new(0)).collect()).collect();
     let mut slots = 0;
@@ -1409,6 +1453,7 @@ pub fn read_tree_kept(paths: &[String], scripts: &[Script], conditions: &Conditi
         eprintln!("includes  {unseen} quoted include lines name nothing here: {}", top.iter().take(12).map(|t| format!("{} {}", t.0, t.1)).collect::<Vec<_>>().join(", "));
     }
     let mut w = World {
+        by_path: &resolve.by_path,
         paths,
         why_lines: {
             steps
@@ -1477,7 +1522,7 @@ pub fn read_tree_kept(paths: &[String], scripts: &[Script], conditions: &Conditi
                         let mut ways = ways.lock().unwrap();
                         let read = read.into_iter().map(|(f, t)| (f, ways.number(f, t))).collect();
                         drop(ways);
-                        read_as.lock().unwrap().push((root, read, files.into_iter().collect(), unit.under, unit.unseen && !crate::is_header(&paths[root as usize])));
+                        read_as.lock().unwrap().push((root, read, files.into_iter().collect(), unit.under, unit.unseen && !crate::indexed_header(&paths[root as usize])));
                     }
                 }
                 all
@@ -1496,7 +1541,7 @@ pub fn read_tree_kept(paths: &[String], scripts: &[Script], conditions: &Conditi
     let mut guards: Vec<Vec<u8>> = scripts
         .iter()
         .zip(paths)
-        .filter(|(_, p)| crate::is_header(p))
+        .filter(|(_, p)| crate::indexed_header(p))
         .filter_map(|(s, _)| crate::mask::guard_name(&s.ops))
         .filter(|g| !conditions.settles(g))
         .collect();
@@ -1672,7 +1717,7 @@ pub fn read_tree_kept(paths: &[String], scripts: &[Script], conditions: &Conditi
     while let Some(f) = left.pop() {
         if !std::mem::replace(&mut unread[f as usize], true) {
             for step in &w.steps[f as usize] {
-                if let Step::Include { files } = step {
+                if let Step::Include { files, .. } = step {
                     left.extend(files.iter().copied().filter(|&t| !unread[t as usize]));
                 }
             }
@@ -1732,7 +1777,7 @@ pub fn read_tree_kept(paths: &[String], scripts: &[Script], conditions: &Conditi
         for root in &why.open_in {
             let Some(f) = paths.iter().position(|p| p == root) else { continue };
             for step in &w.steps[f] {
-                if let Step::Include { files } = step {
+                if let Step::Include { files, .. } = step {
                     if files.len() > 1 && said.insert((f, files.clone())) {
                         eprintln!("why       {root} includes one of {}:", files.len());
                         for &c in files.iter() {
@@ -1782,7 +1827,7 @@ pub fn read_tree_kept(paths: &[String], scripts: &[Script], conditions: &Conditi
     }
     if !readings.units.is_empty() {
         readings.paths = paths.to_vec();
-        readings.orphans = (0..n as u32).filter(|&f| crate::is_header(&paths[f as usize]) && !included[f as usize]).collect();
+        readings.orphans = (0..n as u32).filter(|&f| crate::indexed_header(&paths[f as usize]) && !included[f as usize]).collect();
     }
     // (A way that does not fit the lines is no reading: see `Readings::compiled`.)
     for (f, ways) in readings.ways.iter_mut().enumerate() {

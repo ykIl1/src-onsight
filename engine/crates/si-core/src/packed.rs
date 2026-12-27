@@ -7,7 +7,7 @@ use crate::model::EdgeHalf;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-const MAGIC: &[u8; 8] = b"SIPACK01";
+const MAGIC: &[u8; 8] = b"SIPACK02";
 
 #[derive(Default)]
 pub struct PackedAdj {
@@ -97,6 +97,8 @@ impl PackedGraph {
             by_name_off: g.by_name_off.clone(),
             by_name: g.by_name.clone(),
             owner: g.owner.clone(),
+            signatures: g.signatures.clone(),
+            slot_targets: g.slot_targets.clone(),
             ..Default::default()
         };
         PackedGraph { base, out, inc }

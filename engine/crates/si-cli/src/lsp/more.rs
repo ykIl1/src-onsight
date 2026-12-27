@@ -178,6 +178,25 @@ pub(super) fn parameter_names(written: &str, name: &str) -> Option<Vec<String>> 
     Some(names)
 }
 
+/// A real source token, never a whole line or a synthetic graph edge.
+enum Spelling {
+    Definition(u32),
+    Use(u32, u32),
+}
+
+fn valid_name(new: &str) -> bool {
+    !new.is_empty() && new.bytes().all(is_ident) && !new.as_bytes()[0].is_ascii_digit()
+        && !super::C_KEYWORDS.contains(&new)
+        && !matches!(new, "alignas" | "alignof" | "and" | "and_eq" | "asm" | "bitand" | "bitor" | "catch"
+            | "char8_t" | "char16_t" | "char32_t" | "class" | "compl" | "concept" | "consteval" | "constexpr"
+            | "constinit" | "const_cast" | "co_await" | "co_return" | "co_yield" | "decltype" | "delete"
+            | "dynamic_cast" | "explicit" | "export" | "friend" | "mutable" | "namespace" | "new" | "noexcept"
+            | "not" | "not_eq" | "nullptr" | "operator" | "or" | "or_eq" | "private" | "protected" | "public"
+            | "reinterpret_cast" | "requires" | "static_assert" | "static_cast" | "template" | "this" | "thread_local"
+            | "throw" | "try" | "typeid" | "typename" | "using" | "virtual" | "wchar_t" | "xor" | "xor_eq"
+            | "_Complex" | "_Imaginary" | "_BitInt" | "typeof" | "typeof_unqual")
+}
+
 impl Server {
     /// The text of a file under the root: as open in the editor, else as saved.
     pub(super) fn text_of(&self, file: &str) -> Text {
@@ -286,11 +305,11 @@ impl Server {
         let Some(file) = self.file_of(params) else { return json!({ "data": [] }) };
         let t = self.text_of(&file);
         let b = t.s.as_bytes();
-        // What the file's facts say: lines off, its definitions by line,
+        // What the file's facts say: lines off, its definitions by byte,
         // Local tokens are classified only at their bound positions.
         let mut off = vec![false; t.lines() + 2];
         let hidden = self.hidden();
-        let mut here: HashMap<(u32, &str), (u8, u8)> = HashMap::new();
+        let mut here: HashMap<(usize, &str), (u8, u8)> = HashMap::new();
         let mut locals: HashMap<(u32, u32), (bool, bool)> = HashMap::new();
         if let Some(f) = self.session.facts_of(&file) {
             for &(a, e) in &f.inactive {
@@ -303,11 +322,7 @@ impl Server {
                     continue;
                 }
                 let name = f.name(d.name as usize);
-                here.entry((d.line, name)).or_insert((d.kind, d.flags));
-                if d.kind == kind::FUNCTION {
-                    // (GNU style: the name on the line after the type's.)
-                    here.entry((d.line + 1, name)).or_insert((d.kind, d.flags));
-                }
+                here.entry((d.offset as usize, name)).or_insert((d.kind, d.flags));
             }
             for l in &f.locals {
                 locals.insert((l.line,l.column), (l.param,true));
@@ -399,7 +414,7 @@ impl Server {
                     continue;
                 }
                 // Declared here.
-                if let Some(&(k, flags)) = here.get(&(l as u32 + 1, name)) {
+                if let Some(&(k, flags)) = here.get(&(at, name)) {
                     if let Some(ty) = token_type(k) {
                         let m = M_DECLARATION | if flags & flag::STATIC != 0 && matches!(k, kind::FUNCTION | kind::GLOBAL) { M_STATIC } else { 0 };
                         emit(at, name.len(), ty, m);
@@ -463,50 +478,21 @@ impl Server {
         json!({ "data": data })
     }
 
-    /// The symbols a rename of a name changes with it: those of the name and
-    /// kind that are the same thing (all of a macro's definitions; of a
-    /// function or variable, the ones not static, or of the same file).
+    /// Declarations and definitions of a single entity share its scope,
+    /// linkage and signature. An overload set is not a rename group.
     pub(super) fn same_thing(&self, targets: &[u32]) -> Vec<u32> {
         let g = self.g();
-        let mut out: Vec<u32> = targets.to_vec();
+        let mut out = Vec::new();
         for &t in targets {
-            let y = &g.syms[t as usize];
-            if y.kind == kind::FIELD {
-                continue;
-            }
-            for &s in g.find(g.sym_name(t)) {
-                let z = &g.syms[s as usize];
-                let linked = match z.kind {
-                    kind::FUNCTION | kind::GLOBAL => (y.flags & flag::STATIC == 0 && z.flags & flag::STATIC == 0) || z.file == y.file,
-                    _ => true,
-                };
-                if z.kind == y.kind && linked {
-                    out.push(s);
-                }
-            }
+            out.extend(g.find(g.sym_name(t)).iter().copied().filter(|&s| g.same_symbol(t, s)));
         }
         out.sort_unstable();
         out.dedup();
         out
     }
 
-    /// `textDocument/prepareRename`: the name under the cursor, if it is
-    /// one the index knows.
     pub(super) fn prepare_rename(&mut self, params: &Value) -> Value {
-        let Some((file, line, name)) = self.at(params) else { return Value::Null };
-        if self.local_at(params).is_none() && self.targets(params).is_empty() {
-            return Value::Null;
-        }
-        let t = self.text_of(&file);
-        let col = params["position"]["character"].as_u64().unwrap_or(0) as usize;
-        let found = t.spellings(line as usize - 1, &name).into_iter().find(|&i| {
-            let (_, c) = t.pos(i);
-            c <= col && col <= c + name.encode_utf16().count()
-        });
-        match found {
-            Some(i) => json!({ "range": t.range(i, i + name.len()), "placeholder": name }),
-            None => Value::Null,
-        }
+        self.rename_plan(params, None).unwrap_or(Value::Null)
     }
 
     // The graph describes the last saved bytes. Never apply edits derived
@@ -525,71 +511,213 @@ impl Server {
         self.file_of(params).and_then(|f| self.indexed_text(&f)).is_some()
     }
 
-    /// Only edit active, indexed references. Inactive branches have no
-    /// binding information and can contain unrelated declarations.
     pub(super) fn rename(&mut self, params: &Value) -> Value {
-        let new = params["newName"].as_str().unwrap_or("").to_string();
-        if new.is_empty() || !new.bytes().all(is_ident) || new.as_bytes()[0].is_ascii_digit() || super::C_KEYWORDS.contains(&new.as_str()) {
-            return Value::Null;
+        let Some(new) = params["newName"].as_str().filter(|n| valid_name(n)) else { return Value::Null };
+        self.rename_plan(params, Some(new)).unwrap_or(Value::Null)
+    }
+
+    /// The reverse index cannot list an unresolved use. Check the original
+    /// per-file facts, including other open documents that may still be
+    /// waiting for their buffer notification. Unknown candidates must not
+    /// turn a refactor into a partial edit.
+    fn rename_complete(&self, name: &str, target: u32) -> bool {
+        use si_core::model::NONE;
+        let g = self.g();
+        let key = si_core::names::id(name);
+        let symbol = g.syms[target as usize];
+        let scope = matches!(symbol.kind, kind::CLASS | kind::STRUCT | kind::UNION | kind::ENUM | kind::TYPEDEF);
+        // Reopened namespaces, constructors and destructors are not
+        // independent editable entities. Their names also spell a scope.
+        if symbol.kind == kind::NAMESPACE || (scope && g.find(name).len() != 1)
+            || (symbol.kind == kind::FUNCTION && g.owner_of(target)
+                .is_some_and(|owner| g.name(owner).rsplit("::").next() == Some(name))) {
+            return false;
         }
-        let Some((_, _, name)) = self.at(params) else { return Value::Null };
-        let mut lines: HashMap<String, Vec<u32>> = HashMap::new();
-        if let Some(h) = self.local_at(params) {
-            // Only rewrite the identifier tokens attached to this declaration.
-            let edits: Vec<_> = std::iter::once((h.line,h.column)).chain(h.uses.iter().copied()).map(|(l,c)|
-                json!({"range": self.exact_location(&h.file,l,c,&h.name)["range"], "newText":new})).collect();
-            let uri = path_to_uri(&self.root.join(&h.file));
-            return json!({"changes":{ (uri): edits }});
-        } else {
-            let targets = self.targets(params);
-            if targets.is_empty() {
-                return Value::Null;
+        for (path, source) in &self.open {
+            let Some(rel) = self.relative(path) else { continue };
+            let f = self.session.facts_of(&rel);
+            if (source.text.contains(name) || f.is_some_and(|f| f.shared_names().any(|n| n == key))) &&
+                (!f.is_some_and(|f| f.matches_source(source.text.as_bytes()))
+                 || !std::fs::read(path).is_ok_and(|bytes| bytes == source.text.as_bytes())) {
+                return false;
             }
-            let all = self.same_thing(&targets);
-            let g = self.g();
-            if targets.iter().any(|&id| g.sym_name(id) != name) ||
-                g.find(&name).iter().any(|id| !all.contains(id)) {
-                // A line-level edge cannot tell two same-named members apart.
-                return Value::Null;
+        }
+        let mut known = HashMap::new();
+        let mut written = std::collections::HashSet::new();
+        let mut indirect = false;
+        for &id in g.find(name) {
+            let selected = g.same_symbol(id, target);
+            let s = g.syms[id as usize];
+            // A static data member can be represented by a field in the
+            // class and a qualified global at its out-of-line definition.
+            // They are not yet one editable graph entity.
+            let (field, global) = match (symbol.kind, s.kind) {
+                (kind::FIELD, kind::GLOBAL) => (target, id),
+                (kind::GLOBAL, kind::FIELD) => (id, target),
+                _ => (NONE, NONE),
+            };
+            if field != NONE && g.owner_of(global).is_some_and(|owner|
+                g.field_record(field).is_some_and(|record| g.name(owner).rsplit("::").next() == Some(g.name(record)))) {
+                return false;
             }
-            for &s in &all {
-                let y = &g.syms[s as usize];
-                lines.entry(g.file_path(y.file).to_string()).or_default().push(y.line);
-                // (GNU style: the name on the line after its type.)
-                if y.kind == kind::FUNCTION {
-                    lines.entry(g.file_path(y.file).to_string()).or_default().push(y.line + 1);
+            if !selected && s.kind == kind::FUNCTION && s.flags & flag::DECL != 0
+                && g.owner_of(id) == g.owner_of(target)
+                && !g.find(name).iter().any(|&d| g.syms[d as usize].flags & flag::DECL == 0 && g.same_symbol(id, d)) {
+                // This prototype may be spelled differently (e.g. via a
+                // typedef). Without a matching definition its identity is unknown.
+                return false;
+            }
+            for (e, column) in g.sites_to(id) {
+                if matches!(e.kind(), refkind::BIND | refkind::PCALL) {
+                    indirect |= selected;
+                    continue;
                 }
-                for e in g.refs_to(s) {
-                    lines.entry(g.file_path(g.syms[e.other as usize].file).to_string()).or_default().push(e.line());
+                if column == NONE { continue; }
+                let file = g.syms[e.other as usize].file;
+                let at = (file, e.line(), column);
+                if known.insert(at, selected).is_some_and(|was| was != selected) { return false; }
+                if selected { written.insert((file, e.line())); }
+            }
+        }
+        // An implicit call has no editable name at its call site. Require
+        // the real stores to be covered by independently bound references.
+        if indirect && (written.is_empty() || self.session.stats.bind_sites.iter().any(|&[file, line, _, func]|
+            g.same_symbol(func, target) && !written.contains(&(file, line)))) {
+            return false;
+        }
+        for file in 0..g.files.len() as u32 {
+            let Some(f) = self.session.facts_of(g.file_path(file)) else { return false };
+            if scope && f.cpp() {
+                // An owner or qualifier can be stored as a single path,
+                // without a separate graph reference to each component.
+                let cpp = f.cxx();
+                if cpp.owners.iter().filter(|o| f.defs[o.0 as usize].kind != kind::FIELD)
+                    .map(|o| o.1).chain(cpp.ref_quals.iter().map(|q| q.1))
+                    .any(|id| id != NONE && f.name(id as usize).split("::").any(|part| part == name)) {
+                    return false;
+                }
+            }
+            if !f.shared_names().any(|n| n == key) { continue; }
+            if scope || symbol.kind == kind::MACRO {
+                // A type may appear in an unmodelled qualifier, or a macro
+                // in a directive that has no ordinary reference. Never infer
+                // edits from raw text, but use it to veto a partial plan.
+                let Some(t) = self.indexed_text(g.file_path(file)) else { return false };
+                let b = t.s.as_bytes();
+                for (i, _) in t.s.match_indices(name) {
+                    if t.mask[i] != CODE || (i != 0 && is_ident(b[i - 1])) || b.get(i + name.len()).is_some_and(|&c| is_ident(c))
+                        || (file == symbol.file && i == symbol.offset as usize) { continue; }
+                    let line = t.starts.partition_point(|&start| start <= i);
+                    let column = (i - t.starts[line - 1]) as u32;
+                    if known.get(&(file, line as u32, column)) != Some(&true) { return false; }
+                }
+            }
+            for r in f.refs.iter() {
+                if r.column == NONE || f.name(r.name as usize) != name || f.bound_token(r.line, r.column) { continue; }
+                if !known.contains_key(&(file, r.line, r.column)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Validate the exact same set of bindings for prepare and apply. Reject
+    /// the entire operation if any file has drifted, any binding is uncertain
+    /// or the requested token is not part of this set (e.g. a comment).
+    fn rename_plan(&mut self, params: &Value, new: Option<&str>) -> Option<Value> {
+        use si_core::model::NONE;
+        let (origin, line, column, offset, name) = self.token(params)?;
+        let replacement = new.filter(|n| *n != name);
+        let mut files = std::collections::BTreeMap::<String, Vec<Spelling>>::new();
+        let local = self.local_hit(params, true);
+        if let Some(h) = &local {
+            if let Some(n) = replacement {
+                let f = self.session.facts_of(&h.file)?;
+                let binding = f.locals.get(f.binding_at(h.line, h.column)?)?;
+                let g = self.g();
+                let macro_conflict = g.find(n).iter().any(|&id| {
+                    let s = g.syms[id as usize];
+                    s.kind == kind::MACRO && (s.flags & flag::HEADER != 0 || g.file_path(s.file) == h.file)
+                });
+                if macro_conflict || f.refs.iter().any(|r| r.scope == binding.scope &&
+                    binding.visible(r.line, r.column) && f.name(r.name as usize) == n) { return None; }
+            }
+            let sites = files.entry(h.file.clone()).or_default();
+            sites.push(Spelling::Use(h.line, h.column));
+            sites.extend(h.uses.iter().map(|&(l,c)| Spelling::Use(l,c)));
+        } else {
+            let g = self.g();
+            let targets = g.at_token(g.file_id(&origin)?, line, column, offset, &name);
+            let &target = targets.first()?;
+            let all = self.same_thing(&targets);
+            if replacement.is_some_and(|n| !g.find(n).is_empty()) || !self.rename_complete(&name, target)
+                || self.session.stats.limited_expansions != 0 || all.iter().any(|&id| !g.same_symbol(target, id))
+                || all.iter().filter(|&&id| g.syms[id as usize].flags & flag::DECL == 0).count() > 1 {
+                return None;
+            }
+            for id in all {
+                let s = g.syms[id as usize];
+                if s.offset == NONE || s.flags & (flag::VIRTUAL | flag::CONDITIONAL) != 0 { return None; }
+                files.entry(g.file_path(s.file).to_owned()).or_default().push(Spelling::Definition(s.offset));
+                for (e, at) in g.sites_to(id) {
+                    // A store or a call through a local pointer is not a
+                    // token spelling the target's name.
+                    if matches!(e.kind(), refkind::BIND | refkind::PCALL) { continue; }
+                    if e.ambiguous() || at == NONE { return None; }
+                    let file = g.file_path(g.syms[e.other as usize].file);
+                    files.entry(file.to_owned()).or_default().push(Spelling::Use(e.line(), at));
                 }
             }
         }
         let mut changes = serde_json::Map::new();
-        let mut keys: Vec<String> = lines.keys().cloned().collect();
-        keys.sort();
-        for f in keys {
-            let mut ls = lines.remove(&f).unwrap_or_default();
-            ls.sort_unstable();
-            ls.dedup();
-            let Some(t) = self.indexed_text(&f) else { return Value::Null };
-            let mut edits = Vec::new();
-            for l in ls {
-                if l == 0 || l as usize > t.lines() {
-                    continue;
+        let mut selected = None;
+        for (file, sites) in files {
+            let t = self.indexed_text(&file)?;
+            let f = self.session.facts_of(&file)?;
+            let mut indexes = Vec::with_capacity(sites.len());
+            for site in sites {
+                let i = match site {
+                    Spelling::Definition(i) => i as usize,
+                    Spelling::Use(l, c) => t.starts.get(l.checked_sub(1)? as usize)?.checked_add(c as usize)?,
+                };
+                let end = i.checked_add(name.len())?;
+                if t.s.get(i..end)? != name || *t.mask.get(i)? != CODE
+                    || (i != 0 && is_ident(t.s.as_bytes()[i - 1])) || t.s.as_bytes().get(end).is_some_and(|&b| is_ident(b)) {
+                    return None;
                 }
-                for i in t.spellings(l as usize - 1, &name) {
-                    let (line,character) = t.pos(i);
-                    let at = json!({"textDocument":{"uri":path_to_uri(&self.root.join(&f))},"position":{"line":line,"character":character}});
-                    if self.local_at(&at).is_none() {
-                        edits.push(json!({ "range": t.range(i, i + name.len()), "newText": new }));
-                    }
+                let row = t.starts.partition_point(|&s| s <= i);
+                let col = (i - t.starts[row - 1]) as u32;
+                let row = row as u32;
+                if local.is_none() && (f.bound_token(row, col) || f.undecided.iter().any(|&(a, b, _, _)| a <= row && row <= b)) {
+                    return None;
+                }
+                if file == origin && i == offset as usize { selected = Some(t.range(i, end)); }
+                indexes.push(i);
+            }
+            if let Some(n) = replacement {
+                // Avoid local shadowing or capturing a nonlocal use. For a
+                // local declaration also reject conflicts later in its block.
+                if f.locals.iter().any(|l| f.name(l.name as usize) == n &&
+                    (local.as_ref().is_some_and(|h| f.defs[l.scope as usize].line == h.function_line)
+                     || indexes.iter().any(|&i| {
+                        let row = t.starts.partition_point(|&s| s <= i);
+                        l.visible(row as u32, (i - t.starts[row - 1]) as u32)
+                     }))) {
+                    return None;
                 }
             }
-            if !edits.is_empty() {
-                changes.insert(path_to_uri(&self.root.join(&f)), json!(edits));
+            if let Some(new_name) = new {
+                indexes.sort_unstable();
+                indexes.dedup();
+                let edits = indexes.into_iter().map(|i| json!({
+                    "range": t.range(i, i + name.len()), "newText": new_name
+                })).collect::<Vec<_>>();
+                changes.insert(path_to_uri(&self.root.join(&file)), Value::Array(edits));
             }
         }
-        json!({ "changes": changes })
+        let range = selected?;
+        Some(if new.is_some() { json!({ "changes": changes }) } else { json!({ "range": range, "placeholder": name }) })
     }
 
     /// `textDocument/inlayHint`: before each argument of a call, the name
@@ -746,12 +874,9 @@ impl Server {
             if read.len() > 4000 {
                 break;
             }
-            let operands: Vec<String> = match self.session.facts_of(&f) {
-                Some(facts) => facts.includes.iter().map(|&i| facts.name(i as usize).to_string()).collect(),
-                None => continue,
-            };
-            let ops: Vec<&str> = operands.iter().map(String::as_str).collect();
-            for meant in si_core::includes_meant(self.g(), &f, &ops) {
+            let Some(facts) = self.session.facts_of(&f) else { continue };
+            let ops: Vec<_> = facts.include_operands().collect();
+            for meant in self.session.includes_meant(&file, &f, &ops) {
                 for m in meant {
                     if read.insert(m.clone()) {
                         queue.push(m);
@@ -782,18 +907,19 @@ impl Server {
             };
             for f in &all {
                 let Some(facts) = self.session.facts_of(f) else { continue };
-                let ops: Vec<String> = facts.includes.iter().map(|&i| facts.name(i as usize).to_string()).filter(|o| o.rsplit('/').next() == Some(base)).collect();
+                let ops: Vec<_> = facts.include_operands()
+                    .filter(|(o, _)| o.rsplit('/').next() == Some(base)).collect();
                 if ops.is_empty() {
                     continue;
                 }
-                let refs: Vec<&str> = ops.iter().map(String::as_str).collect();
-                for (o, meant) in ops.iter().zip(si_core::includes_meant(self.g(), f, &refs)) {
-                    if meant.first() == Some(h) {
-                        *written.entry(o.clone()).or_default() += 1;
+                for (&(o, _), meant) in ops.iter().zip(self.session.includes_meant(f, f, &ops)) {
+                    if meant.as_slice() == std::slice::from_ref(h) {
+                        *written.entry(o.to_string()).or_default() += 1;
                     }
                 }
             }
-            let finds = |e: &str| si_core::includes_meant(self.g(), &file, &[e]).first().and_then(|m| m.first()) == Some(h);
+            let finds = |e: &str| self.session.includes_meant(&file, &file, &[(e, true)]).first()
+                .is_some_and(|m| m.as_slice() == std::slice::from_ref(h));
             let dir = file.rsplit_once('/').map_or("", |x| x.0);
             let mut usual: Vec<(usize, String)> = written.into_iter().map(|(o, n)| (n, o)).collect();
             usual.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));

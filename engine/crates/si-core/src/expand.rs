@@ -485,7 +485,7 @@ fn parse(text: &str, function_like: bool, guard: &str) -> Parsed {
 struct Table<'a> {
     preview: bool,
     limited: std::sync::atomic::AtomicUsize,
-    files: &'a [FileFacts],
+    files: &'a [&'a FileFacts],
     /// The macros the settings define (`-D`), by name: every compilation
     /// begins with them. Read where no file's definition of the name is
     /// there.
@@ -600,7 +600,7 @@ impl Drop for Asked<'_> {
 }
 
 impl<'a> Table<'a> {
-    fn new(files: &'a [FileFacts], by_name: FxHashMap<&'a str, Vec<(u32, u32)>>, parsed: Vec<Vec<Parsed>>) -> Self {
+    fn new(files: &'a [&'a FileFacts], by_name: FxHashMap<&'a str, Vec<(u32, u32)>>, parsed: Vec<Vec<Parsed>>) -> Self {
         let text = |f: u32, i: u32| files[f as usize].name(files[f as usize].macros[i as usize].text as usize);
         let by_text = by_name
             .par_iter()
@@ -726,7 +726,7 @@ impl<'a> Engine<'a> {
                 // any file, a source file only itself. If several headers
                 // define the name differently there is no telling which is
                 // meant.
-                let header = |d: &&(u32, u32, u32)| crate::is_header(&self.table.files[d.0 as usize].path);
+                let header = |d: &&(u32, u32, u32)| crate::indexed_header(&self.table.files[d.0 as usize].path);
                 let mut headers = all.iter().filter(header);
                 if let Some(first) = headers.next() {
                     let (mut one_file, mut one_text) = (true, true);
@@ -1833,7 +1833,7 @@ fn site_tokens(f: &FileFacts, s: &Site) -> Vec<T> {
 
 /// The translation units `file` is part of: itself or whatever includes it,
 /// when that is a source file or is included by nothing.
-fn roots(file: u32, files: &[FileFacts], rev: &[Vec<u32>]) -> Vec<u32> {
+fn roots(file: u32, files: &[&FileFacts], rev: &[Vec<u32>]) -> Vec<u32> {
     let mut seen = vec![false; rev.len()];
     seen[file as usize] = true;
     let mut stack = vec![file];
@@ -2003,7 +2003,7 @@ fn expand_file(
                 out.defs[s.def as usize].name = name;
                 s.def
             } else {
-                out.defs.push(Def { name, ..base });
+                out.defs.push(Def { name, offset: NONE, ..base });
                 (out.defs.len() - 1) as u32
             };
             if let Some((chain, class)) = classes {
@@ -2125,7 +2125,7 @@ fn expand_file(
             // `#else /* CONFIG_PCI is not enabled */`): as one written there.
             let undecided = kind == kind::FUNCTION && f.undecided.iter().any(|&(a, b, _, _)| a <= m.line && m.line <= b);
             let flags = flags | if undecided { flag::CONDITIONAL } else { 0 };
-            let def = Def { name, line: m.line, end_line: m.line, kind, flags };
+            let def = Def { offset: NONE, name, line: m.line, end_line: m.line, kind, flags };
             if m.first && seen_defs.insert(key(&def)) {
                 made_here.insert((whole, m.line), out.defs.len() as u32);
                 if let Some((chain, class)) = classes {
@@ -2159,7 +2159,7 @@ fn expand_file(
                 let path = out.hint_path.len() as u32;
                 out.hints.push(MemberHint { root_kind: root::FUNC, root: callee, path, len: 0 });
                 let hint = out.hints.len() as u32 - 1;
-                out.refs.push(Ref { name: op, line: m.line, scope: m.scope, kind: refkind::CALL });
+                out.refs.push(Ref { column: NONE, name: op, line: m.line, scope: m.scope, kind: refkind::CALL });
                 let at = out.refs.len() as u32 - 1;
                 out.cxx_mut().operators.push((at, hint, NONE, false));
             }
@@ -2176,7 +2176,7 @@ fn expand_file(
             let partial = m.partial.contains(&(n.clone(), kind));
             let kind = kind | if (m.maybe || partial) && made.is_none() { refkind::MAYBE } else { 0 };
             if seen_refs.insert((name, m.line, scope, kind)) {
-                out.refs.push(Ref { name, line: m.line, scope, kind });
+                out.refs.push(Ref { column: NONE, name, line: m.line, scope, kind });
                 // The object a member is called on: a local of the function
                 // the use is in, as its type; else as the expansion has it.
                 if let Some((root_kind, root)) = receiver {
@@ -2213,7 +2213,7 @@ fn expand_file(
                     Place::Member(m) => (names.id(&mut out, &m), NONE),
                     Place::Index(i) => (type_name, i),
                 };
-                let bind = Bind { slot, index, func, line: m.line, scope: m.scope, var: false, unit: NONE, hint: NONE };
+                let bind = Bind { object: NONE, slot, index, func, line: m.line, scope: m.scope, var: false, unit: NONE, hint: NONE };
                 if seen_binds.insert(bind) {
                     out.binds.push(bind);
                 }
@@ -2269,7 +2269,7 @@ fn expand_file(
                 Place::Index(i) => (init.type_name, i),
             };
             if index == NONE && explicit.contains(&(init.scope, slot, func)) { continue; }
-            let bind = Bind { slot, index, func, line: init.line, scope: init.scope, var: false, unit, hint: NONE };
+            let bind = Bind { object: NONE, slot, index, func, line: init.line, scope: init.scope, var: false, unit, hint: NONE };
             if seen_binds.insert(bind) {
                 out.binds.push(bind);
             }
@@ -2327,10 +2327,16 @@ fn expand_file(
         for p in &mut c.operator_params {
             p.0 = new_index[p.0 as usize];
         }
+        for a in &mut c.signatures {
+            a.0 = new_index[a.0 as usize];
+        }
         for a in &mut c.arity {
             a.0 = new_index[a.0 as usize];
         }
         for p in &mut c.params {
+            p.0 = new_index[p.0 as usize];
+        }
+        for p in &mut c.builtin_params {
             p.0 = new_index[p.0 as usize];
         }
         for d in &mut c.explicit {
@@ -2402,7 +2408,7 @@ pub struct Cache {
     /// the graph before (`previous`).
     pub(crate) relinks: bool,
     pub(crate) last: Option<Box<crate::link::Last>>,
-    pub(crate) previous: Option<crate::graph::Graph>,
+    pub(crate) previous: Option<std::sync::Arc<crate::graph::Graph>>,
     /// Of the files read again since the last link, what that link saw
     /// of them (`forget`): what they defined then.
     pub(crate) was: FxHashMap<usize, FileFacts>,
@@ -2549,12 +2555,9 @@ impl Cache {
         self.relinks = true;
     }
 
-    /// The graph the last link made, given back as the files change: the
-    /// next link takes from it what still holds, which is the edges from
-    /// each symbol. The rest is let go at once: the link makes the new
-    /// graph beside what is kept.
-    pub fn keep(&mut self, g: crate::graph::Graph) {
-        self.previous = (self.relinks && self.last.is_some()).then(|| crate::graph::Graph { out_off: g.out_off, out: g.out, ..Default::default() });
+    /// Keep the published snapshot alive for readers while relinking.
+    pub fn keep(&mut self, g: impl Into<std::sync::Arc<crate::graph::Graph>>) {
+        self.previous = (self.relinks && self.last.is_some()).then(|| g.into());
     }
 
     /// The files expanded anew since the last call, for saving.
@@ -2585,7 +2588,7 @@ fn sure_digest(edges: &[Vec<u32>]) -> u64 {
     edges.iter().fold(7, |h, e| xxhash_rust::xxh3::xxh3_64_with_seed(bytemuck::cast_slice(e), h))
 }
 
-fn environment(files: &[FileFacts], includes: &[Vec<u32>]) -> u64 {
+fn environment(files: &[&FileFacts], includes: &[Vec<u32>]) -> u64 {
     use xxhash_rust::xxh3::xxh3_64_with_seed as mix;
     let mut h = files.len() as u64;
     for (f, edges) in files.iter().zip(includes) {
@@ -2690,7 +2693,7 @@ fn differ(old: &[(u64, u64)], new: &[(u64, u64)], out: &mut FxHashSet<u64>) {
 /// replacement for each file that had any. Returns (uses, definitions added,
 /// references added).
 pub fn expand(
-    files: &[FileFacts],
+    files: &[&FileFacts],
     includes: &[Vec<u32>],
     sure_includes: &[Vec<u32>],
     not_built: &[String],
@@ -2727,8 +2730,8 @@ pub fn expand(
                 for &i in &changed {
                     let here = lines.get(files[i].path.as_str()).copied();
                     match (here, cache.stretched.get(&i)) {
-                        (Some(_), Some(old)) => differ(old, &macro_pairs(&files[i], here), &mut names),
-                        (None, None) => differ(&cache.gone[&i], &macro_pairs(&files[i], None), &mut names),
+                        (Some(_), Some(old)) => differ(old, &macro_pairs(files[i], here), &mut names),
+                        (None, None) => differ(&cache.gone[&i], &macro_pairs(files[i], None), &mut names),
                         _ => {
                             names.extend(cache.gone[&i].iter().map(|p| p.0));
                             names.extend(files[i].macros.iter().map(|m| name_hash(files[i].name(m.name as usize))));
@@ -2839,7 +2842,7 @@ pub fn expand(
             .map(|&fi| {
                 let t = std::time::Instant::now();
                 let asked = std::sync::Mutex::new(Vec::new());
-                let out = expand_file(fi, &files[fi], &table, includes, sure_includes, &rev, &asked);
+                let out = expand_file(fi, files[fi], &table, includes, sure_includes, &rev, &asked);
                 let mut asked: Vec<u64> = asked.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().map(|t| name_hash(t.0)).collect();
                 asked.sort_unstable();
                 asked.dedup();
@@ -2854,7 +2857,7 @@ pub fn expand(
             let mut all: Vec<(u64, usize)> = spent.iter().enumerate().map(|(i, s)| (s.load(std::sync::atomic::Ordering::Relaxed), i)).collect();
             all.sort_unstable_by(|a, b| b.cmp(a));
             let total: u64 = all.iter().map(|a| a.0).sum();
-            let headers: u64 = all.iter().filter(|a| crate::is_header(&files[a.1].path)).map(|a| a.0).sum();
+            let headers: u64 = all.iter().filter(|a| crate::indexed_header(&files[a.1].path)).map(|a| a.0).sum();
             let at = |i: usize| SPENT[i].load(std::sync::atomic::Ordering::Relaxed);
             eprintln!("  expanding {:.1} s, recognising new {:.1} s, engines and live {:.1} s; {} runs, {} tokens out", at(0) as f64 / 1e9, at(1) as f64 / 1e9, at(2) as f64 / 1e9, at(4), at(5));
             eprintln!("expand: {:.1} cpu-s in all, {:.1} in headers; top 1% of files {:.1}", total as f64 / 1e6, headers as f64 / 1e6, all.iter().take(all.len() / 100).map(|a| a.0).sum::<u64>() as f64 / 1e6);
@@ -3005,7 +3008,8 @@ mod tests {
         for (i, m) in files[0].macros.iter().enumerate() {
             by_name.entry(files[0].name(m.name as usize)).or_default().push((0, i as u32));
         }
-        let mut table = Table::new(&files, by_name, parsed);
+        let refs: Vec<_> = files.iter().collect();
+        let mut table = Table::new(&refs, by_name, parsed);
         table.preview = true;
         let mut eng = Engine::new(&table, vec![true]);
         for (src, want) in [
@@ -3071,7 +3075,8 @@ mod tests {
         for (fi, (name, _)) in defs.iter().enumerate() {
             by_name.entry(name).or_default().push((fi as u32, 0));
         }
-        let mut table = Table::new(&files, by_name, parsed);
+        let refs: Vec<_> = files.iter().collect();
+        let mut table = Table::new(&refs, by_name, parsed);
         let made = |table: &Table| {
             let mut eng = Engine::new(table, vec![true; defs.len()]);
             // (Novel: what has `made_` in it.)
@@ -3102,7 +3107,8 @@ mod tests {
             .collect();
         let parsed: Vec<Vec<Parsed>> = files.iter().enumerate().map(|(fi, f)| vec![Parsed { file: fi as u32, ..parse(f.name(f.macros[0].text as usize), true, "") }]).collect();
         let by_name: FxHashMap<&str, Vec<(u32, u32)>> = [("WARN", vec![(0, 0), (1, 0)])].into_iter().collect();
-        let mut table = Table::new(&files, by_name, parsed);
+        let refs: Vec<_> = files.iter().collect();
+        let mut table = Table::new(&refs, by_name, parsed);
         table.thorough = true;
         let mut eng = Engine::new(&table, vec![true; 2]);
         let runs: Vec<u64> = (0..BLIND_USES + 1)
@@ -3151,7 +3157,8 @@ mod tests {
                 by_name.entry(f.name(m.name as usize)).or_default().push((fi as u32, i as u32));
             }
         }
-        let table = Table::new(&files, by_name, parsed);
+        let refs: Vec<_> = files.iter().collect();
+        let table = Table::new(&refs, by_name, parsed);
         let mut eng = Engine::new(&table, vec![true, true]);
         let v = eng.variants(&tokenize(b"OUTER (sched)", Origin::Site), &Choice::default(), true, |_| true);
         let all: Vec<String> = v.iter().map(|(t, _)| texts(t)).collect();

@@ -23,6 +23,9 @@ class ProjectSymbols implements vscode.WebviewViewProvider {
   private rows=new Map<number,Listed[]>();
   constructor(private ctx:vscode.ExtensionContext,private index:ProjectIndex,
               private fallback:()=>vscode.TextEditor|undefined) {}
+  updated(delta:IndexDelta) {
+    if (!this.folder || this.folder===delta.root) { this.refresh(); }
+  }
   refresh(invalidate=true) {
     const uri=this.view?.visible ? (vscode.window.activeTextEditor ?? this.fallback())?.document.uri : undefined;
     const root=(uri && vscode.workspace.getWorkspaceFolder(uri)) ?? vscode.workspace.workspaceFolders?.find(f=>f.uri.scheme==='file');
@@ -128,7 +131,8 @@ class FileSymbols implements vscode.WebviewViewProvider {
   constructor(private ctx:vscode.ExtensionContext,private index:ProjectIndex,
               private fallback:()=>vscode.TextEditor|undefined) { this.refresh(false); }
   updated(delta?:IndexDelta) {
-    if (!delta || (this.uri && delta.uris.has(this.uri))) { this.refresh(); }
+    if (!delta || (this.uri && (delta.uris.has(this.uri) || (delta.all &&
+      vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(this.uri))?.uri.toString()===delta.root)))) { this.refresh(); }
   }
   refresh(invalidate=true) {
     // The editor can lose focus before the webview even sends its first ready.
@@ -331,7 +335,7 @@ export function registerSymbolViews(ctx:vscode.ExtensionContext,index:ProjectInd
     vscode.workspace.onDidCloseTextDocument(()=>{ if (!vscode.window.activeTextEditor) { sourceChanged(); } }),
     vscode.workspace.onDidChangeConfiguration(e=>{ if (e.affectsConfiguration('source-onsight.fileSymbols')) { file.refresh(); } }),
     index.onUpdated(delta=>{
-      project.refresh();
+      project.updated(delta);
       file.updated(delta);
     }),
     vscode.commands.registerCommand('source-onsight.refreshSymbols',refresh),

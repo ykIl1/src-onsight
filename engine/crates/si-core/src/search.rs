@@ -10,8 +10,8 @@
 //! match: whole name over prefix over start of a part over the middle, and
 //! shorter names first.
 //!
-//! A 32-bit character filter per name is built on the first search of a
-//! graph. Collisions only cost an extra full score, never a missed match.
+//! The first search builds an inverted character index in blocks of 32
+//! names. Bucket collisions only cost an extra score, never a missed match.
 
 use crate::graph::Graph;
 use crate::model::{flag, kind};
@@ -122,21 +122,53 @@ fn letters(text: &[u8]) -> u32 {
 /// The symbols whose names match `query`, best first, each with its
 /// score: of one name, definitions before prototypes and declarations.
 pub fn search(g: &Graph, query: &str, limit: usize) -> Vec<(i32, u32)> {
+    visible(g, query, limit, &[])
+}
+
+/// A block has one posting bitmap per character bucket, covering 32 names.
+/// Collisions admit extra candidates but never exclude matches. Filter hidden
+/// files before *both* cuts (ranked names, then symbols in each name).
+pub fn visible(g: &Graph, query: &str, limit: usize, hidden: &[bool]) -> Vec<(i32, u32)> {
     let words: Vec<Vec<u8>> = query.split_whitespace().map(|w| w.to_ascii_lowercase().into_bytes()).collect();
     if words.is_empty() || limit == 0 {
         return Vec::new();
     }
     let required = words.iter().fold(0, |mask, w| mask | letters(w));
-    let masks = g.search_masks.get_or_init(|| {
-        (0..g.n_names() as u32).into_par_iter().map(|n| {
-            if g.syms_named(n).iter().any(|&s| g.syms[s as usize].kind != kind::FILE) {
-                letters(g.name(n).as_bytes())
-            } else { 0 }
-        }).collect()
+    let postings = g.search_masks.get_or_init(|| {
+        let mut index = vec![0u32; g.n_names().div_ceil(32) * 32];
+        index.par_chunks_mut(32).enumerate().for_each(|(block, bits)| {
+            for i in block*32..g.n_names().min(block*32+32) {
+                let mut chars = letters(g.name(i as u32).as_bytes());
+                while chars != 0 {
+                    bits[chars.trailing_zeros() as usize] |= 1 << (i % 32);
+                    chars &= chars - 1;
+                }
+            }
+        });
+        index
     });
-    let mut names: Vec<(i32, u32)> = masks.par_iter().enumerate()
-        .filter(|(_, mask)| **mask & required == required)
-        .filter_map(|(i, _)| Some((score(g.name(i as u32), &words)?, i as u32))).collect();
+    let visible = |s: u32| {
+        let sym = &g.syms[s as usize];
+        sym.kind != kind::FILE && !hidden.get(sym.file as usize).copied().unwrap_or(false)
+    };
+    let words = &words;
+    let mut names: Vec<(i32, u32)> = postings.par_chunks(32).enumerate().flat_map_iter(|(block, bits)| {
+        let (mut chars, mut candidates) = (required, u32::MAX);
+        while chars != 0 && candidates != 0 {
+            candidates &= bits[chars.trailing_zeros() as usize];
+            chars &= chars - 1;
+        }
+        std::iter::from_fn(move || {
+            while candidates != 0 {
+                let i = (block * 32) as u32 + candidates.trailing_zeros();
+                candidates &= candidates - 1;
+                if let Some(s) = score(g.name(i), words) {
+                    if g.syms_named(i).iter().copied().any(visible) { return Some((s, i)); }
+                }
+            }
+            None
+        })
+    }).collect();
     // Every surviving name contributes at least one non-file symbol.
     // Keep the same total ordering even for ties at the cut.
     let rank = |a: &(i32,u32), b: &(i32,u32)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
@@ -148,7 +180,7 @@ pub fn search(g: &Graph, query: &str, limit: usize) -> Vec<(i32, u32)> {
     let mut out = Vec::new();
     for (s, n) in names {
         let syms = g.syms_named(n);
-        let wanted = |&&x: &&u32| g.syms[x as usize].kind != kind::FILE;
+        let wanted = |&&x: &&u32| visible(x);
         let declared = |x: &&u32| g.syms[**x as usize].flags & flag::DECL != 0;
         out.extend(syms.iter().filter(wanted).filter(|x| !declared(x)).map(|&x| (s, x)));
         out.extend(syms.iter().filter(wanted).filter(declared).map(|&x| (s, x)));
@@ -196,7 +228,7 @@ mod tests {
             g.by_name_off.push(i as u32);
             g.by_name.push(i as u32);
             g.syms.push(crate::model::Sym {
-                name: i as u32, file: 0, line: 1, end_line: 1,
+                name: i as u32, file: 0, offset: 0, line: 1, end_line: 1,
                 kind: if *name == "debug.c" {kind::FILE} else {kind::FUNCTION}, flags: 0, _pad: 0,
             });
         }
@@ -210,6 +242,28 @@ mod tests {
             for limit in 0..=names.len() {
                 assert_eq!(search(&g,query,limit),expected[..limit.min(expected.len())]);
             }
+        }
+    }
+
+    #[test]
+    fn hidden_matches_do_not_consume_the_name_or_symbol_limit() {
+        let mut g = Graph::default();
+        for n in 0..431 {
+            g.str_off.push(g.str_bytes.len() as u32);
+            g.str_bytes.push_str(&if n == 430 { "dormant_visible_identifier".to_owned() } else { format!("dormant{n:04}") });
+            g.by_name_off.push(n);
+            g.by_name.push(n);
+            g.syms.push(crate::model::Sym { name: n, file: 0, offset: 0, line: 1, end_line: 1,
+                kind: kind::FUNCTION, flags: 0, _pad: 0 });
+        }
+        g.syms.push(crate::model::Sym { file: 1, ..g.syms[430] });
+        g.by_name.push(431);
+        g.str_off.push(g.str_bytes.len() as u32);
+        g.by_name_off.push(432);
+        for k in [1,120,201,300] {
+            let rows = visible(&g, "dormant", k, &[true, false]);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1, 431);
         }
     }
 

@@ -26,8 +26,11 @@ function toSymbol(e: Entry): HostSymbol {
   if (e.through) { tags.push('经 ' + e.through); }
   if (e.pointer) { tags.push('函数指针'); }
   if (e.certain===false) { tags.push('候选'); }
+  if (e.clangd) { tags.push(e.clangd==='confirmed'?'clangd 确认':'clangd 结果不同'); }
   if (e.declaration) { tags.push('声明'); }
   const kindLabel=isLabel ? '汇编标签' : labels[e.kind] ?? e.kind;
+  // Keep distinct presentation keys for separate roots and source locations,
+  // even when a declaration and its definition share the semantic ID.
   return {entry:e,key:locationKey(definition)+'|'+e.data.name,definition,name:e.name,
     kindId:e.kind,cKind:e.kind,kindLabel,isLabel,tags,
     isFunction:e.kind==='function',isVariable:['local','parameter','field','global'].includes(e.kind),
@@ -37,8 +40,10 @@ function toSymbol(e: Entry): HostSymbol {
     detail:e.file+':'+e.line,languageId:isLabel?'asm':/\.(c|h)$/.test(e.file)?'c':'cpp',
     fullRange:{startLine:e.line-1,endLine:Math.max(e.line,e.endLine??0)-1}};
 }
+type QueryGuard = (()=>boolean) & {token?:vscode.CancellationToken};
 function check(stale:()=>boolean) { if (stale()) { throw new AnalysisCancelledError(); } }
 interface Use { owner?: Entry; site:Location; text:string; call?:boolean }
+export type RelationRow = {entries?:Entry[]; uses?:Use[]};
 function roleAt(text:string, at:number, end:number):HostNodeSite['role'] {
   if (/^\s*(?:\+\+|--|(?:>>|<<|[-+*/%&|^])?=(?!=))/.test(text.slice(end)) || /(?:\+\+|--)\s*$/.test(text.slice(0,at))) { return 'write'; }
   if (/(?:^|[^&])&\s*$/.test(text.slice(0,at))) { return 'address'; }
@@ -51,15 +56,24 @@ export class SymbolService {
   constructor(private index: ProjectIndex) {}
   clearCaches() { this.declarations.clear(); this.snapshots.releaseClosed(); }
   releaseDocument(document:vscode.TextDocument) { this.snapshots.release(document); }
-  private async resolve(l: SourceLocation, enclosing=false) {
-    const found=await this.index.ask<Entry[] | null>('source-onsight/resolve',{...pos(l),enclosing});
+  private async resolve(l: SourceLocation, enclosing=false, stale?: QueryGuard) {
+    const found=await this.index.ask<Entry[] | null>('source-onsight/resolve',{...pos(l),enclosing},l.uri,stale?.token);
+    if (stale) { check(stale); }
     if (!Array.isArray(found)) { return []; }
     const matches=found.map(toSymbol);
-    const decl=matches.find(s=>s.entry.declaration);
+    const entities=new Map<string,HostSymbol[]>();
     for (const s of matches) {
+      const id=s.entry.data.symbolId;
+      if (!id) { continue; }
+      const same=entities.get(id);
+      if (same) { same.push(s); } else { entities.set(id,[s]); }
+    }
+    for (const s of matches) {
+      const rows=s.entry.data.symbolId ? entities.get(s.entry.data.symbolId)! : matches;
+      const decl=rows.find(d=>d.entry.declaration);
       if (!s.entry.declaration && decl) { s.declaration=decl.definition; }
       if (this.declarations.size>500) { this.declarations.clear(); }
-      this.declarations.set(s.key,matches);
+      this.declarations.set(s.key,rows);
     }
     return matches;
   }
@@ -68,9 +82,9 @@ export class SymbolService {
     const p=selection.active;
     const point={uri:document.uri.toString(),startLine:p.line,startCharacter:p.character,endLine:p.line,endCharacter:p.character};
     const word=document.getWordRangeAtPosition(p,/\b[a-zA-Z_][a-zA-Z_0-9]*\b/);
-    let matches=await this.resolve(point,tracking==='enclosing' && !manual);
+    let matches=await this.resolve(point,tracking==='enclosing' && !manual,stale);
     check(stale);
-    if (!matches.length && !word) { matches=await this.resolve(point,true); }
+    if (!matches.length && !word) { matches=await this.resolve(point,true,stale); }
     if (!matches.length) {
       if (!word) { throw new NoSymbolError(); }
       throw new NoDefinitionError(document.getText(word));
@@ -82,38 +96,64 @@ export class SymbolService {
   }
   async refreshRoot(s:HostSymbol) {
     const current=await this.resolve(s.definition);
-    const exact=current.find(m=>m.entry.data.name===s.entry.data.name && m.entry.kind===s.entry.kind);
+    const same=(entry:Entry)=>s.entry.data.symbolId
+      ? entry.data.symbolId===s.entry.data.symbolId && entry.declaration===s.entry.declaration
+      : entry.data.name===s.entry.data.name && entry.kind===s.entry.kind;
+    const exact=current.find(m=>same(m.entry));
     if (exact) { return exact; }
     if (isLocal(s)) { return s; }
     const hits=await this.index.ask<Entry[]>('si/search',{query:s.entry.data.name,limit:100},s.definition.uri);
-    const closest=hits.filter(e=>e.file===s.entry.file && e.kind===s.entry.kind && e.data.name===s.entry.data.name)
+    const closest=hits.filter(e=>e.file===s.entry.file && same(e))
       .sort((a,b)=>Math.abs(a.line-s.entry.line)-Math.abs(b.line-s.entry.line))[0];
     return closest ? toSymbol(closest) : s;
   }
   async findDeclarationFromReferences(s:HostSymbol,stale:()=>boolean) {
     if (isLocal(s) || s.declaration) { return; }
-    const rows=this.declarations.get(s.key) ?? await this.resolve(s.definition);
+    const rows=this.declarations.get(s.key) ?? await this.resolve(s.definition,false,stale);
     check(stale);
-    const d=rows.find(r=>r.entry.declaration && r.key!==s.key);
+    const d=rows.find(r=>r.entry.declaration && (!s.entry.data.symbolId || s.entry.data.symbolId===r.entry.data.symbolId));
     if (d) { s.declaration=d.definition; }
   }
   private filters() {
     const {excludedSymbols,excludeMacros,maxReferences}=readConfig();
     return {excludedSymbols,excludeMacros,siteLimit:maxReferences+1};
   }
-  private related<T>(s:HostSymbol,mode:string,limit=readConfig().maxReferences+1,membersOnly=false) {
-    return this.index.ask<T[]>('source-onsight/related',{...pos(s.definition),item:isLocal(s)?undefined:s.entry.data,mode,limit,membersOnly,...(mode==="references"?this.filters():{})});
+  private relatedParams(s:HostSymbol,mode:string,limit=readConfig().maxReferences+1,membersOnly=false) {
+    return {...pos(s.definition),item:isLocal(s)?undefined:s.entry.data,mode,limit,membersOnly,...(mode==="references"?this.filters():{})};
   }
-  private async relation(s:HostSymbol,direction:string) {
-    const answer=await this.index.ask<{entries?:Entry[]}>('si/relation',{...pos(s.definition),
-      item:isLocal(s)?undefined:s.entry.data,direction,sites:true,...(direction==="callers"?this.filters():{})});
+  private related<T>(s:HostSymbol,mode:string,limit?:number,membersOnly=false,stale?:QueryGuard) {
+    return this.index.ask<T[]>('source-onsight/related',this.relatedParams(s,mode,limit,membersOnly),s.definition.uri,stale?.token);
+  }
+  private relationParams(s:HostSymbol,direction:string) {
+    return {...pos(s.definition),item:isLocal(s)?undefined:s.entry.data,direction,sites:true,
+      ...(direction==="callers"?this.filters():{})};
+  }
+  private async relation(s:HostSymbol,direction:string,stale:QueryGuard) {
+    const answer=await this.index.ask<RelationRow>('si/relation',this.relationParams(s,direction),s.definition.uri,stale.token);
     return answer?.entries ?? [];
   }
-  async getReferences(s:HostSymbol,stale:()=>boolean,mode:'callers'|'references') {
+  async prefetch(symbols:HostSymbol[],mode:'callers'|'callees'|'references',stale:QueryGuard) {
+    check(stale);
+    const uri=symbols[0].definition.uri;
+    const rows=new Map<string,RelationRow>();
+    if (mode==='references') {
+      const requests=symbols.map(s=>this.relatedParams(s,mode));
+      const answers=await this.index.ask<Use[][]>('source-onsight/relatedBatch',{requests},uri,stale.token);
+      check(stale);
+      symbols.forEach((s,i)=>rows.set(s.key,{uses:answers[i]}));
+    } else {
+      const requests=symbols.map(s=>this.relationParams(s,mode));
+      const answers=await this.index.ask<RelationRow[]>('source-onsight/relationBatch',{requests},uri,stale.token);
+      check(stale);
+      symbols.forEach((s,i)=>rows.set(s.key,answers[i]));
+    }
+    return rows;
+  }
+  async getReferences(s:HostSymbol,stale:QueryGuard,mode:'callers'|'references',row?:RelationRow) {
     const config=readConfig();
     const items:HostReference[]=[];
     if (mode==='callers' && !isLocal(s)) {
-      const callers=await this.relation(s,'callers');
+      const callers=row?.entries ?? await this.relation(s,'callers',stale);
       check(stale);
       for (const e of callers) {
         const caller=toSymbol(e);
@@ -123,7 +163,7 @@ export class SymbolService {
         }
       }
     } else {
-      const uses=await this.related<Use>(s,'references');
+      const uses=row?.uses ?? await this.related<Use>(s,'references',undefined,false,stale);
       check(stale);
       for (const u of uses) {
         const caller=u.owner?toSymbol(u.owner):undefined;
@@ -139,8 +179,8 @@ export class SymbolService {
     }
     return {items:valid.slice(0,config.maxReferences),truncated:valid.length>config.maxReferences};
   }
-  async getCallees(s:HostSymbol,stale:()=>boolean) {
-    const entries=await this.relation(s,'callees');
+  async getCallees(s:HostSymbol,stale:QueryGuard,row?:RelationRow) {
+    const entries=row?.entries ?? await this.relation(s,'callees',stale);
     check(stale);
     const exclude=readConfig().excludeMacros;
     // Norn reports the macro itself as the immediate callee, but walks
@@ -159,7 +199,8 @@ export class SymbolService {
         if (path.length<6 && children.size<128) {
           let targets=children.get(macro.key);
           if (!targets) {
-            targets=await this.relation(macro,'callees');
+            targets=await this.relation(macro,'callees',stale);
+            check(stale);
             children.set(macro.key,targets);
           }
           if (targets.length) {
@@ -178,26 +219,26 @@ export class SymbolService {
     };
     for (const e of entries) { await walk(e,e,[],new Set()); }
     return expanded.map(e=>({
-      symbol:toSymbol(e),count:e.lines?.length||1,siteName:e.viaMacro||e.through||e.data.name,
+      symbol:toSymbol(e),count:e.sites?.length||e.lines?.length||1,siteName:e.viaMacro||e.through||e.data.name,
       sites:(e.sites??[]).map(site=>({location:location(site),role:'call' as const}))}));
   }
-  async getType(s:HostSymbol,stale:()=>boolean) {
-    const locations=await this.index.ask<Location[]>('textDocument/typeDefinition',pos(s.definition));
+  async getType(s:HostSymbol,stale:QueryGuard) {
+    const locations=await this.index.ask<Location[]>('textDocument/typeDefinition',pos(s.definition),s.definition.uri,stale.token);
     check(stale);
     if (!locations?.length) { return undefined; }
-    const matches=await this.resolve(location(locations[0]));
+    const matches=await this.resolve(location(locations[0]),false,stale);
     return matches.find(sym=>sym.isContainer||sym.isTypedef);
   }
   async getMembers(s:HostSymbol,stale:()=>boolean) {
     const type=s.isVariable?await this.getType(s,stale):s;
     check(stale);
     if (!type) { return []; }
-    const members=await this.related<Entry>(type,'members');
+    const members=await this.related<Entry>(type,'members',undefined,false,stale);
     check(stale);
     return members.map(toSymbol);
   }
   async getDerived(s:HostSymbol,stale:()=>boolean) {
-    const list=await this.related<Entry>(s,'derived');
+    const list=await this.related<Entry>(s,'derived',undefined,false,stale);
     check(stale);
     return list.map(toSymbol);
   }
@@ -229,7 +270,8 @@ export class SymbolService {
   }
   async getDeclarationSites(s:HostSymbol) {
     const hits=this.declarations.get(s.key) ?? await this.resolve(s.definition);
-    return hits.map(symbol=>({symbol,role:symbol.entry.declaration?'declaration':'definition'}));
+    return hits.filter(m=>!s.entry.data.symbolId || m.entry.data.symbolId===s.entry.data.symbolId)
+      .map(symbol=>({symbol,role:symbol.entry.declaration?'declaration':'definition'}));
   }
 
   async getContext(

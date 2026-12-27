@@ -50,7 +50,14 @@ const PANE_STATE_KEY = 'source-onsight.openPanes';
 const MAX_DEPTH = 6;
 const WORD_PATTERN = /[\p{L}_$][\p{L}\p{N}_$]*/u;
 
+interface QueryOrigin {
+  uri:string;
+  key:string;
+  manual:boolean;
+}
+
 interface ContextPaneState {
+  origin?:QueryOrigin;
   context: HostContext;
   symbol: HostSymbol;
   view: ContextViewKind;
@@ -63,6 +70,7 @@ interface ContextPaneState {
 }
 
 class RelationTabState {
+  origin?:QueryOrigin;
   layout: RelationView['layout'] = 'horizontal';
   root?: HostSymbol;
   tree?: HostRelationTree;
@@ -94,7 +102,10 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   private refreshTimer?: NodeJS.Timeout;
   private analysisRevision = 0;
   private lastAnalysisKey = '';
-  private analyzing?: { key: string; revision: number };
+  private analyzing?: {
+    key:string; revision:number; root:string; uri:string; generation:number; version?:number;
+    cancel:vscode.CancellationTokenSource; retry:boolean;
+  };
   private nextRelationId = 0;
   private readonly treeViews = new WeakMap<HostRelationTree, {
     nodeScope: number;
@@ -209,6 +220,10 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
           this.lastEditor = event.textEditor;
           this.onEditorMoved();
         }
+      }),
+      vscode.workspace.onDidChangeTextDocument(({document, contentChanges}) => {
+        // Replacing a qualifier need not move the selection at all.
+        if (contentChanges.length && document===this.activeEditor()?.document) { this.onEditorMoved(); }
       }),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration('source-onsight')) {
@@ -423,23 +438,35 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   }
 
   private invalidateViews(delta?: IndexDelta): void {
-    const relevant = (s?:HostSymbol) => !delta || Boolean(s && (delta.names.has(s.entry.data.name)
+    const inRoot = (uri:string) => !delta ||
+      vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(uri))?.uri.toString()===delta.root;
+    const originChanged = (origin?:QueryOrigin) => Boolean(delta && origin && inRoot(origin.uri) &&
+      (delta.all || delta.uris.has(origin.uri)));
+    const relevant = (s?:HostSymbol) => !delta || Boolean(s && inRoot(s.definition.uri) && (delta.all || delta.names.has(s.entry.data.name)
       || delta.uris.has(s.definition.uri) || (s.declaration && delta.uris.has(s.declaration.uri))));
     const needsRefresh = (tab:RelationTabState) => {
-      if (!delta || relevant(tab.root)) { return true; }
+      if (!delta || originChanged(tab.origin) || relevant(tab.root)) { return true; }
+      if (tab.root && !inRoot(tab.root.definition.uri)) { return false; }
       for (const node of tab.tree?.nodeMap.values() ?? []) {
         if (relevant(node.symbol) || delta.uris.has(node.openLocation.uri) || delta.names.has(node.name)
           || node.sites.some(site=>delta.uris.has(site.location.uri))) { return true; }
       }
       return false;
     };
+    // Never finish a cursor query with nodes from two different snapshots.
+    const running=this.analyzing;
+    if (running && running.revision===this.analysisRevision && delta?.root===running.root &&
+        (running.generation!==delta.generation || running.version!==delta.versions.get(running.uri))) {
+      running.retry=true;
+      running.cancel.cancel();
+    }
     this.service.clearCaches();
     // The caller under the caret can be unchanged while a definition, type
     // or declaration in a different file moves. Preserve each tab's preview.
     const previews = new Set([this.contextState, ...this.relationTabs.map(tab => tab.preview)]);
     for (const preview of previews) {
       if (!preview) { continue; }
-      if (delta && !relevant(preview.symbol) && !relevant(preview.context.typeSymbol)
+      if (delta && !originChanged(preview.origin) && !relevant(preview.symbol) && !relevant(preview.context.typeSymbol)
         && !delta.uris.has(preview.context.fileUri) && !preview.matchSymbols.some(relevant)) { continue; }
       preview.dirty = true;
       if (preview === this.contextState) { this.lastAnalysisKey = ''; }
@@ -455,6 +482,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     const contextPending = () => this.panes.context && !this.contextLocked && !this.state.loading
       && this.contextState?.dirty && !this.contextState.refreshing;
     const pending = (tab: RelationTabState) => this.panes.relation && tab.dirty && !tab.locked && !tab.refreshToken
+      && (tab!==this.tab || !this.state.loading)
       && (tab === this.tab || (this.arrangement !== 'single' && !this.maximized));
     if (!contextPending() && !this.relationTabs.some(pending)) { return; }
     this.refreshTimer = setTimeout(() => {
@@ -467,17 +495,25 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     }, 250);
   }
 
-  /** Refresh the displayed target in place; do not follow a different editor,
-   * replace the active graph, or add a history entry during an index update. */
+  /** Only a still-current cursor query should be rebound. Manual history,
+   * previews, locked panes and background tabs retain their displayed root. */
+  private currentOrigin(origin?:QueryOrigin) {
+    if (!origin || !this.followCursor || this.trackingMode==='off') { return; }
+    const editor=this.activeEditor();
+    if (editor && !editor.document.isClosed && origin.key===this.selectionKey(editor)) { return editor; }
+  }
+
   private async refreshContext(preview: ContextPaneState): Promise<void> {
     preview.dirty = false;
     preview.refreshing = true;
     const stale = () => this.contextState !== preview || this.contextLocked || Boolean(preview.dirty)
       || !this.relationTabs.length;
     try {
-      const symbols = await Promise.all(preview.matchSymbols.map(symbol => this.service.refreshRoot(symbol)));
+      const editor=this.currentOrigin(preview.origin);
+      const resolution=editor && await this.service.resolveEditorSymbol(editor,this.trackingMode,preview.origin!.manual,stale);
+      const symbols = resolution?.matchSymbols ?? await Promise.all(preview.matchSymbols.map(symbol => this.service.refreshRoot(symbol)));
       const symbol = symbols[preview.activeMatch] ?? await this.service.refreshRoot(preview.symbol);
-      const matches = preview.matches.map((match, index) => {
+      const matches = resolution?.matches ?? preview.matches.map((match, index) => {
         const current = symbols[index];
         return current ? { ...match, label: current.name, kindLabel: current.kindLabel, detail: current.detail } : match;
       });
@@ -529,12 +565,14 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     const token = Symbol();
     const previous = tab.tree;
     const stale = () => tab.refreshToken !== token || !this.relationTabs.includes(tab)
-      || tab.tree !== previous || (!manual && tab.locked);
+      || tab.tree !== previous || (!manual && (tab.locked || tab.dirty));
     tab.refreshToken = token;
     tab.dirty = false;
     if (manual) { this.updatePanels(); }
     try {
-      const root = manual && tab.locked
+      const editor = tab===this.tab && !tab.locked && this.currentOrigin(tab.origin);
+      const root = editor ? (await this.service.resolveEditorSymbol(editor,this.trackingMode,tab.origin!.manual,stale)).symbol
+        : manual && tab.locked
         ? await this.lockedRefreshRoot(tab.root, stale)
         : await this.service.refreshRoot(tab.root);
       if (stale()) { return; }
@@ -544,6 +582,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       const tree = await this.builder.build(root, mode, tab.depth, stale);
       if (stale()) { return; }
       tab.root = root;
+      if (manual && tab.locked) { tab.origin=undefined; }
       tab.tree = tree;
       tab.mode = mode;
       this.timing(`relation ${tab.id} ${manual ? 'manual' : 'auto'} nodes=${tree.totalNodes}`, performance.now() - start);
@@ -672,6 +711,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   }
 
   private cancelPendingAnalysis(): void {
+    this.analyzing?.cancel.cancel();
     this.analysisRevision++;
     clearTimeout(this.debounceTimer);
     this.debounceTimer = undefined;
@@ -884,6 +924,9 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     }
 
     this.lastEditor = editor;
+    if (this.analyzing && this.analyzing.key!==this.selectionKey(editor)) {
+      this.analyzing.cancel.cancel();
+    }
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
     }
@@ -906,14 +949,18 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     }
     const key = this.selectionKey(editor);
     if (!manual && key && (this.analyzing?.revision === this.analysisRevision
-      ? this.analyzing.key === key : key === this.lastAnalysisKey)) {
+      ? !this.analyzing.cancel.token.isCancellationRequested && this.analyzing.key===key : key===this.lastAnalysisKey)) {
       return;
     }
 
+    this.analyzing?.cancel.cancel();
     const revision = ++this.analysisRevision;
-    this.analyzing = { key, revision };
+    const origin={uri:editor.document.uri.toString(),key,manual};
+    const snapshot=this.projectIndex.snapshot(origin.uri);
+    const cancel=new vscode.CancellationTokenSource();
+    const analysis=this.analyzing = { key,revision,uri:origin.uri,...snapshot,cancel,retry:false };
     const start = performance.now();
-    const stale = () => revision !== this.analysisRevision;
+    const stale = Object.assign(() => revision !== this.analysisRevision || cancel.token.isCancellationRequested, {token:cancel.token});
     this.state = {
       ...this.state,
       revision,
@@ -965,16 +1012,9 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       if (stale()) {
         return;
       }
-      const previewed = performance.now();
-      if (needRelation) {
-        tree = await this.builder.build(root, mode, depth, stale);
-      }
-      if (stale()) {
-        return;
-      }
-
       if (needContext && this.panes.context && context) {
         this.contextState = {
+          origin,
           context,
           symbol: root,
           view: 'definition',
@@ -983,8 +1023,17 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
           activeMatch: 0,
         };
         this.resetContextHistory();
+        if (needRelation) { this.updatePanels(); }
+      }
+      const previewed = performance.now();
+      if (needRelation) {
+        tree = await this.builder.build(root, mode, depth, stale);
+      }
+      if (stale()) {
+        return;
       }
       if (needRelation && this.panes.relation && tree) {
+        this.tab.origin=origin;
         this.tab.root = root;
         this.tab.tree = tree;
         this.tab.dirty = false;
@@ -1009,9 +1058,18 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       this.timing(`analysis resolve=${(resolved - start).toFixed(1)}ms context=${(previewed - resolved).toFixed(1)}ms `
         + `relation+publish=${(performance.now() - previewed).toFixed(1)}ms`, performance.now() - start);
     } catch (error) {
-      this.handleAnalysisError(error, revision, manual);
+      if (!stale()) { this.handleAnalysisError(error, revision, manual); }
     } finally {
+      const cancelled=cancel.token.isCancellationRequested;
+      cancel.dispose();
       if (this.analyzing?.revision === revision) { this.analyzing = undefined; }
+      if (revision===this.analysisRevision && cancelled) {
+        this.lastAnalysisKey='';
+        this.state.loading=false;
+        if (analysis.retry && !this.debounceTimer && this.activeEditor()===editor && key===this.selectionKey(editor)) {
+          void this.runAnalysis(manual,scope);
+        } else { this.postState(); }
+      }
     }
   }
 
@@ -1156,6 +1214,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       return;
     }
     this.tab.root = symbol;
+    this.tab.origin=undefined;
     if (context) {
       this.contextState = { context, symbol, view: 'definition', matches, matchSymbols, activeMatch };
       this.resetContextHistory();
@@ -1533,6 +1592,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     }
     this.tab.historyIndex = next;
     this.tab.root = entry.root;
+    this.tab.origin=undefined;
     this.tab.mode = entry.mode;
     this.tab.depth = entry.depth;
     this.tab.tree = tree;
@@ -1903,6 +1963,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   }
 
   dispose(): void {
+    this.analyzing?.cancel.cancel();
     this.analysisRevision += 1;
     clearTimeout(this.refreshTimer);
     this.relationTabs.length = 0;

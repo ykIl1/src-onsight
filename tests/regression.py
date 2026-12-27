@@ -37,6 +37,7 @@ def original():
     print('Static linkage, inactive code, callbacks, macros and C++ field lookup passed.')
 
 def extended(root):
+    from bindings import check_bindings
     source = ('int g;\n'
               'int read(int x) { /* 中文😀 */ { int x=1; x++; } return x+x; }\n'
               'int after(void) { {int g=3; g++;} return g; }\n'
@@ -261,6 +262,7 @@ def extended(root):
         assert marker('suffix_marker') and marker('directory_marker') and marker('nested_exclusion_marker')
         assert not any(marker(name) for name in ('restored_build_marker','xml_marker','font_source_marker'))
         print('Startup, live replacement, includes, watcher, empty lists and default restoration passed.')
+        check_bindings(root, send, spot)
         force=send('source-onsight/rebuild')
         assert force['parsed']==force['files'] and force['parsed']>0,force
         print('Unsaved buffer, discard and forced native rebuild passed.')
@@ -272,5 +274,7 @@ def extended(root):
         if p.poll() is None: p.kill();p.wait()
 
 if __name__=='__main__':
+    from scheduler import scheduling
     original()
+    scheduling(BIN)
     with tempfile.TemporaryDirectory(prefix='source-onsight-') as tmp: extended(Path(tmp))

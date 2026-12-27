@@ -5,8 +5,8 @@
 //! call hierarchy (through macros and function pointers), kept up to date as
 //! files are saved. An editor extension is then only what starts this.
 //!
-//! The index is by line: a position is turned into the identifier under it,
-//! and a result into the place that identifier is written on its line.
+//! The index keeps source byte positions. Convert them to UTF-16 at the LSP
+//! boundary; only inferred edges need a fallback when no token was written.
 
 use serde_json::{json, Value};
 use si_core::graph::Graph;
@@ -18,6 +18,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 mod more;
+mod scheduler;
 
 /// Results sent for one request at most.
 const LIMIT: usize = 2000;
@@ -251,17 +252,43 @@ fn display_name(g: &Graph, sym: u32) -> String {
 struct SourceText {
     text: String,
     starts: std::cell::OnceCell<Vec<usize>>,
+    hash: std::cell::OnceCell<u64>,
+    directives: std::cell::OnceCell<u64>,
 }
 
 impl SourceText {
     fn new(text: String) -> Self {
-        Self { text, starts: Default::default() }
+        Self { text, starts: Default::default(), hash: Default::default(), directives: Default::default() }
+    }
+
+    // Publishing a generation visits every open document. Only hash a
+    // particular version once, even during edits in a different document.
+    fn matches(&self, facts: &si_core::model::FileFacts) -> bool {
+        facts.hash == *self.hash.get_or_init(|| si_core::model::FileFacts::source_hash(self.text.as_bytes()))
+    }
+
+    fn directive_shape(&self) -> u64 {
+        *self.directives.get_or_init(|| {
+            let src = if self.text.contains('#') { self.text.as_bytes() } else { &[] };
+            si_core::mask::script(src).skeleton().shape
+        })
+    }
+
+    fn starts(&self) -> &[usize] {
+        self.starts.get_or_init(|| {
+            std::iter::once(0).chain(self.text.match_indices('\n').map(|(i, _)| i + 1)).collect()
+        })
+    }
+
+    fn token_position(&self, offset: u32, name: &str) -> Option<(u32, u32)> {
+        let offset = offset as usize;
+        if !self.text.get(offset..)?.starts_with(name) { return None; }
+        let n = self.starts().partition_point(|&s| s <= offset);
+        Some((n as u32, (offset - self.starts()[n - 1]) as u32))
     }
 
     fn line(&self, index: usize) -> &str {
-        let starts = self.starts.get_or_init(|| {
-            std::iter::once(0).chain(self.text.match_indices('\n').map(|(i, _)| i + 1)).collect()
-        });
+        let starts = self.starts();
         let Some(&start) = starts.get(index) else { return "" };
         let Some(&next) = starts.get(index + 1) else { return &self.text[start..] };
         // Match str::lines: only strip CR when it is followed by LF.
@@ -303,6 +330,7 @@ struct Server {
     /// what was saved (or nothing), and what would change it waits.
     loading: bool,
     waiting: Vec<Value>,
+    schedule: scheduler::Schedule,
 }
 
 /// What changes the index, and so has to wait for there to be one.
@@ -331,33 +359,43 @@ impl Server {
         Some(rel.to_string())
     }
 
-    fn line_text(&mut self, file: &str, line: u32) -> String {
-        if line == 0 { return String::new(); }
+    fn source(&mut self, file: &str) -> &SourceText {
         let path = self.root.join(file);
-        let source = match self.open.get(&path) {
+        match self.open.get(&path) {
             Some(source) => source,
             None => self.lines.entry(file.to_owned()).or_insert_with(|| {
                 let bytes = std::fs::read(&path).unwrap_or_default();
                 SourceText::new(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
             }),
-        };
-        source.line(line as usize - 1).to_owned()
+        }
+    }
+
+    fn line_text(&mut self, file: &str, line: u32) -> String {
+        if line == 0 { return String::new(); }
+        self.source(file).line(line as usize - 1).to_owned()
     }
 
     /// (file, 1-based line, identifier) at a `textDocument` position.
     fn at(&mut self, params: &Value) -> Option<(String, u32, String)> {
+        self.token(params).map(|(file, line, _, _, name)| (file, line, name))
+    }
+
+    /// File, line, byte column and absolute byte offset of the token.
+    fn token(&mut self, params: &Value) -> Option<(String, u32, u32, u32, String)> {
         let path = uri_to_path(params["textDocument"]["uri"].as_str()?);
         let file = self.relative(&path)?;
-        let line = params["position"]["line"].as_u64()? as u32 + 1;
+        let line = u32::try_from(params["position"]["line"].as_u64()?).ok()?.checked_add(1)?;
         let character = params["position"]["character"].as_u64()? as usize;
-        let text = self.line_text(&file, line);
+        let source = self.source(&file);
+        let base = *source.starts().get(line as usize - 1)?;
+        let text = source.line(line as usize - 1);
         let b = text.as_bytes();
-        let at = byte_at(&text, character);
+        let at = byte_at(text, character);
         let asm = si_core::assembly::supports(&file);
         let word = |c| is_ident(c) || (asm && (c == b'.' || c == b'$'));
         let start = (0..at).rev().take_while(|&i| word(b[i])).last().unwrap_or(at);
         let end = (at..b.len()).take_while(|&i| word(b[i])).last().map_or(at, |i| i + 1);
-        (end > start).then(|| (file, line, text[start..end].to_string()))
+        (end > start).then(|| (file, line, start as u32, (base + start) as u32, text[start..end].to_string()))
     }
 
     /// Where `name` is written on a line, as an LSP location: on the
@@ -386,12 +424,24 @@ impl Server {
                 "range": { "start": { "line": l, "character": start }, "end": { "line": l, "character": end } } })
     }
 
+    fn site_location(&mut self, file: &str, line: u32, column: u32, name: &str) -> Value {
+        if column != si_core::model::NONE && line > 0 &&
+            self.source(file).line(line as usize - 1).get(column as usize..).is_some_and(|s| s.starts_with(name)) {
+            self.exact_location(file, line, column, name)
+        } else {
+            self.location(file, line, name)
+        }
+    }
+
     fn sym_location(&mut self, sym: u32) -> Value {
-        let (file, line, name) = {
+        let (file, line, offset, name) = {
             let g = self.g();
             let s = &g.syms[sym as usize];
-            (g.file_path(s.file).to_string(), s.line, g.sym_name(sym).to_string())
+            (g.file_path(s.file).to_string(), s.line, s.offset, g.sym_name(sym).to_string())
         };
+        if let Some((line, column)) = self.source(&file).token_position(offset, &name) {
+            return self.exact_location(&file, line, column, &name);
+        }
         self.location(&file, line, &name)
     }
 
@@ -418,13 +468,32 @@ impl Server {
     /// those in a file no compilation reads only if there is nothing else.
     fn targets(&mut self, params: &Value) -> Vec<u32> {
         if self.local_at(params).is_some() { return Vec::new(); }
-        let Some((file, line, name)) = self.at(params) else { return Vec::new() };
+        let Some((file, line, column, offset, name)) = self.token(params) else { return Vec::new() };
         let hidden = self.hidden();
         let g = self.g();
-        let mut found = si_core::definition_at(g, &file, line, &name);
+        let Some(f) = g.file_id(&file) else { return Vec::new() };
+        let mut found = g.at_token(f, line, column, offset, &name);
+        if found.is_empty() {
+            found = si_core::definition_at(g, &file, line, &name);
+        } else if found.iter().any(|&id| g.syms[id as usize].offset == offset && g.syms[id as usize].file == f) {
+            found = self.same_thing(&found);
+        }
         found.sort_by_key(|&s| (g.syms[s as usize].flags & flag::DECL != 0, s));
         if found.iter().any(|&s| !hidden[g.syms[s as usize].file as usize]) {
             found.retain(|&s| !hidden[g.syms[s as usize].file as usize]);
+        }
+        found
+    }
+
+    /// Switch between a prototype and its definition per symbol. A
+    /// different overload may only have a prototype in this workspace.
+    fn prefer_role(&self, mut found: Vec<u32>, declaration: bool) -> Vec<u32> {
+        if found.len() < 2 { return found; }
+        let g = self.g();
+        let wanted = |s: u32| (g.syms[s as usize].flags & flag::DECL != 0) == declaration;
+        if !found.iter().all(|&s| wanted(s)) {
+            let preferred: Vec<u32> = found.iter().copied().filter(|&s| wanted(s)).collect();
+            found.retain(|&s| wanted(s) || !preferred.iter().any(|&t| g.same_symbol(s, t)));
         }
         found
     }
@@ -433,10 +502,11 @@ impl Server {
     /// it is one: locals are no part of the graph, they are looked up in
     /// the facts of the file, in the function the cursor is in.
     fn local_at(&mut self, params: &Value) -> Option<LocalHit> {
-        let (file, line, name) = self.at(params)?;
-        let text = self.line_text(&file, line);
-        let at = byte_at(&text, params["position"]["character"].as_u64()? as usize);
-        let start = (0..at).rev().take_while(|&i| is_ident(text.as_bytes()[i])).last().unwrap_or(at) as u32;
+        self.local_hit(params, false)
+    }
+
+    fn local_hit(&mut self, params: &Value, with_uses: bool) -> Option<LocalHit> {
+        let (file, line, start, _, name) = self.token(params)?;
         let f = self.session.facts_of(&file)?;
         // Only actual identifier nodes are candidates. This also disambiguates
         // a struct field, a comment, and a same-named local on a single line.
@@ -444,7 +514,9 @@ impl Server {
         let l = f.locals.get(i)?;
         if !l.visible(line, start) || f.name(l.name as usize) != name { return None; }
         let d = f.defs.get(l.scope as usize)?;
-        let uses = f.local_uses.iter().filter(|u| u.0 == i as u32).map(|u| (u.1, u.2)).collect();
+        let uses = if with_uses {
+            f.local_uses.iter().filter(|u| u.0 == i as u32).map(|u| (u.1, u.2)).collect()
+        } else { Vec::new() };
         Some(LocalHit {
             file,
             name,
@@ -777,8 +849,7 @@ impl Server {
     fn prototype_doc(&mut self, sym: u32) -> String {
         let protos: Vec<u32> = {
             let g = self.g();
-            let k = g.syms[sym as usize].kind;
-            g.find(g.sym_name(sym)).iter().copied().filter(|&s| g.syms[s as usize].kind == k && g.syms[s as usize].flags & flag::DECL != 0).take(8).collect()
+            g.find(g.sym_name(sym)).iter().copied().filter(|&s| g.same_symbol(sym, s) && g.syms[s as usize].flags & flag::DECL != 0).take(8).collect()
         };
         for s in protos {
             let (_, doc) = self.written(s);
@@ -791,18 +862,13 @@ impl Server {
 
     /// A hover for what is no macro: its declaration and its comment.
     fn declaration_hover(&mut self, found: Vec<u32>) -> Value {
-        let defs: Vec<u32> = {
-            let g = self.g();
-            let d: Vec<u32> = found.iter().copied().filter(|&s| g.syms[s as usize].flags & flag::DECL == 0).collect();
-            if d.is_empty() { found.clone() } else { d }
-        };
-        let spare = found.first().map_or(String::new(), |&s| self.prototype_doc(s));
+        let defs = self.prefer_role(found, false);
         let mut parts: Vec<String> = Vec::new();
         let mut doc_seen = String::new();
         for &s in defs.iter().take(3) {
             let (code, mut doc) = self.written(s);
             if doc.is_empty() {
-                doc = spare.clone();
+                doc = self.prototype_doc(s);
             }
             let g = self.g();
             let sym = &g.syms[s as usize];
@@ -1293,7 +1359,7 @@ impl Server {
         if complete && picked.len() < MOST / 3 {
             let hidden = self.hidden.clone().unwrap_or_default();
             let g = &self.session.graph;
-            for (_, s) in si_core::search::search(g, word, MOST).into_iter().filter(|h| !hidden.get(g.syms[h.1 as usize].file as usize).copied().unwrap_or(false)) {
+            for (_, s) in si_core::search::visible(g, word, MOST, &hidden) {
                 if picked.len() >= MOST {
                     break;
                 }
@@ -1332,7 +1398,7 @@ impl Server {
     }
 
     /// The operand of an `#include` on a line, and where it is in it.
-    fn include_operand(text: &str) -> Option<(&str, usize, usize)> {
+    fn include_operand(text: &str) -> Option<(&str, bool, usize, usize)> {
         let t = text.trim_start();
         let rest = t.strip_prefix('#')?.trim_start().strip_prefix("include")?;
         let rest = rest.strip_prefix("_next").unwrap_or(rest);
@@ -1343,7 +1409,7 @@ impl Server {
             _ => return None,
         };
         let end = text[at + 1..].find(close)? + at + 1;
-        Some((&text[at + 1..end], at + 1, end))
+        Some((&text[at + 1..end], close == '"', utf16_at(text, at + 1), utf16_at(text, end)))
     }
 
     /// `textDocument/documentLink`: each `#include` to the file it means,
@@ -1355,18 +1421,19 @@ impl Server {
             Some(t) => t.text.clone(),
             None => String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned(),
         };
-        let mut found: Vec<(usize, &str, usize, usize)> = Vec::new();
+        let mut found = Vec::new();
         for (i, line) in text.lines().enumerate() {
-            if let Some((operand, a, e)) = Self::include_operand(line) {
-                found.push((i, operand, a, e));
+            if let Some((operand, quoted, a, e)) = Self::include_operand(line) {
+                found.push((i, (operand, quoted), a, e));
             }
         }
-        let operands: Vec<&str> = found.iter().map(|f| f.1).collect();
-        let targets = si_core::includes_meant(self.g(), &file, &operands);
+        let operands: Vec<_> = found.iter().map(|f| f.1).collect();
+        let targets = self.session.includes_meant(&file, &file, &operands);
         let mut links = Vec::new();
         for ((line, _, a, e), files) in found.iter().zip(targets) {
-            // (One of several: the nearest, as the index takes it.)
-            if let Some(target) = files.first() {
+            // A link can name only one target. Definition can show all
+            // candidates when several compilations read the header differently.
+            if let [target] = files.as_slice() {
                 links.push(json!({ "range": { "start": { "line": line, "character": a }, "end": { "line": line, "character": e } },
                                    "target": path_to_uri(&self.root.join(target)) }));
             }
@@ -1379,8 +1446,8 @@ impl Server {
         if let (Some(path), Some(line)) = (params["textDocument"]["uri"].as_str().map(uri_to_path), params["position"]["line"].as_u64()) {
             if let Some(file) = self.relative(&path) {
                 let text = self.line_text(&file, line as u32 + 1);
-                if let Some((operand, _, _)) = Self::include_operand(&text) {
-                    let files = si_core::includes_meant(self.g(), &file, &[operand]).pop().unwrap_or_default();
+                if let Some((operand, quoted, _, _)) = Self::include_operand(&text) {
+                    let files = self.session.includes_meant(&file, &file, &[(operand, quoted)]).pop().unwrap_or_default();
                     let start = json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } });
                     return json!(files.iter().map(|f| json!({ "uri": path_to_uri(&self.root.join(f)), "range": start })).collect::<Vec<_>>());
                 }
@@ -1389,22 +1456,16 @@ impl Server {
         if let Some(h) = self.local_at(params) {
             return json!([self.exact_location(&h.file, h.line, h.column, &h.name)]);
         }
-        let mut found = self.targets(params);
-        let decl = |g: &Graph, s: u32| g.syms[s as usize].flags & flag::DECL != 0;
-        // The definition, when there is one; else the declarations. On the
-        // definition itself: the declarations, to go back and forth.
-        let defs: Vec<u32> = found.iter().copied().filter(|&s| !decl(self.g(), s)).collect();
-        let here = self.at(params).map(|(file, line, _)| (file, line));
-        let on_def = defs.iter().any(|&d| {
-            let loc = self.sym_location(d);
-            let at = (uri_to_path(loc["uri"].as_str().unwrap_or("")), loc["range"]["start"]["line"].as_u64().unwrap_or(0) as u32 + 1);
-            here.as_ref().is_some_and(|(file, line)| self.relative(&at.0).as_deref() == Some(file) && at.1 == *line)
+        let found = self.targets(params);
+        // On the definition itself go back to the corresponding declaration.
+        let on_def = self.token(params).is_some_and(|(file, _, _, offset, _)| {
+            let g = self.g();
+            found.iter().any(|&d| {
+                let y = g.syms[d as usize];
+                y.flags & flag::DECL == 0 && y.offset == offset && g.file_path(y.file) == file
+            })
         });
-        if on_def && found.iter().any(|&s| decl(self.g(), s)) {
-            found.retain(|&s| decl(self.g(), s));
-        } else if !defs.is_empty() {
-            found = defs;
-        }
+        let found = self.prefer_role(found, on_def);
         json!(found.into_iter().take(LIMIT).map(|s| self.sym_location(s)).collect::<Vec<_>>())
     }
 
@@ -1414,10 +1475,8 @@ impl Server {
         if let Some(h) = self.local_at(params) {
             return json!([self.exact_location(&h.file, h.line, h.column, &h.name)]);
         }
-        let mut found = self.targets(params);
-        if found.iter().any(|&s| self.g().syms[s as usize].flags & flag::DECL != 0) {
-            found.retain(|&s| self.g().syms[s as usize].flags & flag::DECL != 0);
-        }
+        let found = self.targets(params);
+        let found = self.prefer_role(self.same_thing(&found), true);
         json!(found.into_iter().take(LIMIT).map(|s| self.sym_location(s)).collect::<Vec<_>>())
     }
 
@@ -1480,29 +1539,48 @@ impl Server {
     }
 
     fn references(&mut self, params: &Value) -> Value {
-        if let Some(h) = self.local_at(params) {
+        if let Some(h) = self.local_hit(params, true) {
             let declared = params["context"]["includeDeclaration"].as_bool().unwrap_or(true).then_some((h.line,h.column));
             return json!(declared.into_iter().chain(h.uses.iter().copied()).map(|(l,c)|
                 self.exact_location(&h.file, l, c, &h.name)).collect::<Vec<_>>());
         }
+        self.global_references(params, None)
+    }
+
+    fn global_references(&mut self, params: &Value, restrict: Option<&str>) -> Value {
         let targets = self.targets(params);
-        let mut places: Vec<(String, u32, String)> = Vec::new();
-        for &t in &targets {
+        let mut places = Vec::new();
+        let mut declarations = Vec::new();
+        for t in self.same_thing(&targets) {
             let g = self.g();
-            let name = g.sym_name(t).to_string();
-            if params["context"]["includeDeclaration"].as_bool().unwrap_or(true) {
-                let s = &g.syms[t as usize];
-                places.push((g.file_path(s.file).to_string(), s.line, name.clone()));
+            let s = g.syms[t as usize];
+            if params["context"]["includeDeclaration"].as_bool().unwrap_or(true)
+                && restrict.is_none_or(|f| f == g.file_path(s.file)) {
+                declarations.push(t);
             }
-            // A stored function's edge carries the store's line but not its
-            // file, so those are left to the call hierarchy.
-            for e in g.refs_to(t).iter().filter(|e| e.kind() != refkind::BIND) {
-                places.push((g.file_path(g.syms[e.other as usize].file).to_string(), e.line(), name.clone()));
+            // Inferred calls and stores are relationships, not spellings
+            // of the target. Do not project them onto another token.
+            for (e, column) in g.sites_to(t) {
+                if e.kind() == refkind::BIND || column == si_core::model::NONE { continue; }
+                let f = g.syms[e.other as usize].file;
+                if restrict.is_none_or(|path| path == g.file_path(f)) {
+                    places.push((f, e.line(), column, s.name));
+                }
             }
         }
-        places.sort();
+        for t in declarations {
+            let s = self.g().syms[t as usize];
+            let path = self.g().file_path(s.file).to_owned();
+            let name = self.g().sym_name(t).to_owned();
+            let (line, column) = self.source(&path).token_position(s.offset, &name).unwrap_or((s.line, si_core::model::NONE));
+            places.push((s.file, line, column, s.name));
+        }
+        places.sort_unstable();
         places.dedup();
-        json!(places.into_iter().take(LIMIT).map(|(f, l, n)| self.location(&f, l, &n)).collect::<Vec<_>>())
+        let graph = self.session.graph.clone();
+        json!(places.into_iter().take(LIMIT).map(|(file, line, column, name)| {
+            self.site_location(graph.file_path(file), line, column, graph.name(name))
+        }).collect::<Vec<_>>())
     }
 
     /// `si/counterpart`: the header of a source file, or the source of a
@@ -1537,40 +1615,13 @@ impl Server {
     /// the cursor means what it means there: each of its spellings on the
     /// lines the index has it on (the definition, the uses).
     fn document_highlight(&mut self, params: &Value) -> Value {
-        let Some((file, line, name)) = self.at(params) else { return Value::Null };
-        let mut lines: Vec<u32> = vec![line];
-        if let Some(h) = self.local_at(params) {
+        let Some((file, _, _)) = self.at(params) else { return Value::Null };
+        if let Some(h) = self.local_hit(params, true) {
             return json!(std::iter::once((h.line,h.column)).chain(h.uses.iter().copied()).map(|(l,c)|
                 json!({"range": self.exact_location(&h.file, l, c, &h.name)["range"], "kind": 1})).collect::<Vec<_>>());
-        } else {
-            let g = self.g();
-            for t in si_core::definition_at(g, &file, line, &name) {
-                let s = &g.syms[t as usize];
-                if g.file_path(s.file) == file {
-                    lines.push(s.line);
-                }
-                for e in g.refs_to(t).iter().filter(|e| e.kind() != refkind::BIND) {
-                    if g.file_path(g.syms[e.other as usize].file) == file {
-                        lines.push(e.line());
-                    }
-                }
-            }
         }
-        lines.sort_unstable();
-        lines.dedup();
-        let mut out = Vec::new();
-        for l in lines {
-            let text = self.line_text(&file, l);
-            let b = text.as_bytes();
-            for (i, _) in text.match_indices(&name) {
-                let end = i + name.len();
-                if (i == 0 || !is_ident(b[i - 1])) && b.get(end).is_none_or(|&c| !is_ident(c)) {
-                    if self.session.facts_of(&file).is_some_and(|f| f.bound_token(l,i as u32)) { continue; }
-                    out.push(json!({ "range": { "start": { "line": l - 1, "character": utf16_at(&text,i) }, "end": { "line": l - 1, "character": utf16_at(&text,end) } }, "kind": 1 }));
-                }
-            }
-        }
-        json!(out)
+        let refs = self.global_references(params, Some(&file));
+        json!(refs.as_array().into_iter().flatten().map(|r| json!({ "range": r["range"], "kind": 1 })).collect::<Vec<_>>())
     }
 
     /// `si/references`: the references of the name under the cursor, by
@@ -1617,7 +1668,8 @@ impl Server {
     fn workspace_symbols(&mut self, params: &Value) -> Value {
         let query = params["query"].as_str().unwrap_or("");
         // Fragments in any order, initials, letters in order.
-        let syms: Vec<u32> = si_core::search::search(self.g(), query, 400).into_iter().map(|h| h.1).filter(|&s| self.shown(s)).take(200).collect();
+        let hidden = self.hidden();
+        let syms: Vec<u32> = si_core::search::visible(self.g(), query, 200, &hidden).into_iter().map(|h| h.1).collect();
         json!(syms.into_iter().map(|s| self.symbol_info(s)).collect::<Vec<_>>())
     }
 
@@ -1627,7 +1679,7 @@ impl Server {
         let s = &g.syms[sym as usize];
         json!({ "name": display_name(g, sym), "kind": symbol_kind(s.kind), "detail": g.file_path(s.file),
                 "uri": loc["uri"], "range": loc["range"], "selectionRange": loc["range"],
-                "data": { "file": g.file_path(s.file), "line": s.line, "name": g.sym_name(sym) } })
+                "data": { "file": g.file_path(s.file), "line": s.line, "name": g.sym_name(sym), "symbolId": g.symbol_id(sym), "declaration": s.flags & flag::DECL != 0 } })
     }
 
     /// The symbol a call hierarchy item stands for, found again after updates.
@@ -1635,8 +1687,19 @@ impl Server {
         let g = self.g();
         let (file, line, name) = (item["data"]["file"].as_str()?, item["data"]["line"].as_u64()?, item["data"]["name"].as_str()?);
         let all = g.find(name);
-        let here = |&&s: &&u32| g.file_path(g.syms[s as usize].file) == file;
-        all.iter().find(|s| here(s) && g.syms[**s as usize].line as u64 == line).or(all.iter().find(here)).copied()
+        let key = item["data"]["symbolId"].as_str();
+        let decl = item["data"]["declaration"].as_bool();
+        let here = |&&s: &&u32| {
+            let y = g.syms[s as usize];
+            g.file_path(y.file) == file && key.is_none_or(|k| g.symbol_id(s) == k)
+                && decl.is_none_or(|d| d == (y.flags & flag::DECL != 0))
+        };
+        let mut matches = all.iter().filter(here);
+        let first = matches.next().copied()?;
+        if g.syms[first as usize].line as u64 == line || matches.clone().next().is_none() {
+            return Some(first);
+        }
+        matches.find(|&&s| g.syms[s as usize].line as u64 == line).copied()
     }
 
     fn prepare_hierarchy(&mut self, params: &Value) -> Value {
@@ -1645,8 +1708,7 @@ impl Server {
             .into_iter()
             .filter(|&s| matches!(self.g().syms[s as usize].kind, kind::FUNCTION | kind::MACRO))
             .collect();
-        let defs: Vec<u32> = callable.iter().copied().filter(|&s| self.g().syms[s as usize].flags & flag::DECL == 0).collect();
-        let pick = if defs.is_empty() { callable } else { defs };
+        let pick = self.prefer_role(callable, false);
         json!(pick.into_iter().take(16).map(|s| self.hierarchy_item(s)).collect::<Vec<_>>())
     }
 
@@ -1661,17 +1723,18 @@ impl Server {
         let edges: Vec<_> = edges.into_iter().filter(|c| !away(c.caller) && !c.via.is_some_and(away)).collect();
         // other end -> lines of the calls, the first LIMIT of them (`printk`
         // in Linux has half a million)
-        let mut by_other: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut by_other: Vec<(u32, Vec<(u32, u32, u32)>)> = Vec::new();
         let mut at: HashMap<u32, usize> = HashMap::new();
         for c in edges {
             if !matches!(g.syms[c.caller as usize].kind, kind::FUNCTION | kind::MACRO) {
                 continue;
             }
+            let site = (c.line, c.column, c.via.or(c.slot).unwrap_or(if incoming { sym } else { c.caller }));
             match at.get(&c.caller) {
-                Some(&i) => by_other[i].1.push(c.line),
+                Some(&i) => by_other[i].1.push(site),
                 None if by_other.len() < LIMIT => {
                     at.insert(c.caller, by_other.len());
-                    by_other.push((c.caller, vec![c.line]));
+                    by_other.push((c.caller, vec![site]));
                 }
                 None => {}
             }
@@ -1680,10 +1743,11 @@ impl Server {
         for (other, mut lines) in by_other {
             lines.sort_unstable();
             lines.dedup();
-            let ranges: Vec<Value> = lines
-                .iter()
-                .map(|&l| json!({ "start": { "line": l.saturating_sub(1), "character": 0 }, "end": { "line": l.saturating_sub(1), "character": 0 } }))
-                .collect();
+            let file = self.g().file_path(self.g().syms[if incoming { other } else { sym } as usize].file).to_owned();
+            let graph = self.session.graph.clone();
+            let ranges: Vec<Value> = lines.into_iter().map(|(l, c, target)| {
+                self.site_location(&file, l, c, graph.sym_name(target))["range"].take()
+            }).collect();
             let item = self.hierarchy_item(other);
             out.push(if incoming { json!({ "from": item, "fromRanges": ranges }) } else { json!({ "to": item, "fromRanges": ranges }) });
         }
@@ -1694,8 +1758,8 @@ impl Server {
     /// (an editor filters `workspace/symbol` results again by its own rules).
     fn search(&mut self, params: &Value) -> Value {
         let limit = params["limit"].as_u64().unwrap_or(100).min(LIMIT as u64) as usize;
-        let hits = si_core::search::search(self.g(), params["query"].as_str().unwrap_or(""), limit * 2);
-        let hits: Vec<(i32, u32)> = hits.into_iter().filter(|h| self.shown(h.1)).take(limit).collect();
+        let hidden = self.hidden();
+        let hits = si_core::search::visible(self.g(), params["query"].as_str().unwrap_or(""), limit, &hidden);
         Value::Array(hits.into_iter().map(|(score, s)| { let mut v = self.entry(s); v["score"] = json!(score); v }).collect())
     }
 
@@ -1706,7 +1770,7 @@ impl Server {
         let s = &g.syms[sym as usize];
         json!({ "name": display_name(g, sym), "kind": kind::name(s.kind), "file": g.file_path(s.file), "line": s.line,
                 "endLine": s.end_line, "declaration": s.flags & flag::DECL != 0, "uri": loc["uri"], "range": loc["range"],
-                "data": { "file": g.file_path(s.file), "line": s.line, "name": g.sym_name(sym) } })
+                "data": { "file": g.file_path(s.file), "line": s.line, "name": g.sym_name(sym), "symbolId": g.symbol_id(sym), "declaration": s.flags & flag::DECL != 0 } })
     }
 
     /// `si/context`: what the name under the cursor is defined as.
@@ -1716,10 +1780,8 @@ impl Server {
             v["candidates"] = json!(1);
             return v;
         }
-        let mut found = self.targets(params);
-        if found.iter().any(|&s| self.g().syms[s as usize].flags & flag::DECL == 0) {
-            found.retain(|&s| self.g().syms[s as usize].flags & flag::DECL == 0);
-        }
+        let found = self.targets(params);
+        let found = self.prefer_role(found, false);
         let all = found.len();
         match found.first() {
             Some(&s) => {
@@ -1758,7 +1820,7 @@ impl Server {
         let incoming = params["direction"].as_str() != Some("callees");
         // On a parameter or local variable: it is used by its function, on
         // these lines; from the function the tree goes on as for any other.
-        if let Some(h) = (!params["item"].is_object()).then(|| self.local_at(params)).flatten() {
+        if let Some(h) = (!params["item"].is_object()).then(|| self.local_hit(params, true)).flatten() {
             let root = self.local_entry(&h);
             let function = self.item_symbol(&json!({ "data": { "file": h.file, "line": h.function_line, "name": h.function } }));
             let mut entries = Vec::new();
@@ -1805,8 +1867,8 @@ impl Server {
             // A macro is called, and (as a constant, say) just used.
             (true, kind::MACRO) => {
                 let mut all = si_core::callers_through_macros(g, root);
-                let known: std::collections::HashSet<(u32, u32)> = all.iter().map(|c| (c.caller, c.line)).collect();
-                all.extend(si_core::users(g, root).into_iter().filter(|c| !known.contains(&(c.caller, c.line))));
+                let known: std::collections::HashSet<_> = all.iter().map(|c| (c.caller, c.line, c.column)).collect();
+                all.extend(si_core::users(g, root).into_iter().filter(|c| !known.contains(&(c.caller, c.line, c.column))));
                 all
             }
             (true, _) => si_core::users(g, root),
@@ -1823,7 +1885,7 @@ impl Server {
         let mut unique = std::collections::HashSet::new();
         // (other end, macro, member or variable, pointer) -> (lines, certain),
         // the first LIMIT of them
-        let mut groups: Vec<((u32, Option<u32>, Option<u32>, bool), Vec<u32>, bool)> = Vec::new();
+        let mut groups: Vec<((u32, Option<u32>, Option<u32>, bool), Vec<(u32, u32)>, bool)> = Vec::new();
         let mut at: HashMap<(u32, Option<u32>, Option<u32>, bool), usize> = HashMap::new();
         for c in edges {
             // A function is called from code; anything else may also be
@@ -1835,25 +1897,26 @@ impl Server {
             if let Some(limit) = max_sites {
                 if unique.len() >= limit { break; }
                 if c.line == 0 || (params["excludeMacros"] == true && key.1.is_some()) ||
-                   source_onsight::excluded(g, c.caller, params) || !unique.insert((key, c.line)) { continue; }
+                   source_onsight::excluded(g, c.caller, params) || !unique.insert((key, c.line, c.column)) { continue; }
             }
             match at.get(&key) {
                 Some(&i) => {
-                    groups[i].1.push(c.line);
+                    groups[i].1.push((c.line, c.column));
                     groups[i].2 &= !c.ambiguous;
                 }
                 None if groups.len() < max_sites.unwrap_or(LIMIT) => {
                     at.insert(key, groups.len());
-                    groups.push((key, vec![c.line], !c.ambiguous));
+                    groups.push((key, vec![(c.line, c.column)], !c.ambiguous));
                 }
                 None => {}
             }
         }
         let mut entries = Vec::new();
-        for ((other, via, slot, pointer), mut lines, certain) in groups {
-            lines.sort_unstable();
-            lines.dedup();
-            lines.retain(|&l| l != 0);
+        for ((other, via, slot, pointer), mut sites, certain) in groups {
+            sites.sort_unstable();
+            sites.dedup();
+            sites.retain(|&(l, _)| l != 0);
+            let lines: Vec<u32> = sites.iter().map(|&(l, _)| l).collect();
             let names = { let g = self.g(); (via.map(|m| g.sym_name(m).to_string()), slot.map(|m| g.sym_name(m).to_string())) };
             // The lines are in the caller's file.
             let site_file = { let g = self.g(); g.file_path(g.syms[if incoming { other } else { root } as usize].file).to_string() };
@@ -1863,7 +1926,7 @@ impl Server {
             if params["sites"] == true {
                 let target = names.0.clone().or_else(|| names.1.clone()).unwrap_or_else(||
                     self.g().sym_name(if incoming { root } else { other }).to_owned());
-                v["sites"] = Value::Array(lines.iter().map(|&l| self.location(&site_file, l, &target)).collect());
+                v["sites"] = Value::Array(sites.iter().map(|&(l, c)| self.site_location(&site_file, l, c, &target)).collect());
             }
             v["viaMacro"] = json!(names.0);
             v["through"] = json!(names.1);
@@ -1970,7 +2033,7 @@ impl Server {
         v["limited"] = json!(self.session.stats.limited_expansions);
         v["skipped"] = json!(si_core::skipped_files());
         v["ms"] = json!(up.extract_ms + up.link_ms);
-        v
+        self.publish(v, true)
     }
 
     /// Include both ends of old and new edges. A new caller of an
@@ -2000,12 +2063,20 @@ impl Server {
         paths.sort_unstable();
         paths.dedup();
         if paths.is_empty() { return; }
+        self.begin_update(paths);
+    }
+
+    fn finish_update(&mut self, session: Session, up: si_core::session::Update) {
+        let paths = self.schedule.paths.take().expect("an update was running");
         let mut names = std::collections::BTreeSet::new();
-        let broad = paths.len()>128 || self.affected(&paths, &mut names);
-        let skipped = si_core::skipped_files();
-        let up = self.session.update(&paths);
+        let broad = paths.len() > 128 || self.affected(&paths, &mut names);
+        let inputs = up.added != 0 || up.removed != 0 || paths.iter().filter_map(|p| self.relative(p)).any(|rel| {
+            let names = |f: &si_core::model::FileFacts| f.include_operands()
+                .filter(|(n,_)| !si_core::is_source(n)).map(|(n,_)| n.to_owned()).collect::<Vec<_>>();
+            self.session.facts_of(&rel).map(names) != session.facts_of(&rel).map(names)
+        });
+        self.session = session;
         trace(|| format!("  updated {} files: {} parsed, {:.0} ms", paths.len(), up.extracted, up.extract_ms + up.link_ms));
-        if skipped == si_core::skipped_files() && up.extracted == 0 && up.removed == 0 && up.added == 0 && up.changed == 0 { return; }
         self.lines.clear();
         self.listing = [None, None];
         self.hidden = None;
@@ -2016,6 +2087,7 @@ impl Server {
             result["uris"] = json!(paths.iter().map(|p| path_to_uri(p)).collect::<Vec<_>>());
             result["names"] = json!(names);
         }
+        let result = self.publish(result, inputs);
         write_message(&mut std::io::stdout(), &json!({"jsonrpc":"2.0","method":"source-onsight/changed","params":result}));
     }
 
@@ -2036,7 +2108,8 @@ impl Server {
             .iter()
             .map(|&s| {
                 let sym = &g.syms[s as usize];
-                json!({ "name": q.name(g, s), "kind": kind::name(sym.kind), "declaration": sym.flags & flag::DECL != 0, "file": g.file_path(sym.file), "line": sym.line })
+                json!({ "name": q.name(g, s), "kind": kind::name(sym.kind), "declaration": sym.flags & flag::DECL != 0, "file": g.file_path(sym.file), "line": sym.line,
+                    "data": { "file": g.file_path(sym.file), "line": sym.line, "name": g.sym_name(s), "symbolId": g.symbol_id(s), "declaration": sym.flags & flag::DECL != 0 } })
             })
             .collect();
         json!({ "total": all.len(), "offset": offset, "items": items })
@@ -2077,6 +2150,9 @@ impl Server {
     /// `si/place`: where exactly the name of the symbol defined on `line`
     /// of `file` is written (a listing does not carry columns).
     fn place(&mut self, params: &Value) -> Value {
+        if params["data"]["symbolId"].is_string() {
+            return self.item_symbol(params).map_or(Value::Null, |id| self.sym_location(id));
+        }
         let (file, line, name) =
             (params["file"].as_str().unwrap_or(""), params["line"].as_u64().unwrap_or(1) as u32, params["name"].as_str().unwrap_or(""));
         self.location(file, line, name)
@@ -2159,6 +2235,12 @@ impl Server {
             "callHierarchy/outgoingCalls" => self.calls(params, false),
             "source-onsight/resolve" => self.resolve_all(params),
             "source-onsight/related" => self.related(params),
+            "source-onsight/relatedBatch" | "source-onsight/relationBatch" => {
+                let one = if method == "source-onsight/relatedBatch" { "source-onsight/related" } else { "si/relation" };
+                let rows = params["requests"].as_array()?;
+                if rows.len() > LIMIT { return None; }
+                Value::Array(rows.iter().map(|p| self.request(one, p).unwrap_or(Value::Null)).collect())
+            }
             "si/search" => self.search(params),
             "si/context" => self.context(params),
             "si/relation" => self.relation(params),
@@ -2176,7 +2258,7 @@ impl Server {
             }
             "source-onsight/localUses" => {
                 let mut uses = Vec::new();
-                if let Some(h) = self.local_at(params) {
+                if let Some(h) = self.local_hit(params, true) {
                     for (l, c) in h.uses {
                         let site = self.exact_location(&h.file, l, c, &h.name);
                         uses.push(json!({"site":site,"text":self.line_text(&h.file,l)}));
@@ -2218,9 +2300,7 @@ impl Server {
                     .unwrap_or(Value::Null);
                 // Another configuration: what was worked out of the old one goes.
                 if params["params"]["name"] == "switch_configuration" {
-                    self.lines.clear();
-                    self.listing = [None, None];
-                    self.hidden = None;
+                    self.config_changed();
                 }
                 answer
             }
@@ -2240,9 +2320,9 @@ impl Server {
                 let up = self.session.sync();
                 self.synced(up)
             }
-            "si/status" => json!({ "skipped":si_core::skipped_files(), "files": self.session.files(), "symbols": self.g().syms.len(), "edges": self.g().out.len(),
+            "si/status" => self.tag(json!({ "skipped":si_core::skipped_files(), "files": self.session.files(), "symbols": self.g().syms.len(), "edges": self.g().edge_count(),
                                    "loaded": self.opened.0, "parsed": self.opened.1, "loading": self.loading, "limited": self.session.stats.limited_expansions,
-                                   "cache": self.session.cache_dir().map(|d| d.to_string_lossy().into_owned()) }),
+                                   "cache": self.session.cache_dir().map(|d| d.to_string_lossy().into_owned()) }), true),
             "shutdown" => {
                 // The graph as it is now, for the next start to begin with.
                 // And whatever of a first index is not saved yet.
@@ -2257,17 +2337,41 @@ impl Server {
     }
 
     fn notification(&mut self, method: &str, params: &Value) {
-        let doc = || params["textDocument"]["uri"].as_str().map(uri_to_path)
+        let document = params["textDocument"]["uri"].as_str().map(uri_to_path)
             .and_then(|p| self.relative(&p)).map(|rel| self.root.join(rel));
+        let doc = || document.clone();
+        if let Some(path) = doc() {
+            if let Some(version) = params["textDocument"]["version"].as_i64() {
+                if method == "textDocument/didChange" && self.schedule.docs.get(&path).is_some_and(|&v| v >= version) {
+                    return;
+                }
+                self.schedule.docs.insert(path.clone(), version);
+            }
+            if method == "textDocument/didClose" {
+                self.schedule.pending.remove(&path);
+                self.schedule.dirty.remove(&path);
+                self.schedule.docs.remove(&path);
+                self.schedule.indexed.remove(&path);
+            }
+        }
         match method {
             "textDocument/didOpen" => {
                 if let (Some(path), Some(text)) = (doc(), params["textDocument"]["text"].as_str()) {
-                    self.open.insert(path, SourceText::new(text.to_owned()));
+                    let source = SourceText::new(text.to_owned());
+                    if self.relative(&path).and_then(|r| self.session.facts_of(&r)).is_some_and(|f| source.matches(f)) {
+                        self.schedule.record(&path);
+                    } else {
+                        self.schedule.indexed.remove(&path);
+                        self.schedule.pending.insert(path.clone());
+                    }
+                    self.open.insert(path, source);
                 }
             }
             "textDocument/didChange" => {
                 // The editor batches index updates through source-onsight/buffers.
                 if let (Some(path), Some(text)) = (doc(), params["contentChanges"].as_array().and_then(|c| c.last()).and_then(|c| c["text"].as_str())) {
+                    self.schedule.pending.insert(path.clone());
+                    self.schedule.dirty.insert(path.clone());
                     self.open.insert(path, SourceText::new(text.to_owned()));
                 }
             }
@@ -2281,6 +2385,8 @@ impl Server {
             }
             "textDocument/didSave" => {
                 if let Some(path) = doc() {
+                    self.schedule.pending.remove(&path);
+                    self.schedule.dirty.remove(&path);
                     self.session.buffer(path.clone(), None);
                     self.update(vec![path]);
                 }
@@ -2290,10 +2396,19 @@ impl Server {
                 for item in params["changes"].as_array().into_iter().flatten() {
                     let Some(rel) = item["uri"].as_str().map(uri_to_path).and_then(|p| self.relative(&p)) else { continue };
                     let path = self.root.join(&rel);
+                    if let Some(&version) = self.schedule.docs.get(&path) {
+                        if item["version"].as_i64().is_some_and(|v| v < version) { continue; }
+                    }
                     let text = if item["dirty"] == true && self.session.scope().contains(&rel) {
                         self.open.get(&path).map(|s| s.text.clone())
                     } else { None };
+                    self.schedule.pending.remove(&path);
+                    if text.is_some() { self.schedule.dirty.insert(path.clone()); }
+                    else { self.schedule.dirty.remove(&path); }
                     if self.session.buffer(path.clone(), text) { paths.push(path); }
+                    else if self.open.get(&path).is_some_and(|doc| self.session.facts_of(&rel).is_some_and(|f| doc.matches(f))) {
+                        self.schedule.record(&path);
+                    }
                 }
                 self.update(paths);
             }
@@ -2310,6 +2425,8 @@ impl Server {
 
 /// What the main loop waits for.
 enum Event {
+    Updated(Box<(Session, si_core::session::Update)>),
+    WriterFailed(Box<dyn std::any::Any + Send>),
     Message(Value),
     /// The index, read or made.
     Preview(Box<Session>),
@@ -2444,7 +2561,7 @@ pub fn run(
                 std::thread::spawn(move || hold(&at, events));
             }
             start_index(dir.clone(), have, params["initializationOptions"]["fastPreview"] == true, None);
-            *server = Some(Server { session, opened: (0, 0), root: dir, open: HashMap::new(), lines: HashMap::new(), listing: [None, None], hidden: None, alongside: params["initializationOptions"]["alongside"].as_bool().unwrap_or(false), loading: true, waiting: Vec::new() });
+            *server = Some(Server { session, opened: (0, 0), root: dir, open: HashMap::new(), lines: HashMap::new(), listing: [None, None], hidden: None, alongside: params["initializationOptions"]["alongside"].as_bool().unwrap_or(false), loading: true, waiting: Vec::new(), schedule: scheduler::Schedule::new(events.clone()) });
             let mut capabilities = json!({
                 "textDocumentSync": { "openClose": true, "change": 1, "save": true },
                 "definitionProvider": true, "declarationProvider": true, "typeDefinitionProvider": true, "implementationProvider": true, "referencesProvider": true,
@@ -2467,6 +2584,19 @@ pub fn run(
         }
         if method == "exit" {
             return false;
+        }
+        if let Some(s) = server {
+            if method == "$/cancelRequest" {
+                if let Some(at) = s.waiting.iter().position(|r| r.get("id").is_some_and(|id| id == &params["id"])) {
+                    s.waiting.remove(at);
+                    write_message(out, &json!({"jsonrpc":"2.0","id":params["id"],"error":{"code":-32800,"message":"Request cancelled"}}));
+                }
+                return true;
+            }
+            if s.defer(&method, params) {
+                s.enqueue(msg);
+                return true;
+            }
         }
         match (server, id) {
             // (An agent's tool waits for the index, as with `norn mcp`.)
@@ -2497,7 +2627,7 @@ pub fn run(
     };
     loop {
         // With nothing asked, what is not saved yet is, a little at a time.
-        let saving = server.as_ref().is_some_and(|s| !s.loading && s.session.unsaved());
+        let saving = server.as_ref().is_some_and(|s| !s.loading && !s.schedule.busy() && s.session.unsaved());
         let event = if saving {
             match inbox.try_recv() {
                 Ok(event) => event,
@@ -2519,17 +2649,16 @@ pub fn run(
         let answer = |s: &mut Server, msg: &Value| {
             let answer = crate::mcp::message(msg, Some(&s.root), |tool, args| crate::mcp::Tools::new(&s.root, &mut s.session).call(tool, args)).unwrap_or(Value::Null);
             if msg["params"]["name"] == "switch_configuration" {
-                s.lines.clear();
-                s.listing = [None, None];
-                s.hidden = None;
+                s.config_changed();
             }
             answer
         };
         match event {
+            Event::WriterFailed(panic) => std::panic::resume_unwind(panic),
             Event::Closed => break,
             Event::Held(held) => _held = Some(held),
             Event::Agent(msg, tx) => match &mut server {
-                Some(s) if !(s.loading && msg["method"] == "tools/call") => {
+                Some(s) if !(s.schedule.busy() || s.loading && msg["method"] == "tools/call") => {
                     let _ = tx.send(answer(s, &msg));
                 }
                 _ => agents_waiting.push((msg, tx)),
@@ -2537,6 +2666,19 @@ pub fn run(
             Event::Message(msg) => {
                 if !handle(&mut server, msg, &mut out) {
                     break;
+                }
+            }
+            Event::Updated(done) => {
+                let Some(s) = &mut server else { continue };
+                let (session, up) = *done;
+                s.finish_update(session, up);
+                for msg in std::mem::take(&mut s.waiting) {
+                    handle(&mut server, msg, &mut out);
+                }
+                if let Some(s) = server.as_mut().filter(|s| !s.schedule.busy() && !s.loading) {
+                    for (msg, tx) in agents_waiting.drain(..) {
+                        let _ = tx.send(answer(s, &msg));
+                    }
                 }
             }
             Event::Preview(first) => {
@@ -2547,6 +2689,7 @@ pub fn run(
                 s.hidden = None;
                 let data = json!({"files":s.session.files(),"symbols":s.g().syms.len(),
                     "limited":s.session.stats.limited_expansions,"loading":true});
+                let data = s.publish(data, true);
                 write_message(&mut out, &json!({"jsonrpc":"2.0","method":"source-onsight/preview","params":data}));
             }
             Event::Opened(opened, request) => {
@@ -2565,8 +2708,15 @@ pub fn run(
                 s.listing = [None, None];
                 // (Made of the stand-in's files, if asked for while it stood.)
                 s.hidden = None;
-                let ready = json!({ "skipped":si_core::skipped_files(), "files": s.session.files(), "symbols": s.g().syms.len(), "edges": s.g().out.len(), "loaded": up.loaded, "parsed": up.extracted,
+                s.schedule.indexed.clear();
+                // Rebuild starts from disk. Reapply dirty buffers even for
+                // clients that do not resubmit them on si/ready.
+                s.schedule.pending.extend(s.schedule.dirty.iter().cloned());
+                let paths = s.flush_pending();
+                if !paths.is_empty() { s.session.update(&paths); }
+                let ready = json!({ "skipped":si_core::skipped_files(), "files": s.session.files(), "symbols": s.g().syms.len(), "edges": s.g().edge_count(), "loaded": up.loaded, "parsed": up.extracted,
                     "limited":s.session.stats.limited_expansions, "ms":up.extract_ms + up.link_ms });
+                let ready = s.publish(ready, true);
                 if let Some(id) = request {
                     write_message(&mut out, &json!({"jsonrpc":"2.0","id":id,"result":ready}));
                 }
@@ -2575,7 +2725,7 @@ pub fn run(
                 for msg in std::mem::take(&mut s.waiting) {
                     handle(&mut server, msg, &mut out);
                 }
-                if let Some(s) = &mut server {
+                if let Some(s) = server.as_mut().filter(|s| !s.schedule.busy() && !s.loading) {
                     for (msg, tx) in agents_waiting.drain(..) {
                         let _ = tx.send(answer(s, &msg));
                     }

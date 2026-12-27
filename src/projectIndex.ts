@@ -1,7 +1,9 @@
 import * as vscode from 'vscode';
+import { availableParallelism } from 'node:os';
 import { LanguageClient, State, type LanguageClientOptions } from 'vscode-languageclient/node';
 import { indexExclusions } from './indexExclusions';
 import { watchGitHead } from './gitChanges';
+import { ClangdVerifier } from './clangd';
 import type { IndexStatus } from './indexCoverage';
 
 function readExclusions(folder: vscode.WorkspaceFolder) {
@@ -14,18 +16,42 @@ export interface Location {
   range: { start: {line: number; character: number}; end: {line: number; character: number} };
 }
 export interface Entry extends Location {
-  data: { file: string; name: string; line: number };
+  clangd?:'confirmed'|'different';
+  data: { file: string; name: string; line: number; symbolId?:string };
   name: string; file: string; line: number; endLine: number; kind: string;
   declaration: boolean; type?: string;
   sites?: Location[]; lines?: number[]; viaMacro?: string; through?: string; pointer?: boolean; certain?: boolean;
 }
 interface Stats { files: number; symbols: number; loading?: boolean; error?: string;
+  generation?:number; versions?:Record<string,number>; extraInputs?:string[]; includeNames?:string[];
   skipped?:number; limited?:number; ms?:number; parsed?:number; changed?:number; uris?:string[]; names?:string[] }
-export interface IndexDelta { uris:Set<string>; names:Set<string> }
+export interface IndexDelta {
+  root: string;
+  generation: number;
+  versions: ReadonlyMap<string, number>;
+  all: boolean;
+  uris: Set<string>;
+  names: Set<string>;
+}
 function logging() { return vscode.workspace.getConfiguration('source-onsight').get<boolean>('performanceLogging',false); }
 interface Scope { include: string[]; exclude: string[] }
 const glob = '**/*.{c,h,C,H,cpp,hpp,cxx,hxx,cc,hh,c++,h++,ipp,inl,tcc,ixx,cppm,asm,ASM,s,S,inc,INC}';
 const accepted = /\.(?:[cChH]|cc|hh|[ch](?:pp|xx|\+\+)|ipp|inl|tcc|ixx|cppm|[sS]|asm|ASM|inc|INC)$/;
+function inputKey(uri:vscode.Uri) {
+  return process.platform==='win32' ? uri.fsPath.toLowerCase() : uri.fsPath;
+}
+
+// Keep new build descriptions discoverable before they reach the native
+// manifest. Existing config inputs can live in otherwise excluded folders.
+export function isBuildInput(path: string): boolean {
+  const parts=path.replace(/\\/g,'/').toLowerCase().split('/');
+  const name=parts.pop();
+  if (name==='config.json' && parts.length===1 && parts[0]==='.source-onsight') { return true; }
+  if (name==='autoconf.h' && parts.slice(-2).join('/')==='include/generated') { return true; }
+  if (!name || parts.length>3 || parts.some(d=>d==='node_modules' || d==='target' || (d.startsWith('.') && d!=='.vscode'))) { return false; }
+  return ['.cproject','.config','c_cpp_properties.json','compile_commands.json','compile_flags.txt',
+    'platformio.ini','cmakelists.txt','makefile','gnumakefile'].includes(name) || /\.(?:uvprojx?|ewp|vcxproj|mk)$/.test(name);
+}
 const status = (phase: IndexStatus['phase'], current = 0, total = 0): IndexStatus => ({
   phase, current, total, percent: total ? Math.floor(current * 100 / total) : 0,
   skipped: 0, failed: 0, pending: total - current,
@@ -33,6 +59,7 @@ const status = (phase: IndexStatus['phase'], current = 0, total = 0): IndexStatu
 
 class Engine {
   private readonly client: LanguageClient;
+  private readonly clangd: ClangdVerifier;
   private readonly watcher: vscode.FileSystemWatcher;
   private readonly handles: vscode.Disposable[] = [];
   private readonly started: Promise<void>;
@@ -42,6 +69,13 @@ class Engine {
   private exclusions: ReturnType<typeof indexExclusions>;
   private dirty=new Set<string>();
   private files=new Set<string>();
+  private extraInputs=new Set<string>();
+  private needsSync=false;
+  private flushing?:Promise<void>;
+  private syncingFiles?:Promise<void>;
+  generation=0;
+  private includeNames=new Set<string>();
+  private versions=new Map<string,number>();
   private preview=false;
   private progressLabel?: vscode.Disposable;
   private closed = false;
@@ -49,14 +83,37 @@ class Engine {
   private readonly indexed = new Promise<void>(resolve => { this.ready = resolve; });
 
   constructor(readonly folder: vscode.WorkspaceFolder, bin: string, private log: vscode.OutputChannel,
-              private progress: (s: IndexStatus) => void, private changed: (delta?:IndexDelta) => void) {
+              private progress: (s: IndexStatus) => void, private changed: (delta:IndexDelta) => void) {
     this.exclusions = readExclusions(folder);
+    this.clangd = new ClangdVerifier(folder,log,uri=>this.belongs(uri));
     const pattern = new vscode.RelativePattern(folder, glob);
-    this.watcher = vscode.workspace.createFileSystemWatcher(pattern);
+    // One subscription per root, including nonstandard names such as *.def and
+    // extensionless includes. queue() filters before scheduling any work.
+    this.watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder,'**/*'));
+    const roots = vscode.workspace.workspaceFolders?.filter(f=>f.uri.scheme==='file').length ?? 1;
+    const args = ['lsp', folder.uri.fsPath];
+    if (roots>1) { args.unshift('--threads',String(Math.max(1,Math.floor(availableParallelism()/roots)))); }
     this.client = new LanguageClient('source-onsight.' + folder.index, 'Source Onsight · ' + folder.name,
-      { command: bin, args: ['lsp', folder.uri.fsPath], options: {cwd: folder.uri.fsPath} },
+      { command: bin, args, options: {cwd: folder.uri.fsPath} },
       { workspaceFolder: folder, documentSelector: [{scheme:'file', pattern}] as vscode.DocumentSelector as LanguageClientOptions['documentSelector'], outputChannel: log,
-        middleware: { provideHover: (document, position, token, next) =>
+        middleware: {
+          // LanguageClient has already flushed its pending full didChange here.
+          // Commit all pending versions before a cross-file query. A second
+          // document may just have gained a new reference to the target.
+          sendRequest: async (type, params, token, next) => {
+            const method=typeof type==='string'?type:type.method;
+            const uri=(params as {textDocument?:{uri?:string}})?.textDocument?.uri;
+            if (/^source-onsight\/(resolve|related|relatedBatch|relationBatch|localUses|fileSymbols)$/.test(method)
+                || /^si\/(context|relation|references|assignments|locals|symbols|search)$/.test(method)
+                || (uri && /^textDocument\/(definition|declaration|typeDefinition|implementation|references|rename|prepareRename)$/.test(method))) {
+              if (method==='textDocument/prepareRename' || method==='textDocument/rename') {
+                await this.flushFiles();
+              }
+              await this.flush();
+            }
+            return this.clangd.verify(method,params,()=>next(type,params,token),token);
+          },
+          provideHover: (document, position, token, next) =>
           vscode.workspace.getConfiguration('source-onsight', document.uri).get<boolean>('hover', false) ? next(document, position, token) : null },
         initializationOptions: () => ({followBuildConfig:true,fastPreview:true,...this.indexOptions()}) });
     this.handles.push(
@@ -70,14 +127,12 @@ class Engine {
         log.appendLine(folder.name+' · 快速预览 '+JSON.stringify(stats));
         this.ready();
         this.progress(status('preview',stats.files,stats.files));
-        this.changed();
+        this.publish(stats);
       }),
       this.client.onNotification('source-onsight/changed', (stats: Stats) => {
         if (logging()) { log.appendLine('[perf] index '+stats.ms?.toFixed(1)+'ms parsed='+stats.parsed+' changed='+stats.changed); }
         this.report(stats);
-        this.changed(stats.uris && stats.names ? {
-          uris:new Set(stats.uris.map(u=>vscode.Uri.parse(u).toString())),names:new Set(stats.names)
-        } : undefined);
+        this.publish(stats);
       }),
       this.client.onNotification('si/ready', (stats: Stats) => {
         this.preview=false;
@@ -90,12 +145,14 @@ class Engine {
         this.ready();
         if (stats.error) { this.progress({...status('error'),error:stats.error}); return; }
         this.report(stats);
-        this.changed();
+        this.publish(stats);
       }),
       this.client.onDidChangeState(e => {
+        if (e.newState === State.Starting) { this.generation=0; this.versions.clear(); }
         if (e.newState === State.Stopped) { this.ready(); }
       }),
       vscode.workspace.onDidChangeConfiguration(e=>{
+        if (e.affectsConfiguration('source-onsight.clangd',folder.uri)) { this.clangd.configure(); }
         if (e.affectsConfiguration('source-onsight.index',folder.uri) || e.affectsConfiguration('source-onsight.maxIndexFileSize',folder.uri)) {
           this.exclusions = readExclusions(folder);
           clearTimeout(this.settingsTimer);
@@ -139,29 +196,79 @@ class Engine {
       if (this.closed || !this.dirty.size) { return; }
       try {
         await this.wait();
-        // VS Code can send the dirty-state event just after the content
-        // event. Take the authoritative state at dispatch, including undo.
-        const docs=new Map(vscode.workspace.textDocuments.map(doc=>[doc.uri.toString(),doc]));
-        const changes=[...this.dirty.keys()].map(uri=>({uri,dirty:docs.get(uri)?.isDirty===true}));
-        this.dirty.clear();
-        if (changes.length) { await this.client.sendNotification('source-onsight/buffers',{changes}); }
+        await this.flush();
       } catch(e) { this.log.appendLine(String(e)); }
     },400);
   }
+  private async flush() {
+    while (this.flushing) { await this.flushing; }
+    if (this.closed || !this.dirty.size) { return; }
+    // A dirty-state event may follow a text event. Read both at dispatch,
+    // including when undo restores the on-disk content.
+    const changes=vscode.workspace.textDocuments.filter(doc=>this.dirty.has(doc.uri.toString()))
+      .map(doc=>({uri:doc.uri.toString(),dirty:doc.isDirty,version:doc.version}));
+    for (const {uri} of changes) { this.dirty.delete(uri); }
+    if (!changes.length) { return; }
+    this.flushing=this.client.sendNotification('source-onsight/buffers',{changes});
+    try { await this.flushing; }
+    catch (error) {
+      for (const {uri} of changes) { this.dirty.add(uri); }
+      throw error;
+    } finally { this.flushing=undefined; }
+  }
+  indexedVersion(uri:string) { return this.versions.get(uri); }
+  private publish(stats:Stats) {
+    if (this.closed || (stats.generation!==undefined && stats.generation<this.generation)) { return; }
+    if (stats.generation!==undefined) { this.generation=stats.generation; }
+    if (stats.versions) {
+      this.versions=new Map(Object.entries(stats.versions).map(([u,v])=>[vscode.Uri.parse(u).toString(),v]));
+    }
+    // Remember previously indexed inputs too, so recreating a deleted
+    // header can make it discoverable again.
+    for (const u of stats.extraInputs ?? []) { this.extraInputs.add(inputKey(vscode.Uri.parse(u))); }
+    if (stats.extraInputs) { this.clangd.setInputs(stats.extraInputs); }
+    if (stats.includeNames) { this.includeNames=new Set(stats.includeNames.map(n=>n.toLowerCase())); }
+    this.changed({
+      root:this.folder.uri.toString(),generation:this.generation,versions:this.versions,
+      all:!stats.uris || !stats.names,uris:new Set(stats.uris?.map(u=>vscode.Uri.parse(u).toString())),
+      names:new Set(stats.names),
+    });
+  }
   queue(uri:vscode.Uri) {
-    if (!this.belongs(uri)) { return; }
-    this.files.add(uri.toString());
+    if (this.closed || uri.scheme!=='file') { return; }
+    const extra=this.extraInputs.has(inputKey(uri));
+    const relative=vscode.workspace.asRelativePath(uri,false);
+    const generated=this.includeNames.size>0 && this.includeNames.has(relative.split(/[\\/]/).pop()!.toLowerCase())
+      && !this.ignores(uri) && !/^\.source-onsight[\\/]cache[\\/]/i.test(relative);
+    const build=extra || generated || isBuildInput(relative);
+    if (build) {
+      if (vscode.workspace.getWorkspaceFolder(uri)?.uri.toString()!==this.folder.uri.toString()) { return; }
+      this.needsSync=true;
+    } else if (this.belongs(uri)) { this.files.add(uri.toString()); }
+    else { return; }
     clearTimeout(this.pending);
     this.pending=setTimeout(async ()=>{
       if (this.closed) { return; }
       try {
         await this.wait();
-        const changes=[...this.files].map(uri=>({uri,type:2}));
-        this.files.clear();
-        // The native server checks existence and content, including renames.
-        if (changes.length) { await this.client.sendNotification('workspace/didChangeWatchedFiles',{changes}); }
+        await this.flushFiles();
       } catch(e) { this.log.appendLine(String(e)); }
     },220);
+  }
+  private async flushFiles() {
+    while (this.syncingFiles) { await this.syncingFiles; }
+    if (this.closed || (!this.files.size && !this.needsSync)) { return; }
+    const changes=[...this.files].map(uri=>({uri,type:2}));
+    this.files.clear();
+    // A configuration sync checks every source as well, including removals.
+    this.syncingFiles=this.needsSync ? this.sync() :
+      this.client.sendNotification('workspace/didChangeWatchedFiles',{changes});
+    this.needsSync=false;
+    try { await this.syncingFiles; }
+    catch (error) {
+      this.needsSync=true;
+      throw error;
+    } finally { this.syncingFiles=undefined; }
   }
   private report(stats: Stats) {
     if (stats.error) { throw new Error(stats.error); }
@@ -179,10 +286,14 @@ class Engine {
     await this.indexed;
     if (this.closed || !this.client.isRunning()) { throw new Error('Norn 语言服务已停止'); }
   }
-  async ask<T>(method: string, params: unknown): Promise<T> {
+  async ask<T>(method: string, params: unknown, token?:vscode.CancellationToken): Promise<T> {
     await this.wait();
     const started=performance.now();
-    try { return await this.client.sendRequest<T>(method,params as object); }
+    try {
+      const result=await this.client.sendRequest<T>(method,params as object,token);
+      if (method==='si/status' && result) { Object.assign(result,{clangd:this.clangd.status()}); }
+      return result;
+    }
     finally {
       if (logging()) {
         const p=params as {mode?:string;direction?:string};
@@ -191,17 +302,19 @@ class Engine {
     }
   }
   async sync(scope?: Scope, force=false) {
+    this.clangd.reset();
     this.progress(status('updating'));
     try {
-      this.report(await this.ask<Stats>(scope ? 'si/setScope' : force ? 'source-onsight/rebuild' : 'si/sync', scope ?? this.indexOptions()));
+      const stats=await this.ask<Stats>(scope ? 'si/setScope' : force ? 'source-onsight/rebuild' : 'si/sync', scope ?? this.indexOptions());
+      this.report(stats);
       // A dirty document can re-enter the scope without another edit. Forced
       // rebuilds already restore unsaved buffers in the si/ready handler.
       if (!force) {
         const changes = vscode.workspace.textDocuments.filter(doc => doc.isDirty && this.belongs(doc.uri))
-          .map(doc => ({uri:doc.uri.toString(), dirty:true}));
+          .map(doc => ({uri:doc.uri.toString(), dirty:true, version:doc.version}));
         if (changes.length) { await this.client.sendNotification('source-onsight/buffers',{changes}); }
       }
-      this.changed();
+      this.publish(stats);
     } catch (e) {
       this.progress(this.preview?status('preview'):{...status('error'),error:String(e)});
       throw e;
@@ -209,6 +322,7 @@ class Engine {
   }
   async stop() {
     this.closed = true;
+    this.clangd.reset();
     this.progressLabel?.dispose();
     clearTimeout(this.edits);
     clearTimeout(this.settingsTimer);
@@ -225,7 +339,10 @@ class Engine {
 export class ProjectIndex {
   private engines = new Map<string, Engine>();
   private progress = new vscode.EventEmitter<IndexStatus>();
-  private updated = new vscode.EventEmitter<IndexDelta|undefined>();
+  private updated = new vscode.EventEmitter<IndexDelta>();
+  private byFolder = new Map<string,IndexStatus>();
+  private activeFolder?:string;
+  private readonly editorListener:vscode.Disposable;
   private git:vscode.Disposable;
   readonly onProgress = this.progress.event;
   readonly onUpdated = this.updated.event;
@@ -233,6 +350,15 @@ export class ProjectIndex {
   private shutdown?: Promise<void>;
   private readonly folders: vscode.Disposable;
   constructor(private context: vscode.ExtensionContext, private log: vscode.OutputChannel) {
+    const select=(editor?:vscode.TextEditor)=>{
+      const root=editor && vscode.workspace.getWorkspaceFolder(editor.document.uri);
+      if (!root || root.uri.scheme!=='file') { return; }
+      this.activeFolder=root.uri.toString();
+      this.indexStatus=this.byFolder.get(this.activeFolder) ?? status('idle');
+      this.progress.fire(this.indexStatus);
+    };
+    select(vscode.window.activeTextEditor);
+    this.editorListener=vscode.window.onDidChangeActiveTextEditor(select);
     this.git=watchGitHead(
       ()=>{ for (const engine of this.engines.values()) { void engine.sync().catch(e=>log.appendLine(String(e))); } },
       text=>log.appendLine(text),uris=>{
@@ -246,6 +372,8 @@ export class ProjectIndex {
         const key = folder.uri.toString();
         void this.engines.get(key)?.stop();
         this.engines.delete(key);
+        this.byFolder.delete(key);
+        if (this.activeFolder===key) { this.activeFolder=undefined; }
       }
       void this.ensureIndexed().catch(err => log.appendLine(String(err)));
     });
@@ -263,7 +391,10 @@ export class ProjectIndex {
     if (!engine) {
       if (this.shutdown) { throw new Error('Source Onsight 已停止'); }
       const bin = this.context.asAbsolutePath('bin/source-onsight-engine.exe');
+      this.activeFolder ??= key;
       engine = new Engine(folder, bin, this.log, s => {
+        this.byFolder.set(key,s);
+        if (this.activeFolder!==key) { return; }
         this.indexStatus = s;
         this.progress.fire(s);
       }, delta => this.updated.fire(delta));
@@ -279,10 +410,24 @@ export class ProjectIndex {
   }
   async ensureIndexed() {
     const folders = (vscode.workspace.workspaceFolders ?? []).filter(f => f.uri.scheme === 'file');
-    await Promise.all(folders.map(f => this.get(f).wait()));
+    folders.sort((a,b)=>Number(b.uri.toString()===this.activeFolder)-Number(a.uri.toString()===this.activeFolder));
+    // Explicit user queries still start the selected folder immediately.
+    const worker=async()=>{
+      while (!this.shutdown && folders.length) {
+        const folder=folders.shift()!;
+        if (vscode.workspace.workspaceFolders?.some(f=>f.uri.toString()===folder.uri.toString())) {
+          await this.get(folder).wait().catch(err=>this.log.appendLine(String(err)));
+        }
+      }
+    };
+    await Promise.all([worker(),worker()]);
   }
-  ask<T>(method: string, params: unknown, uri?: string) {
-    return this.select(uri ?? (params as {textDocument?:Location})?.textDocument?.uri).ask<T>(method,params);
+  snapshot(uri:string) {
+    const engine=this.select(uri);
+    return {root:engine.folder.uri.toString(),generation:engine.generation,version:engine.indexedVersion(uri)};
+  }
+  ask<T>(method: string, params: unknown, uri?: string, token?:vscode.CancellationToken) {
+    return this.select(uri ?? (params as {textDocument?:Location})?.textDocument?.uri).ask<T>(method,params,token);
   }
   async sync() { await this.select().sync(); }
   async rebuild(fallback?: vscode.TextEditor) {
@@ -358,6 +503,7 @@ export class ProjectIndex {
   dispose() {
     this.git.dispose();
     this.folders.dispose();
+    this.editorListener.dispose();
     this.progress.dispose();
     this.updated.dispose();
     void this.stop();

@@ -97,6 +97,86 @@ fn a_request_before_the_index_is_ready_does_not_break_one_after() {
 }
 
 #[test]
+fn saving_an_include_updates_watched_inputs_and_definition_without_sync() {
+    let dir = std::env::temp_dir().join(format!("norn-lsp-generated-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("a.cpp");
+    let uri = format!("file:///{}", source.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+    std::fs::write(&source, "int a() { return 0; }\n").unwrap();
+    std::fs::write(dir.join("defs.def"), "static int user_added() { return 1; }\n").unwrap();
+    let mut s = Server::start(&dir);
+    s.ask(0, "initialize", json!({"rootUri":null,"capabilities":{}})).unwrap();
+    s.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+    let initial = s.ask(1, "si/sync", json!({})).unwrap();
+    assert_eq!(initial["files"], 1);
+    std::fs::write(&source, "#include \"defs.def\"\nint a() { return user_added(); }\n").unwrap();
+    s.send(json!({"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":uri}}}));
+    let at = json!({"textDocument":{"uri":uri},"position":{"line":1,"character":19}});
+    let defs = s.ask(2, "textDocument/definition", at).unwrap();
+    assert!(defs[0]["uri"].as_str().unwrap().ends_with("/defs.def"), "{defs}");
+    let status = s.ask(3, "si/status", json!({})).unwrap();
+    assert_eq!(status["files"], 2);
+    assert!(status["extraInputs"].as_array().unwrap().contains(&defs[0]["uri"]));
+    std::fs::write(&source, "int a() { return 0; }\n").unwrap();
+    s.send(json!({"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":uri,"type":2}]}}));
+    s.ask(4, "textDocument/documentLink", json!({"textDocument":{"uri":uri}})).unwrap();
+    let status = s.ask(5, "si/status", json!({})).unwrap();
+    assert_eq!(status["files"], 1);
+    assert_eq!(status["extraInputs"], json!([]));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn document_links_and_definition_follow_the_compilation_include_path() {
+    let dir = std::env::temp_dir().join(format!("norn-lsp-include-{}", std::process::id()));
+    for sub in ["dev", "sim", ""] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+        std::fs::write(dir.join(sub).join("board.h"), "int test(void);\n").unwrap();
+        if !sub.is_empty() {
+            std::fs::write(dir.join(sub).join("ops.def"), "static inline int read_ops(void) { return 0; }\n").unwrap();
+        }
+    }
+    std::fs::write(dir.join("compile_commands.json"), json!([
+        {"file":"a.c","arguments":["gcc","-Idev","a.c"]},
+        {"file":"b.c","arguments":["gcc","-Isim","b.c"]}
+    ]).to_string()).unwrap();
+    std::fs::write(dir.join("shared.h"), "#include <board.h>\n#include <ops.def>\n").unwrap();
+    for unit in ["a.c", "b.c"] {
+        std::fs::write(dir.join(unit), "#include <board.h>\n#include \"board.h\"\n#include \"shared.h\"\nint f(void) { return read_ops(); }\n").unwrap();
+    }
+    let doc = |name: &str| {
+        let path = dir.join(name).to_string_lossy().replace('\\', "/");
+        json!({"textDocument":{"uri":format!("file:///{}", path.trim_start_matches('/'))},
+               "position":{"line":0,"character":11}})
+    };
+    let mut s = Server::start(&dir);
+    s.ask(0, "initialize", json!({"rootUri":null,"capabilities":{}})).unwrap();
+    s.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+    s.ask(1, "si/sync", json!({})).unwrap();
+    for (unit, target) in [("a.c", "/dev/board.h"), ("b.c", "/sim/board.h")] {
+        let links = s.ask(2, "textDocument/documentLink", doc(unit)).unwrap();
+        assert!(links[0]["target"].as_str().unwrap().ends_with(target), "{links}");
+        assert!(links[1]["target"].as_str().unwrap().ends_with(&format!("/{}/board.h", dir.file_name().unwrap().to_string_lossy())), "{links}");
+        let defs = s.ask(3, "textDocument/definition", doc(unit)).unwrap();
+        assert_eq!(defs[0]["uri"], links[0]["target"]);
+        assert_eq!(defs.as_array().unwrap().len(), 1);
+        let mut at = doc(unit);
+        at["position"] = json!({"line":3,"character":24});
+        let ops = s.ask(6, "textDocument/definition", at).unwrap();
+        assert_eq!(ops.as_array().unwrap().len(), 1, "{ops}");
+        assert!(ops[0]["uri"].as_str().unwrap().ends_with(&target.replace("board.h", "ops.def")));
+    }
+    let defs = s.ask(4, "textDocument/definition", doc("shared.h")).unwrap();
+    assert_eq!(defs.as_array().unwrap().len(), 2, "{defs}");
+    assert!(defs[0]["uri"].as_str().unwrap().ends_with("/dev/board.h"));
+    assert!(defs[1]["uri"].as_str().unwrap().ends_with("/sim/board.h"));
+    assert_eq!(s.ask(5, "textDocument/documentLink", doc("shared.h")), Some(json!([])));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_agents_tool_asked_through_the_editor_waits_for_the_index() {
     let dir = std::env::temp_dir().join(format!("norn-lsp-mcp-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

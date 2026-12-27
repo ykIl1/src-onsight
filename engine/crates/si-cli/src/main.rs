@@ -301,7 +301,7 @@ fn index(root: &Path, out: &Path, stores: &str, stride: usize, options: &si_core
     let facts_bytes: usize = facts.iter().map(FileFacts::heap_bytes).sum();
 
     let t = Instant::now();
-    let options = &si_core::link::Options { readings: si_core::readings_of(&conditions), not_built: conditions.not_built().to_vec(), given: si_core::given_of(&conditions), ..options.clone() };
+    let options = &si_core::link::Options { commands: conditions.commands.clone(), readings: si_core::readings_of(&conditions), not_built: conditions.not_built().to_vec(), given: si_core::given_of(&conditions), ..options.clone() };
     let (g, ls) = si_core::link::link_with(&facts, options);
     let link_ms = ms(t);
 
@@ -681,7 +681,7 @@ fn bench_incr(root: &Path, n: usize, seed: u64) -> Value {
     // The graph is held from one link to the next, as a session holds it:
     // the memory reported at the end is that of an index in use.
     let (mut g, _) = si_core::link::link_cached(&facts, &options, &mut cache);
-    let edges = g.out.len();
+    let edges = g.edge_count();
 
     let mut ex = si_core::extract::Extractor::new();
     let mut rng = Rng(seed | 1);
@@ -701,7 +701,7 @@ fn bench_incr(root: &Path, n: usize, seed: u64) -> Value {
         let t2 = Instant::now();
         steps = json!({ "files_resolved": stats.resolved_files, "includes": stats.include_ms, "expand": stats.expand_ms, "intern": stats.intern_ms, "syms": stats.syms_ms,
                         "resolve": stats.resolve_ms, "csr": stats.csr_ms });
-        assert_eq!(g.out.len(), edges, "relink of unchanged content must be stable");
+        assert_eq!(g.edge_count(), edges, "relink of unchanged content must be stable");
         extract_ns.push((t1 - t0).as_nanos() as u64);
         link_ns.push((t2 - t1).as_nanos() as u64);
         total_ns.push((t2 - t0).as_nanos() as u64);

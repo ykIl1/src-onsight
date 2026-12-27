@@ -1,4 +1,4 @@
-param([string]$ExtensionPath,[string]$CodePath)
+param([string]$ExtensionPath,[string]$CodePath,[string]$ClangdPath)
 $ErrorActionPreference='Stop'
 $project = Split-Path $PSScriptRoot
 if (!$ExtensionPath) { $ExtensionPath=$project }
@@ -7,11 +7,30 @@ $dir=Join-Path ([IO.Path]::GetTempPath()) ('source-onsight-host-'+[guid]::NewGui
 $work=Join-Path $dir 'sample'
 New-Item -ItemType Directory -Path $work | Out-Null
 Copy-Item -Path "$PSScriptRoot\*.c","$PSScriptRoot\*.cpp","$PSScriptRoot\*.s" -Destination $work
+'-DSWITCH_BUILD=0' | Set-Content -Encoding ascii -LiteralPath "$work\compile_flags.txt"
+'int board_before;' | Set-Content -Encoding ascii -LiteralPath "$work\board.def"
+'int other_target(void) { return 42; }' | Set-Content -Encoding ascii -LiteralPath "$work\provider.c"
+'int other_call(void) { return other_target(); }' | Set-Content -Encoding ascii -LiteralPath "$work\client.c"
+@('#include "board.def"', '#include "later.def"', '#if SWITCH_BUILD', 'int switch_enabled;', '#else', 'int switch_disabled;', '#endif') | Set-Content -Encoding ascii -LiteralPath "$work\options.c"
+@(
+  'int leaf(void) { return 0; }',
+  'int branch_a(void) { return leaf(); }',
+  'int branch_b(void) { return leaf(); }',
+  'int tree_root(void) { return branch_a()+branch_b(); }'
+) | Set-Content -Encoding ascii -LiteralPath "$work\batch.c"
 $old=$env:SOURCE_ONSIGHT_TEST
+$oldClangd=$env:SOURCE_ONSIGHT_TEST_CLANGD
 $env:SOURCE_ONSIGHT_TEST='1'
 $env:SOURCE_ONSIGHT_LOG=Join-Path $dir 'result.log'
 Write-Host $dir
 try {
+  if ($ClangdPath) {
+    $settings=Join-Path $dir 'user\User'
+    New-Item -ItemType Directory -Path $settings | Out-Null
+    $clangd=(Resolve-Path -LiteralPath $ClangdPath).Path
+    @{ 'source-onsight.clangd.path'=$clangd } | ConvertTo-Json | Set-Content -LiteralPath "$settings\settings.json" -Encoding utf8
+    $env:SOURCE_ONSIGHT_TEST_CLANGD='1'
+  } else { $env:SOURCE_ONSIGHT_TEST_CLANGD=$null }
   $arguments=@('--new-window','--disable-extensions','--disable-workspace-trust','--skip-welcome','--skip-release-notes','--disable-updates','--disable-telemetry',
    "--user-data-dir=""$dir\user""","--extensions-dir=""$dir\extensions""","--extensionDevelopmentPath=""$ExtensionPath""","--extensionTestsPath=""$PSScriptRoot\host.cjs""","""$work""")
   $proc = Start-Process -FilePath $code -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir\stdout.txt" -RedirectStandardError "$dir\stderr.txt"
@@ -26,5 +45,6 @@ try {
   }
 } finally {
   $env:SOURCE_ONSIGHT_TEST=$old
+  $env:SOURCE_ONSIGHT_TEST_CLANGD=$oldClangd
   Remove-Item Env:SOURCE_ONSIGHT_LOG -ErrorAction SilentlyContinue
 }

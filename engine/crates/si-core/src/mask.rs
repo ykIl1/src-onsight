@@ -365,7 +365,7 @@ pub fn source_of(per_file: &[Vec<Define>], paths: &[String]) -> crate::cond::Sou
     }
     // What a compilation starts from: a file that is not a header, or a
     // header nothing here includes (it is somebody's, out of sight).
-    let roots: Vec<u32> = (0..n as u32).filter(|&i| !crate::is_header(&paths[i as usize]) || up[i as usize].is_empty()).collect();
+    let roots: Vec<u32> = (0..n as u32).filter(|&i| !crate::indexed_header(&paths[i as usize]) || up[i as usize].is_empty()).collect();
     // What is said of each tested name, and where.
     #[derive(Default)]
     struct Said<'a> {
@@ -1118,7 +1118,7 @@ impl MacroSets {
                     // turn: what is included in quotes (the headers a file
                     // is made with, `"aout-target.h"`), not in angle
                     // brackets (the system's, the project's own for all).
-                    let source = !crate::is_header(&paths[f as usize]);
+                    let source = !crate::indexed_header(&paths[f as usize]);
                     let most = if source { WIDELY_READ_FROM_SOURCE } else { WIDELY_READ };
                     let quoted = |list: &[Included], from: usize| -> Vec<u32> { list.iter().skip(from).filter(|(_, system)| !*system).flat_map(|(t, _)| t).copied().collect() };
                     let mut after: Vec<u32> = quoted(&includes[f as usize], from as usize);
@@ -2906,6 +2906,9 @@ fn lexer<'a>(src: &'a [u8], transparent: &'a MacroSets, conditions: &'a Conditio
         if end > 0 && !conditions.settles(&rest[..end]) {
             local.insert(rest[..end].to_vec(), None);
         }
+    }
+    if let Some(command) = path.and_then(|p| conditions.commands.get(p)) {
+        command.seed(conditions, &mut local);
     }
     Lexer {
         file: path.and_then(|p| conditions.source()?.file(p)),

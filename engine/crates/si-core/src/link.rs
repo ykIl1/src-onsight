@@ -52,7 +52,8 @@ fn ms(t: Instant) -> f64 {
 /// The adjacency lists the other way round: for each symbol, the edges
 /// that end at it, in the order of where they start. `next` is scratch,
 /// as long as `off`.
-fn transposed(n: usize, off: &[u32], adj: &[EdgeHalf], mut next: Vec<u32>) -> (Vec<u32>, Vec<EdgeHalf>) {
+fn transposed(n: usize, off: &[u32], adj: &[EdgeHalf], columns: &crate::graph::Columns, mut next: Vec<u32>)
+    -> (Vec<u32>, Vec<EdgeHalf>, crate::graph::Columns) {
     let mut back_off = vec![0u32; n + 1];
     for e in adj {
         back_off[e.other as usize + 1] += 1;
@@ -61,15 +62,20 @@ fn transposed(n: usize, off: &[u32], adj: &[EdgeHalf], mut next: Vec<u32>) -> (V
         back_off[i + 1] += back_off[i];
     }
     next.copy_from_slice(&back_off);
+    let mut back_columns = crate::graph::Columns::new(adj.len());
     let mut back = vec![EdgeHalf { other: 0, meta: 0 }; adj.len()];
     for from in 0..n {
-        for e in &adj[off[from] as usize..off[from + 1] as usize] {
+        let a = off[from] as usize;
+        for (offset, e) in adj[a..off[from + 1] as usize].iter().enumerate() {
+            let i = a + offset;
             let slot = &mut next[e.other as usize];
+            back_columns.set(*slot as usize, columns.get(i));
             back[*slot as usize] = EdgeHalf { other: from as u32, meta: e.meta };
             *slot += 1;
         }
     }
-    (back_off, back)
+    back_columns.finish();
+    (back_off, back, back_columns)
 }
 
 fn dir_of(path: &str) -> &str {
@@ -262,6 +268,7 @@ pub(crate) fn outside(path: &str, folders: &[String]) -> bool {
 /// What the build knows and the sources do not say.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
+    pub commands: std::sync::Arc<crate::cond::Commands>,
     /// `(from, to)`: an `#include` of a file named `from` reads `to`
     /// instead, for headers the build generates from a template
     /// (`bfd.h` from `bfd-in2.h`).
@@ -280,8 +287,8 @@ pub struct Options {
 /// build's `-I` list (see [`Options`]).
 pub(crate) struct Includes<'a> {
     paths: Vec<&'a str>,
-    by_path: FxHashMap<&'a str, u32>,
-    by_base: FxHashMap<&'a str, Vec<u32>>,
+    by_path: crate::cond::IncludePaths<'a>,
+    by_base: FxHashMap<std::borrow::Cow<'a, str>, Vec<u32>>,
     /// Every folder a file is in, as `a/b`.
     dirs: FxHashSet<&'a str>,
     /// Per file, whether it is in a folder the build does not compile.
@@ -291,10 +298,10 @@ pub(crate) struct Includes<'a> {
 impl<'a> Includes<'a> {
     pub(crate) fn new(paths: impl IntoIterator<Item = &'a str>) -> Includes<'a> {
         let paths: Vec<&str> = paths.into_iter().collect();
-        let by_path = paths.iter().enumerate().map(|(i, p)| (*p, i as u32)).collect();
-        let mut by_base: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
+        let by_path = crate::cond::IncludePaths::new(paths.iter().copied());
+        let mut by_base: FxHashMap<_, Vec<u32>> = FxHashMap::default();
         for (i, p) in paths.iter().enumerate() {
-            by_base.entry(p.rsplit('/').next().unwrap_or(p)).or_default().push(i as u32);
+            by_base.entry(crate::cond::path_key(p.rsplit('/').next().unwrap_or(p))).or_default().push(i as u32);
         }
         let dirs = paths.iter().flat_map(|p| p.match_indices('/').map(move |(i, _)| &p[..i])).collect();
         let outside = vec![false; paths.len()];
@@ -307,6 +314,34 @@ impl<'a> Includes<'a> {
         self
     }
 
+    /// The same search is used for indexing, definition and document links.
+    /// In a shared header each reader can select a different file.
+    pub(crate) fn configured(&self, includer: &str, operand: &str, quoted: bool,
+                             commands: &[&crate::cond::Command], out: &mut Vec<u32>) -> bool {
+        let start = out.len();
+        let mut fallback = commands.is_empty();
+        for command in commands {
+            if let Some(id) = command.find(includer, operand, quoted, |p| self.by_path.get(p).copied()) {
+                out.push(id);
+            } else {
+                fallback = true;
+            }
+        }
+        if fallback { self.resolve(includer, operand, out); }
+        if commands.len() > 1 {
+            out[start..].sort_unstable();
+            let mut end = start;
+            for i in start..out.len() {
+                if end == start || out[end - 1] != out[i] {
+                    out[end] = out[i];
+                    end += 1;
+                }
+            }
+            out.truncate(end);
+        }
+        out.len() > start
+    }
+
     /// The files `operand`, written in an `#include` of `includer`, may
     /// mean. Pushed onto `out`; false if there is none.
     pub(crate) fn resolve(&self, includer: &str, operand: &str, out: &mut Vec<u32>) -> bool {
@@ -316,11 +351,12 @@ impl<'a> Includes<'a> {
             return true;
         }
         let tail = join("", operand);
+        let tail = crate::cond::path_key(&tail);
         let base = tail.rsplit('/').next().unwrap_or(&tail);
         let paths = &self.paths;
         let matches = |id: &&u32| {
-            let p = paths[**id as usize];
-            p == tail || p.ends_with(&tail) && p.as_bytes()[p.len() - tail.len() - 1] == b'/'
+            let p = crate::cond::path_key(paths[**id as usize]);
+            p == tail || p.ends_with(tail.as_ref()) && p.as_bytes()[p.len() - tail.len() - 1] == b'/'
         };
         let cands: Vec<u32> = self.by_base.get(base).into_iter().flatten().filter(matches).copied().collect();
         // The folder the operand is looked up from (`include/` for
@@ -356,7 +392,7 @@ impl<'a> Includes<'a> {
         // (Of a source file only: a header is read with its includers'
         // `-I`s, and Linux's `include/` would find `tools/include/`'s
         // copies of its own headers through it.)
-        let source = !crate::is_header(includer);
+        let source = !crate::indexed_header(includer);
         // (Of several, the outermost: `<rpc/util.h>` from `src/wallet/rpc/`
         // is `src/`'s, the `-I` of all; `src/wallet/` has its own headers
         // as `<wallet/...>`.)
@@ -404,12 +440,31 @@ impl<'a> Includes<'a> {
 }
 
 /// Returns the edges twice: all of them, and those not under an `#if`.
-fn include_edges(files: &[FileFacts], aliases: &[(String, String)], not_built: &[String], stats: &mut LinkStats) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+fn include_edges(files: &[&FileFacts], options: &Options, stats: &mut LinkStats) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+    let (commands, aliases, not_built) = (&options.commands, &options.include_aliases, &options.not_built);
     let found = Includes::new(files.iter().map(|f| f.path.as_str())).not_built(not_built);
+    let readers = commands.readers(&options.readings);
+    let paths: FxHashMap<_, _> = if readers.is_empty() { FxHashMap::default() } else {
+        options.readings.paths.iter().enumerate().map(|(i, p)| (p.as_str(), i)).collect()
+    };
     let edges: Vec<(Vec<u32>, u64, Vec<u32>)> = files
         .par_iter()
         .map(|f| {
             let (mut out, mut sure, mut missing) = (Vec::new(), Vec::new(), 0);
+            let command = commands.get(&f.path);
+            let searches = if let Some(cmd) = command { vec![cmd] }
+            else if let Some(i) = paths.get(f.path.as_str()).copied().filter(|_| !f.includes.is_empty()) {
+                readers.iter().filter(|(_, bits)| bits.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0))
+                    .map(|(cmd, _)| *cmd).collect()
+            } else { Vec::new() };
+            if let Some(c) = command {
+                for path in c.forced() {
+                    if let Some(&id) = found.by_path.get(path.as_str()) {
+                        out.push(id);
+                        sure.push(id);
+                    }
+                }
+            }
             for (k, &inc) in f.includes.iter().enumerate() {
                 let before = out.len();
                 let always = !f.include_conditional.get(k).copied().unwrap_or(false);
@@ -419,10 +474,10 @@ fn include_edges(files: &[FileFacts], aliases: &[(String, String)], not_built: &
                     (dir.is_empty() || dir.ends_with('/')).then(|| format!("{dir}{to}"))
                 });
                 let operand = renamed.as_deref().unwrap_or(written);
-                if !found.resolve(&f.path, operand, &mut out) {
+                if !found.configured(&f.path, operand, f.include_quoted.get(k).copied().unwrap_or(true), &searches, &mut out) {
                     missing += 1;
                 }
-                if always {
+                if always && (searches.len() <= 1 || out.len() == before + 1) {
                     sure.extend_from_slice(&out[before..]);
                 }
             }
@@ -862,6 +917,7 @@ struct Cpp {
     arity: FxHashMap<u32, (u8, u8)>,
     /// (Function, position) -> the class of the parameter there.
     params: FxHashMap<(u32, u32), u32>,
+    builtin_params: FxHashMap<(u32, u8), crate::overload::Type>,
     /// The constructors that convert nothing.
     explicit: FxHashSet<u32>,
     /// A macro -> what it passes its arguments on to: (the function or
@@ -905,6 +961,9 @@ impl Cpp {
                 let chain = remap[fi][chain as usize];
                 let sym = (base + def as usize) as u32;
                 owner.insert(sym, chain);
+                // Fields need their full scope for implicit this->field
+                // lookup, but must not shadow non-member lookup in nearest().
+                if g.syms[sym as usize].kind == kind::FIELD { continue; }
                 if !c.namespaces.contains(&own) {
                     c.class_of.insert(sym, own);
                 }
@@ -926,6 +985,7 @@ impl Cpp {
             }
             c.arity.extend(f.cxx().arity.iter().map(|&(def, least, most)| ((base + def as usize) as u32, (least, most))));
             c.params.extend(f.cxx().params.iter().map(|&(def, at, t)| (((base + def as usize) as u32, at), remap[fi][t as usize])));
+            c.builtin_params.extend(f.cxx().builtin_params.iter().map(|&(def, at, ty)| (((base + def as usize) as u32, at), ty)));
             c.explicit.extend(f.cxx().explicit.iter().map(|&def| (base + def as usize) as u32));
             for w in &f.cxx().forwards {
                 let qual = if w.qual == NONE { NONE } else { remap[fi][w.qual as usize] };
@@ -971,34 +1031,27 @@ impl Cpp {
                 c.virtuals.insert((class, s.name));
             }
         }
-        // Default arguments are written where a function is declared, not
-        // where it is defined apart: a definition takes as few as a
-        // declaration of the name in its class with as many parameters.
-        let mut fewest: FxHashMap<(u32, u32, u8), u8> = FxHashMap::default();
+        // Defaults and explicit apply to one overload, even where another
+        // overload or another namespace uses the same number of arguments.
+        let mut fewest = FxHashMap::default();
         for (&sym, &(least, most)) in &c.arity {
-            let s = &g.syms[sym as usize];
-            if s.flags & flag::DECL != 0 && least < most {
-                let e = fewest.entry((c.class(sym), s.name, most)).or_insert(least);
-                *e = (*e).min(least);
+            if g.syms[sym as usize].flags & flag::DECL != 0 && least < most {
+                if let Some(key) = g.overload_key(sym) {
+                    let e = fewest.entry(key).or_insert(least);
+                    *e = (*e).min(least);
+                }
             }
         }
         if !fewest.is_empty() {
-            let class_of = &c.class_of;
-            for (sym, a) in c.arity.iter_mut() {
-                let key = (class_of.get(sym).copied().unwrap_or(NONE), g.syms[*sym as usize].name, a.1);
-                if let Some(&least) = fewest.get(&key) {
+            for (&sym, a) in &mut c.arity {
+                if let Some(&least) = g.overload_key(sym).and_then(|k| fewest.get(&k)) {
                     a.0 = a.0.min(least);
                 }
             }
         }
-        // So is `explicit`: a constructor defined apart is so where one of
-        // its class declared with as many parameters, the first of the same
-        // class, is.
-        let key = |c: &Cpp, sym: u32| (c.class(sym), g.syms[sym as usize].name, c.arity.get(&sym).map_or(u8::MAX, |a| a.1), c.params.get(&(sym, 0)).copied().unwrap_or(NONE));
-        let declared: FxHashSet<_> = c.explicit.iter().filter(|&&s| g.syms[s as usize].flags & flag::DECL != 0).map(|&s| key(&c, s)).collect();
+        let declared: FxHashSet<_> = c.explicit.iter().filter_map(|&s| g.overload_key(s)).collect();
         if !declared.is_empty() {
-            let defs: Vec<u32> = c.arity.keys().copied().filter(|&s| g.syms[s as usize].flags & flag::DECL == 0 && declared.contains(&key(&c, s))).collect();
-            c.explicit.extend(defs);
+            c.explicit.extend(c.arity.keys().copied().filter(|&s| g.overload_key(s).is_some_and(|k| declared.contains(&k))));
         }
         c
     }
@@ -1136,43 +1189,51 @@ impl Cpp {
         }
     }
 
-    /// Of overloads, keep those that take `n` arguments, if any does and
-    /// not all do. (One whose parameters are not known takes any number.)
-    /// Not for a declaration alone where definitions do not fit: that may
-    /// be one the compiler writes (`T () = default;`), which the reader
-    /// would rather see the class's for. Unless `all` (every symbol of the
-    /// name) has definitions of it that fit, of its class and namespace,
-    /// elsewhere: those (abseil's `StrCat (a, b)`, declared in `str_cat.h`
-    /// beside inline overloads of other arities, defined in `str_cat.cc`).
-    fn by_arity(&self, n: Option<u8>, cands: &mut Vec<u32>, all: &[u32], syms: &[Sym]) {
+    /// C visibility prefers one file's definitions over prototypes.
+    /// C++ also sees other overloads in included headers. A declaration
+    /// may be the only evidence for an overload implemented externally.
+    fn visible_overloads(g: &Graph, file: u32, closure: &Closure, all: &[u32], out: &mut Vec<u32>) {
+        if all.len() < 2 || out.is_empty() || out.iter().any(|&c| g.syms[c as usize].kind != kind::FUNCTION) {
+            return;
+        }
+        let visible = |c: u32| {
+            let s = &g.syms[c as usize];
+            s.kind == kind::FUNCTION && (s.file == file || closure.member[s.file as usize])
+        };
+        if !all.iter().any(|&c| visible(c) && g.syms[c as usize].flags & flag::DECL != 0) {
+            return;
+        }
+        let mut keys = FxHashSet::default();
+        for &id in all.iter().filter(|&&id| visible(id)) {
+            // Missing signatures (e.g. a C header): keep ordinary lookup.
+            let Some(key) = g.overload_key(id) else { return };
+            keys.insert(key);
+        }
+        out.clear();
+        out.extend(all.iter().copied().filter(|&id| visible(id) ||
+            g.syms[id as usize].flags & flag::DECL == 0 && g.overload_key(id).is_some_and(|key| keys.contains(&key))));
+    }
+
+    /// Prefer a definition only over a matching prototype. Do not discard
+    /// the only candidate for a different overload when ranking is uncertain.
+    fn prefer_definitions(g: &Graph, candidates: &mut Vec<u32>) {
+        let definition = |&id: &u32| g.syms[id as usize].flags & flag::DECL == 0;
+        if candidates.len() <= 1 || candidates.iter().all(definition) {
+            return;
+        }
+        if candidates.iter().any(|&id| g.overload_key(id).is_none()) {
+            if candidates.iter().any(definition) { candidates.retain(definition); }
+            return;
+        }
+        let mut known: FxHashSet<_> = candidates.iter().filter(|id| definition(id)).filter_map(|&id| g.overload_key(id)).collect();
+        candidates.retain(|id| definition(id) || known.insert(g.overload_key(*id).unwrap()));
+    }
+
+    fn by_arity(&self, n: Option<u8>, cands: &mut Vec<u32>) {
         let Some(n) = n else { return };
         let fits = |c: &u32| self.arity.get(c).is_none_or(|&(least, most)| least <= n && n <= most);
-        let is_def = |c: &u32| syms[*c as usize].flags & flag::DECL == 0;
-        let defs = cands.iter().any(is_def);
-        if cands.iter().all(fits) {
-            return;
-        }
-        if cands.iter().any(|c| fits(c) && (is_def(c) || !defs)) {
+        if cands.iter().any(fits) {
             cands.retain(fits);
-            return;
-        }
-        let Some(&decl) = cands.iter().find(|c| fits(c)) else { return };
-        let (class, ns) = (self.class(decl), self.ns(decl));
-        let elsewhere = |c: &&u32| {
-            let s = &syms[**c as usize];
-            s.kind == kind::FUNCTION
-                && is_def(c)
-                && s.flags & flag::STATIC == 0
-                && self.arity.contains_key(c)
-                && fits(c)
-                && self.class(**c) == class
-                && self.ns(**c) == ns
-                && !cands.contains(c)
-        };
-        let found: Vec<u32> = all.iter().filter(elsewhere).copied().collect();
-        if !found.is_empty() {
-            cands.retain(fits);
-            cands.extend(found);
         }
     }
 
@@ -1254,6 +1315,10 @@ pub fn link_with(files: &[FileFacts], options: &Options) -> (Graph, LinkStats) {
 /// Link, reusing the macro expansions `cache` holds from the last link of
 /// these files where they are still good.
 pub fn link_cached(files: &[FileFacts], options: &Options, cache: &mut crate::expand::Cache) -> (Graph, LinkStats) {
+    link_refs(&files.iter().collect::<Vec<_>>(), options, cache)
+}
+
+pub(crate) fn link_refs(files: &[&FileFacts], options: &Options, cache: &mut crate::expand::Cache) -> (Graph, LinkStats) {
     let linked = link_all(files, options, cache);
     // Now that everything the link worked with is let go.
     crate::trim_memory();
@@ -1263,8 +1328,9 @@ pub fn link_cached(files: &[FileFacts], options: &Options, cache: &mut crate::ex
 
 /// What resolving a file's references makes: its edges, how many were
 /// resolved, ambiguous, unresolved and capped, where functions are stored
-/// (`LinkStats::bind_sites`), and the callbacks it hands over.
-type PerFile = (Vec<[u32; 3]>, [u64; 4], Vec<[u32; 4]>, Vec<[u32; 3]>);
+/// (`LinkStats::bind_sites`), callbacks it hands over and exact calls
+/// through immutable objects.
+type PerFile = (Vec<[u32; 4]>, [u64; 4], Vec<[u32; 4]>, Vec<[u32; 4]>, Vec<[u32; 5]>);
 
 /// What a link leaves for the next, made of the same files after an edit,
 /// to take what still holds from: resolving a file reads, of every other
@@ -1293,7 +1359,7 @@ pub(crate) struct Last {
     starts: Vec<u32>,
     readings: std::sync::Arc<crate::units::Readings>,
     /// The callbacks handed over, as the graph has them first in each list.
-    handed: Vec<[u32; 3]>,
+    handed: Vec<[u32; 4]>,
     /// Per file: what resolving it made besides its references' edges.
     files: Vec<Resolved>,
     /// The graph the link made (`graph_id`), which the next is handed.
@@ -1304,10 +1370,11 @@ pub(crate) struct Last {
 struct Resolved {
     /// The edges from where a function is stored to it, some of which
     /// start in other files.
-    binds: Vec<[u32; 3]>,
+    binds: Vec<[u32; 4]>,
     counts: [u64; 4],
     sites: Vec<[u32; 4]>,
-    handed: Vec<[u32; 3]>,
+    handed: Vec<[u32; 4]>,
+    slot_targets: Vec<[u32; 5]>,
 }
 
 /// The edges of a file whose references the link before resolved as this
@@ -1315,11 +1382,10 @@ struct Resolved {
 /// file's symbols there, those of its references (after the callbacks
 /// handed over, which come first, and but for binds, which are kept
 /// apart); then its binds.
-fn kept_edges<'a>(previous: &'a Graph, handed_from: &'a FxHashMap<u32, usize>, syms: std::ops::Range<u32>, binds: &'a [[u32; 3]]) -> impl Iterator<Item = [u32; 3]> + 'a {
+fn kept_edges<'a>(previous: &'a Graph, handed_from: &'a FxHashMap<u32, usize>, syms: std::ops::Range<u32>, binds: &'a [[u32; 4]]) -> impl Iterator<Item = [u32; 4]> + 'a {
     syms.flat_map(move |s| {
-        let list = &previous.out[previous.out_off[s as usize] as usize..previous.out_off[s as usize + 1] as usize];
         let skip = handed_from.get(&s).copied().unwrap_or(0);
-        list[skip..].iter().filter(|e| e.meta & 7 != refkind::BIND as u32).map(move |e| [s, e.other, e.meta])
+        previous.sites_from(s).skip(skip).filter(|(e, _)| e.meta & 7 != refkind::BIND as u32).map(move |(e, column)| [s, e.other, e.meta, column])
     })
     .chain(binds.iter().copied())
 }
@@ -1345,7 +1411,7 @@ impl Last {
 }
 
 fn graph_id(g: &Graph) -> (usize, u64) {
-    (g.out.len(), xxhash_rust::xxh3::xxh3_64(bytemuck::cast_slice(&g.out_off)))
+    (g.edge_count(), g.offsets_digest())
 }
 
 /// A digest of what resolving another file reads of `f` (by its names'
@@ -1447,6 +1513,73 @@ fn digest(f: &FileFacts, directives: Option<&[u32]>, all: bool) -> u64 {
         put(text as u32);
         put((text >> 32) as u32);
     }
+    // Cpp::new and member lookup read these tables from other files.
+    // Hash names by their shared identity, not file-local intern order.
+    // Arguments, constructs and ref qualifiers influence only this file.
+    put(f.cpp() as u32);
+    if let Some(c) = f.cxx.as_deref() {
+        put(c.dependent_body as u32);
+        put(c.owners.len() as u32);
+        for &(d, chain, short) in &c.owners {
+            put(d);
+            put(name(chain));
+            put(name(short));
+        }
+        for pairs in [&c.bases, &c.namespace_aliases] {
+            put(pairs.len() as u32);
+            for &(a, b) in pairs {
+                put(name(a));
+                put(name(b));
+            }
+        }
+        for names in [&c.namespaces, &c.param_bases] {
+            put(names.len() as u32);
+            names.iter().for_each(|&n| put(name(n)));
+        }
+        for ids in [&c.nested, &c.explicit] {
+            put(ids.len() as u32);
+            ids.iter().for_each(|&id| put(id));
+        }
+        for triples in [&c.elems, &c.targs, &c.keys, &c.params] {
+            put(triples.len() as u32);
+            for &(d, i, t) in triples {
+                put(d);
+                put(i);
+                put(name(t));
+            }
+        }
+        put(c.operator_params.len() as u32);
+        for &(d, a, b) in &c.operator_params {
+            put(d);
+            put(name(a));
+            put(name(b));
+        }
+        put(c.arity.len() as u32);
+        for &(d, least, most) in &c.arity {
+            put(d);
+            put(least as u32 | (most as u32) << 8);
+        }
+        put(c.signatures.len() as u32);
+        for &(d, sig) in &c.signatures {
+            put(d);
+            put(name(sig));
+        }
+        put(c.builtin_params.len() as u32);
+        for &(d, i, ty) in &c.builtin_params {
+            put(d);
+            put(i as u32);
+            put(ty.code());
+        }
+        put(c.forwards.len() as u32);
+        for w in &c.forwards {
+            put(w.def);
+            put(name(w.callee));
+            put(name(w.qual));
+            put(w.param);
+            put(w.arg);
+            put(w.rest as u32);
+        }
+    }
     let path = xxhash_rust::xxh3::xxh3_64(f.path.as_bytes());
     put(path as u32);
     put((path >> 32) as u32);
@@ -1489,7 +1622,7 @@ fn handing(f: &FileFacts) -> u64 {
     xxhash_rust::xxh3::xxh3_64(bytemuck::cast_slice(&lines))
 }
 
-fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::Cache) -> (Graph, LinkStats) {
+fn link_all(files: &[&FileFacts], options: &Options, cache: &mut crate::expand::Cache) -> (Graph, LinkStats) {
     crate::progress::linking();
     let mut stats = LinkStats::default();
     let lt = Instant::now();
@@ -1502,7 +1635,7 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
     // 0. Which file includes which, then macro expansion: it needs the
     //    definitions other files give, and adds definitions and references.
     let t = Instant::now();
-    let (includes, sure_includes) = include_edges(files, &options.include_aliases, &options.not_built, &mut stats);
+    let (includes, sure_includes) = include_edges(files, options, &mut stats);
     stats.include_ms = ms(t);
     let t = Instant::now();
     (stats.sites, stats.expanded_defs, stats.expanded_refs) = crate::expand::expand(files, &includes, &sure_includes, &options.not_built, &options.readings, &options.given, cache);
@@ -1538,7 +1671,7 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
             count += f.n_names();
         }
         eprintln!("names     {count} in all, {} MB of text: use arguments {} MB, initializers {} MB, macro bodies {} MB, the rest {} MB", mb(all), mb(args), mb(inits), mb(bodies), mb(all.saturating_sub(args + inits + bodies)));
-        eprintln!("facts     {}", part(&mut files.iter()));
+        eprintln!("facts     {}", part(&mut files.iter().copied()));
         eprintln!("expanded  {}", part(&mut cache.expanded.iter().flatten()));
     }
     let crate::expand::Cache { expanded, names: name_cache, made, relinks, last: left, previous, was, .. } = cache;
@@ -1573,12 +1706,13 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
     g.syms.reserve(n_syms);
     g.by_name_off = vec![0u32; names.len() + 1];
     for (fi, f) in files.iter().enumerate() {
-        let header = if crate::is_header(&f.path) { flag::HEADER } else { 0 };
+        let header = if crate::indexed_header(&f.path) { flag::HEADER } else { 0 };
         g.files.push(FileRec { hash: f.hash, path: remap[fi][f.defs[0].name as usize], sym_start: g.syms.len() as u32 });
         for d in &f.defs {
             let name = remap[fi][d.name as usize];
             g.by_name_off[name as usize + 1] += 1;
             g.syms.push(Sym {
+                offset: d.offset,
                 name,
                 file: fi as u32,
                 line: d.line,
@@ -1602,6 +1736,21 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
     stats.syms_ms = ms(t);
     crate::mem_mark("symbols");
     lp("syms done");
+    // Build the signature table before C++ default arguments are propagated.
+    for (fi, f) in files.iter().enumerate() {
+        let base = g.files[fi].sym_start;
+        g.signatures.extend(f.cxx().signatures.iter().map(|&(def, sig)| [base + def, remap[fi][sig as usize]]));
+        // The nominal record provides the scope for its fields.
+        for record in f.records.iter() {
+            for &d in record.defs.iter().filter(|&&d| d != NONE) {
+                if f.defs[d as usize].kind == kind::FIELD {
+                    g.signatures.push([base + d, remap[fi][record.name as usize]]);
+                }
+            }
+        }
+    }
+    g.signatures.sort_unstable();
+    g.signatures.dedup_by_key(|entry| entry[0]);
     let cpp = Cpp::new(files, &remap, &mut g);
 
     // Which members can hold a function: those declared as function
@@ -1788,6 +1937,25 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
         let base = g.files[fi].sym_start;
         let end = base + f.defs.len() as u32;
         let mut edges = Vec::with_capacity(f.refs.len());
+        // Only direct calls and static const objects in this file can
+        // refine the usual set of possible values of a field. Require a
+        // unique visible global and the very same path of nested fields.
+        let mut immutable = FxHashSet::default();
+        for b in f.binds.iter().filter(|b| b.object != NONE) {
+            let candidates = g.syms_named(remap[fi][b.object as usize]);
+            let mut defs = candidates.iter().map(|&s| &syms[s as usize])
+                .filter(|d| d.file == fi as u32 && d.kind == kind::GLOBAL);
+            if defs.next().is_some_and(|d| d.flags & (flag::CONDITIONAL | flag::STATIC) == flag::STATIC)
+                && defs.next().is_none() && !f.undecided.iter().any(|&(a, z, _, _)| a <= b.line && b.line <= z) {
+                immutable.insert(b.object);
+            }
+        }
+        let path = |hint: u32| -> &[u32] {
+            if hint == NONE { return &[]; }
+            let h = &f.hints[hint as usize];
+            &f.hint_path[h.path as usize..][..h.len as usize]
+        };
+        let mut object_calls = Vec::new();
         let mut counts = [0u64; 4]; // resolved, ambiguous, unresolved, capped
         let mut tmp: Vec<u32> = Vec::new();
         let mut scratch: Vec<u32> = Vec::new();
@@ -1814,6 +1982,25 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
         let constructs: FxHashSet<u32> = f.cxx().constructs.iter().copied().collect();
         let operands: FxHashMap<u32, (u32, u32, bool)> = f.cxx().operators.iter().map(|&(r, l, rr, binary)| (r, (l, rr, binary))).collect();
         let args_of: FxHashMap<u32, u8> = f.cxx().args.iter().copied().collect();
+        let scalars: FxHashMap<(u32, u8), _> = f.cxx().builtin_args.iter().map(|&(ri, i, ty)| ((ri, i), ty)).collect();
+        // Conversion ranking only applies within one overload set. Two
+        // unrelated classes or namespaces with the same short name are
+        // alternatives until lookup has established the receiver or scope.
+        let same_owner = |ids: &[u32]| ids.len() <= 1 ||
+            ids[1..].iter().all(|&id| g.owner_of(id) == g.owner_of(ids[0]));
+        let narrow = |ri: u32, candidates: &mut Vec<u32>| {
+            let Some(&argc) = args_of.get(&ri) else { return };
+            if candidates.len() < 2 || candidates.iter().any(|c| cpp.arity.get(c).is_none_or(|&(min, max)| {
+                argc < min || argc > max || max == u8::MAX
+            })) {
+                return;
+            }
+            crate::overload::narrow(candidates, argc,
+                |i| scalars.get(&(ri, i)).copied(),
+                |sym, i| cpp.builtin_params.get(&(sym, i)).copied().or_else(|| {
+                    (cpp.params.get(&(sym, i as u32)) == Some(&literals[2])).then_some(crate::overload::Type::STRING)
+                }));
+        };
         let copies: FxHashSet<u32> = f.cxx().copies.iter().copied().collect();
         let mut arg_types: FxHashMap<u32, Vec<(u32, u32)>> = FxHashMap::default();
         for &(r, at, t) in &f.cxx().arg_types {
@@ -1821,13 +2008,13 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
         }
         let mut made: Vec<(u32, u32)> = Vec::new();
         // The objects a call's arguments are made into (see `Cpp::conversions`).
-        let mut convert = |ri: usize, r: &crate::model::Ref, targets: &[u32], ambiguous: bool, lineage: &mut Vec<u32>, edges: &mut Vec<[u32; 3]>| {
+        let mut convert = |ri: usize, r: &crate::model::Ref, targets: &[u32], ambiguous: bool, lineage: &mut Vec<u32>, edges: &mut Vec<[u32; 4]>| {
             let Some(given) = arg_types.get(&(ri as u32)) else { return };
             made.clear();
             cpp.conversions(&g, &aliases, given, targets, literals, lineage, &mut made);
             for &(c, class) in &made {
-                let several = made.iter().any(|&(o, k)| k == class && syms[o as usize].file != syms[c as usize].file);
-                edges.push([base + r.scope, c, pack_meta(r.line, ambiguous || several || aliased_class(&g, &cpp, c), refkind::CALL)]);
+                let several = made.iter().any(|&(o, k)| k == class && o != c);
+                edges.push([base + r.scope, c, pack_meta(r.line, ambiguous || several || aliased_class(&g, &cpp, c), refkind::CALL), NONE]);
             }
         };
         for (ri, r) in f.refs.iter().enumerate() {
@@ -1935,19 +2122,15 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                         break;
                     }
                 }
-                let is_def = |c: &u32| syms[*c as usize].flags & flag::DECL == 0;
-                if tmp.iter().any(is_def) {
-                    tmp.retain(is_def);
-                }
+                Cpp::prefer_definitions(&g, &mut tmp);
                 if tmp.is_empty() {
                     counts[2] += 1;
                     continue;
                 }
-                let first = (syms[tmp[0] as usize].file, cpp.class(tmp[0]));
-                let ambiguous = tmp.iter().any(|&c| (syms[c as usize].file, cpp.class(c)) != first);
+                let ambiguous = tmp.len() > 1;
                 counts[ambiguous as usize] += 1;
                 let meta = pack_meta(r.line, ambiguous, refkind::CALL);
-                edges.extend(tmp.iter().map(|&to| [base + r.scope, to, meta]));
+                edges.extend(tmp.iter().map(|&to| [base + r.scope, to, meta, r.column]));
                 continue;
             }
             // (`T (a)`, `fmt::string_view (p, n)`: a type called, of
@@ -1986,25 +2169,24 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                 if class != NONE {
                     tmp.extend(g.syms_named(class).iter().copied().filter(|&c| ctor_of(c, class)));
                 }
-                cpp.by_arity(args_of.get(&(ri as u32)).copied(), &mut tmp, &[], syms);
+                if same_owner(&tmp) {
+                    cpp.by_arity(args_of.get(&(ri as u32)).copied(), &mut tmp);
+                    narrow(ri as u32, &mut tmp);
+                }
                 if copies.contains(&(ri as u32)) {
                     // A copy: by the constructor taking one of its class,
                     // or by the compiler's, which is no call here.
                     tmp.retain(|c| cpp.params.get(&(*c, 0)) == Some(&class));
                 }
-                let is_def = |c: &u32| syms[*c as usize].flags & flag::DECL == 0;
-                if tmp.iter().any(is_def) {
-                    tmp.retain(is_def);
-                }
+                Cpp::prefer_definitions(&g, &mut tmp);
                 if tmp.is_empty() {
                     counts[2] += 1;
                     continue;
                 }
-                let first = syms[tmp[0] as usize].file;
-                let ambiguous = tmp.iter().any(|&c| syms[c as usize].file != first) || tmp.iter().all(|&c| aliased_class(&g, &cpp, c));
+                let ambiguous = tmp.len() > 1 || tmp.iter().all(|&c| aliased_class(&g, &cpp, c));
                 counts[ambiguous as usize] += 1;
                 let meta = pack_meta(r.line, ambiguous, refkind::CALL);
-                edges.extend(tmp.iter().map(|&to| [base + r.scope, to, meta]));
+                edges.extend(tmp.iter().map(|&to| [base + r.scope, to, meta, r.column]));
                 convert(ri, &r, &tmp, ambiguous, &mut lineage, &mut edges);
                 continue;
             }
@@ -2037,13 +2219,21 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                 .then(|| types.member(&f.hints[hint_of[ri] as usize], remap[fi][r.name as usize], fi, &g, base..end, closure, &mut scratch))
                 .flatten();
             // (`tfm::format`, with `namespace tfm = tinyformat;`: `tinyformat`.)
-            let qual = if in_cpp { qual_of[ri] } else { NONE };
-            let qual = cpp.namespace_aliases.get(&qual).copied().unwrap_or(qual);
+            let written = if in_cpp { qual_of[ri] } else { NONE };
+            let nested = written != NONE && g.name(written).contains("::");
+            let short = if nested {
+                g.name_id(g.name(written).rsplit("::").next().unwrap()).unwrap_or(written)
+            } else { written };
+            let qual = cpp.namespace_aliases.get(&short).copied().unwrap_or(short);
             let mut edge_kind = kind;
             // A method chosen by its name alone, the object's type not
             // known (or not one of the corpus's: `name.c_str ()` of a
             // `std::string`), is a guess, however few there are.
             let mut guessed = false;
+            let own_field = |c: u32| {
+                g.field_record(c) == Some(cpp.class(base + r.scope))
+                    && g.owner_of(c) == g.owner_of(base + r.scope)
+            };
             match typed {
                 Some(sym) if in_cpp && syms[sym as usize].kind == kind::FUNCTION => {
                     // A method: wherever its class defines it.
@@ -2078,13 +2268,24 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                     tmp.extend(pick.iter().filter(seen));
                     guessed = true;
                 }
+                // An unqualified use in a method can be an implicit
+                // this->field. Never let an unrelated global capture it.
+                None if in_cpp && kind == refkind::USE && qual == NONE && cpp.class(base + r.scope) != NONE
+                    && cands.iter().copied().any(own_field) => {
+                    tmp.clear();
+                    tmp.extend(cands.iter().copied().filter(|&c| own_field(c)));
+                    edge_kind = refkind::MEMBER;
+                }
                 None if in_cpp && !member => {
                     // `f ()` in a method: its class's, or a base's, before
                     // anything else; `X::f ()`: X's (a namespace's, or
                     // `::f`: one of no class); elsewhere, one of no class.
                     let caller_class = cpp.class(base + r.scope);
                     let caller_ns = cpp.ns(base + r.scope);
-                    if qual != NONE && g.name(qual).is_empty() {
+                    if nested && cands.iter().any(|&c| g.owner_of(c) == Some(written)) {
+                        pick.clear();
+                        pick.extend(cands.iter().copied().filter(|&c| g.owner_of(c) == Some(written)));
+                    } else if qual != NONE && g.name(qual).is_empty() {
                         // `::f`: one of the global namespace.
                         cpp.nearest(cands, NONE, &mut lineage, &mut pick);
                         pick.retain(|&c| cpp.ns(c) == NONE);
@@ -2122,6 +2323,20 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                         if caller_ns != NONE && pick.iter().any(|&c| cpp.class(c) == NONE && cpp.ns(c) == caller_ns) {
                             pick.retain(|&c| cpp.class(c) != NONE || cpp.ns(c) == caller_ns);
                         }
+                        // A final namespace component is not an identity:
+                        // one::sub::f hides two::sub::f inside one::sub.
+                        if let Some(owner) = g.owner_of(base + r.scope).filter(|_| pick.len() > 1) {
+                            let mut scope = g.name(owner);
+                            loop {
+                                let here = |c| g.owner_of(c).is_some_and(|id| g.name(id) == scope);
+                                if pick.iter().copied().any(here) {
+                                    pick.retain(|&c| here(c));
+                                    break;
+                                }
+                                let Some((parent, _)) = scope.rsplit_once("::") else { break };
+                                scope = parent;
+                            }
+                        }
                     }
                     // (Qualified with a scope the corpus does not have,
                     // `std::max`: nothing of the corpus, not anything of
@@ -2141,7 +2356,11 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                             pick.retain(|&c| cpp.class(c) == NONE || written && class_static(c));
                         }
                     }
+                    if nested && !pick.iter().any(|&c| g.owner_of(c) == Some(written)) {
+                        guessed = true;
+                    }
                     in_sight(&pick, syms, base..end, closure, &sure.member, want, &mut tmp);
+                    Cpp::visible_overloads(&g, fi as u32, closure, &pick, &mut tmp);
                     // `T (a)`, `T x (a)`: a class named is made, by its
                     // constructor if it has one written; else the class
                     // is only used.
@@ -2182,11 +2401,16 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                 tmp.retain(callable);
             }
             if in_cpp {
-                cpp.by_arity(args_of.get(&(ri as u32)).copied(), &mut tmp, cands, syms);
-            }
-            let is_def = |c: &u32| syms[*c as usize].flags & flag::DECL == 0;
-            if tmp.iter().any(is_def) {
-                tmp.retain(is_def);
+                if same_owner(&tmp) {
+                    cpp.by_arity(args_of.get(&(ri as u32)).copied(), &mut tmp);
+                    narrow(ri as u32, &mut tmp);
+                }
+                Cpp::prefer_definitions(&g, &mut tmp);
+            } else {
+                let is_def = |c: &u32| syms[*c as usize].flags & flag::DECL == 0;
+                if tmp.iter().any(is_def) {
+                    tmp.retain(is_def);
+                }
             }
             let built = |c: &u32| !unread.get(syms[*c as usize].file as usize).copied().unwrap_or(false);
             if !apart.get(fi).copied().unwrap_or(false) {
@@ -2330,10 +2554,10 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                 && syms[tmp[0] as usize].kind == kind::MACRO
                 && cands.iter().all(|&c| c == tmp[0] || !matches!(syms[c as usize].kind, kind::FUNCTION | kind::MACRO));
             let optional = |c: &u32| !sole_macro && optional(c);
-            // (C++: overloads are one function, of one class in one file.)
+            // Multiple surviving overloads are alternatives, including
+            // overloads in one file or in the very same class.
             let several = if in_cpp {
-                let first = (syms[tmp[0] as usize].file, cpp.class(tmp[0]));
-                tmp.iter().any(|&c| (syms[c as usize].file, cpp.class(c)) != first)
+                tmp.len() > 1
             } else {
                 // (A macro that wraps the function of its name is the
                 // way to it, not another reading of the call.)
@@ -2417,6 +2641,16 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                     );
                 }
             }
+            if through && !ambiguous && tmp.len() == 1 && !immutable.is_empty() && hint_of[ri] != NONE && r.column != NONE {
+                let h = &f.hints[hint_of[ri] as usize];
+                let slot = &syms[tmp[0] as usize];
+                // A C++ mutable member can be reassigned on a const
+                // receiver, including any intermediate member of a path.
+                if slot.kind == kind::FIELD && slot.flags & flag::MUTABLE == 0 && (!in_cpp || h.len == 0)
+                    && h.root_kind == root::VAR && immutable.contains(&h.root) {
+                    object_calls.push(((h.root, tmp[0], path(hint_of[ri])), [base + r.scope, tmp[0], r.line, r.column]));
+                }
+            }
             if in_cpp && through {
                 // A method reached through an object is called, not a
                 // function stored in a member.
@@ -2424,10 +2658,10 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                     let k = if syms[to as usize].kind == kind::FUNCTION { refkind::CALL } else { kind };
                     pack_meta(r.line, amb, k)
                 };
-                edges.extend(tmp.iter().map(|&to| [base + r.scope, to, meta(to, ambiguous)]));
+                edges.extend(tmp.iter().map(|&to| [base + r.scope, to, meta(to, ambiguous), r.column]));
             } else {
                 let meta = pack_meta(r.line, ambiguous, edge_kind);
-                edges.extend(tmp.iter().map(|&to| [base + r.scope, to, meta]));
+                edges.extend(tmp.iter().map(|&to| [base + r.scope, to, meta, r.column]));
             }
             // (Not of a function no header read here declares: gtest's
             // `printf ("...")` is the C library's, not fmt's.)
@@ -2457,13 +2691,14 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                 }
                 overrides.truncate(MAX_CANDIDATES);
                 let meta = pack_meta(r.line, true, refkind::CALL);
-                edges.extend(overrides.iter().map(|&to| [base + r.scope, to, meta]));
+                edges.extend(overrides.iter().map(|&to| [base + r.scope, to, meta, r.column]));
             }
         }
 
         // Functions stored in members and variables: an edge from the
         // member or variable to the function.
-        let mut bound: Vec<[u32; 3]> = Vec::new();
+        let mut bound: Vec<[u32; 4]> = Vec::new();
+        let mut object_binds = FxHashMap::default();
         let mut slots: Vec<u32> = Vec::new();
         for b in f.binds.iter().filter(|b| b.slot != NONE) {
             let typed = (!b.var && b.index == NONE && b.hint != NONE)
@@ -2548,12 +2783,17 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
             tmp.truncate(MAX_CANDIDATES);
             let meta = pack_meta(b.line, slots.len() > 1 || tmp.len() > 1, refkind::BIND);
             for &slot in &slots {
-                bound.extend(tmp.iter().map(|&to| [slot, to, meta]));
+                if !object_calls.is_empty() && b.object != NONE {
+                    let key = (b.object, slot, path(b.hint));
+                    let to = if slots.len() == 1 && tmp.len() == 1 { tmp[0] } else { NONE };
+                    object_binds.entry(key).and_modify(|v| if *v != to { *v = NONE }).or_insert(to);
+                }
+                bound.extend(tmp.iter().map(|&to| [slot, to, meta, NONE]));
             }
         }
         // Callbacks: a function passed where the callee calls its
         // parameter is called by the callee.
-        let mut handed: Vec<[u32; 3]> = Vec::new();
+        let mut handed: Vec<[u32; 4]> = Vec::new();
         if !through_param.is_empty() {
             let is_def = |c: &u32| syms[*c as usize].flags & flag::DECL == 0;
             for a in &f.arg_passes {
@@ -2569,7 +2809,7 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                         }
                         tmp.truncate(MAX_CANDIDATES);
                         let meta = pack_meta(line, slots.len() > 1 || tmp.len() > 1, refkind::PCALL);
-                        handed.extend(tmp.iter().map(|&to| [callee, to, meta]));
+                        handed.extend(tmp.iter().map(|&to| [callee, to, meta, NONE]));
                     }
                 }
             }
@@ -2583,7 +2823,13 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
         edges.extend(bound);
         handed.sort_unstable();
         handed.dedup();
-        (edges, counts, sites, handed)
+        let mut targets: Vec<_> = object_calls.into_iter().filter_map(|(key, [caller, slot, line, column])| {
+            let &to = object_binds.get(&key)?;
+            (to != NONE).then_some([caller, slot, line, column, to])
+        }).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        (edges, counts, sites, handed, targets)
     };
     let fresh = || (Closure::new(files.len()), Closure::new(files.len()));
 
@@ -2593,7 +2839,7 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
     // file's edges are taken from the graph before.
     let environment = {
         use xxhash_rust::xxh3::xxh3_64_with_seed as mix;
-        let mut h = mix(options.not_built.join("\n").as_bytes(), files.len() as u64);
+        let mut h = mix(options.not_built.join("\n").as_bytes(), files.len() as u64 ^ options.commands.fingerprint);
         for (from, to) in &options.include_aliases {
             h = mix(to.as_bytes(), mix(from.as_bytes(), h));
         }
@@ -2645,11 +2891,15 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
         for &i in &changed {
             let f = files[i];
             let lines = directives.get(f.path.as_str()).copied();
-            if f.cpp() {
-                lp(&format!("relink in full: {} is C++", f.path));
+            if f.cpp() && (f.has_error || f.cxx().dependent_body) {
+                lp(&format!("relink in full: {} has an uncertain C++ interface", f.path));
                 return None;
             }
             if seen(f, lines) != last.seen[i] {
+                if f.cpp() {
+                    lp(&format!("relink in full: {} changed its C++ interface", f.path));
+                    return None;
+                }
                 // What changed is its functions and variables alone: who
                 // names one that is not as it was is resolved again.
                 let Some(was) = was.get(&i).filter(|w| !w.cpp() && shape(w, lines) == shape(f, lines)) else {
@@ -2739,10 +2989,10 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
         // (What started or ended at a symbol now gone was named by a file
         // resolved again: none of these.)
         kept_edges(previous, &handed_from, last.starts[k]..last.starts[k + 1], &last.files[k].binds)
-            .map(|e| [moved(e[0]), moved(e[1]), e[2]])
+            .map(|e| [moved(e[0]), moved(e[1]), e[2], e[3]])
             .filter(|e| e[0] != NONE && e[1] != NONE)
     };
-    let moved_all = |list: &[[u32; 3]]| -> Vec<[u32; 3]> { list.iter().map(|e| [moved(e[0]), moved(e[1]), e[2]]).collect() };
+    let moved_all = |list: &[[u32; 4]]| -> Vec<[u32; 4]> { list.iter().map(|e| [moved(e[0]), moved(e[1]), e[2], e[3]]).collect() };
     let per_file: Vec<PerFile> = match (&again, last.as_deref()) {
         (Some(again), Some(last)) => (0..files.len())
             .into_par_iter()
@@ -2752,7 +3002,8 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                 }
                 let r = &last.files[fi];
                 let sites = r.sites.iter().map(|s| [s[0], s[1], moved(s[2]), moved(s[3])]).collect();
-                (Vec::new(), r.counts, sites, moved_all(&r.handed))
+                let targets = r.slot_targets.iter().map(|t| [moved(t[0]), moved(t[1]), t[2], t[3], moved(t[4])]).collect();
+                (Vec::new(), r.counts, sites, moved_all(&r.handed), targets)
             })
             .collect(),
         _ => files.par_iter().enumerate().map_init(fresh, |st, (fi, _)| resolve(st, fi)).collect(),
@@ -2762,10 +3013,10 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
     if again.is_some() && std::env::var_os("SI_LINK_CHECK").is_some() {
         let all: Vec<PerFile> = files.par_iter().enumerate().map_init(fresh, |st, (fi, _)| resolve(st, fi)).collect();
         // What the graph makes of them: each symbol's edges, in order.
-        let by_source = |p: &PerFile, edges: Vec<[u32; 3]>| {
+        let by_source = |p: &PerFile, edges: Vec<[u32; 4]>| {
             let mut e = edges;
             e.sort_by_key(|e| e[0]);
-            (e, p.1, p.2.clone(), p.3.clone())
+            (e, p.1, p.2.clone(), p.3.clone(), p.4.clone())
         };
         let edges = |i: usize| if reused(i) { kept(i).collect() } else { per_file[i].0.clone() };
         let differ: Vec<&str> =
@@ -2790,7 +3041,7 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
                     Some(last) if reused(k) => moved_all(&last.files[k].binds),
                     _ => p.0.iter().filter(|e| e[2] & 7 == refkind::BIND as u32).copied().collect(),
                 };
-                Resolved { binds, counts: p.1, sites: p.2.clone(), handed: p.3.clone() }
+                Resolved { binds, counts: p.1, sites: p.2.clone(), handed: p.3.clone(), slot_targets: p.4.clone() }
             })
             .collect();
         Last {
@@ -2808,11 +3059,12 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
     });
     // The same callback is handed over in many places.
     lp("resolve");
-    let mut handed: Vec<[u32; 3]> = per_file.iter().flat_map(|p| p.3.iter().copied()).collect();
+    let mut handed: Vec<[u32; 4]> = per_file.iter().flat_map(|p| p.3.iter().copied()).collect();
     handed.sort_unstable();
     handed.dedup();
     let mut snapshot = snapshot.map(|s| Last { handed: handed.clone(), ..s });
-    for (_, c, sites, _) in &per_file {
+    for (_, c, sites, _, targets) in &per_file {
+        g.slot_targets.extend_from_slice(targets);
         stats.bind_sites.extend_from_slice(sites);
         stats.resolved += c[0];
         stats.ambiguous += c[1];
@@ -2820,7 +3072,6 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
         stats.capped += c[3];
     }
     stats.refs = stats.resolved + stats.ambiguous + stats.unresolved;
-    stats.edges = (handed.len() + per_file.iter().enumerate().map(|(k, p)| if reused(k) { kept(k).count() } else { p.0.len() }).sum::<usize>()) as u64;
     stats.resolve_ms = ms(t);
     drop((remap, names));
     crate::mem_mark("resolved");
@@ -2830,12 +3081,33 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
     //    reverse is made from the forward one.
     lp("handed, stats");
     let t = Instant::now();
+    // Only replace rows when symbol numbering and ownership are unchanged.
+    // Handed callbacks and field bindings may originate in a different file.
+    if let (Some(again), Some(last), Some(previous)) = (&again, &last, &previous) {
+        let patched = (maps.is_empty() && handed.is_empty() && last.handed.is_empty()
+            && last.files.iter().all(|r| r.binds.is_empty()))
+            .then(|| g.replaced_rows(previous, per_file.iter().enumerate().filter(|(k,_)| again[*k])
+                .map(|(k,p)| (last.starts[k]..last.starts[k + 1], p.0.as_slice())))).flatten();
+        if let Some((base, delta)) = patched {
+            g.base = base;
+            g.overlay = Some(delta);
+            stats.edges = g.edge_count() as u64;
+            stats.csr_ms = ms(t);
+            if let Some(mut s) = snapshot.take() {
+                s.graph = graph_id(&g);
+                *left = Some(Box::new(s));
+            }
+            lp("delta adjacency");
+            crate::progress::idle();
+            return (g, stats);
+        }
+    }
     let mut out_off = vec![0u32; n_syms + 1];
     for e in handed.iter().copied() {
         out_off[e[0] as usize + 1] += 1;
     }
     for (k, p) in per_file.iter().enumerate() {
-        let mut count = |e: [u32; 3]| out_off[e[0] as usize + 1] += 1;
+        let mut count = |e: [u32; 4]| out_off[e[0] as usize + 1] += 1;
         if reused(k) {
             kept(k).for_each(&mut count);
         } else {
@@ -2845,10 +3117,13 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
     for i in 0..n_syms {
         out_off[i + 1] += out_off[i];
     }
+    stats.edges = out_off[n_syms] as u64;
     let mut next = out_off.clone();
+    let mut out_columns = crate::graph::Columns::new(stats.edges as usize);
     let mut out = vec![EdgeHalf { other: 0, meta: 0 }; stats.edges as usize];
-    let mut place = |e: [u32; 3]| {
+    let mut place = |e: [u32; 4]| {
         let slot = &mut next[e[0] as usize];
+        out_columns.set(*slot as usize, e[3]);
         out[*slot as usize] = EdgeHalf { other: e[1], meta: e[2] };
         *slot += 1;
     };
@@ -2862,11 +3137,9 @@ fn link_all(files: &[FileFacts], options: &Options, cache: &mut crate::expand::C
     }
     drop(previous);
     lp("out filled");
-    let (in_off, inc) = transposed(n_syms, &out_off, &out, next);
-    g.out_off = out_off;
-    g.out = out;
-    g.in_off = in_off;
-    g.inc = inc;
+    out_columns.finish();
+    let (in_off, inc, in_columns) = transposed(n_syms, &out_off, &out, &out_columns, next);
+    g.base = std::sync::Arc::new(crate::graph::Csr { out_off, out, in_off, inc, out_columns, in_columns });
     stats.csr_ms = ms(t);
     crate::mem_mark("packed");
 
@@ -2929,6 +3202,56 @@ mod tests {
         out.sort();
         out.dedup();
         out
+    }
+
+    #[test]
+    fn mutable_callback_is_not_frozen_by_a_const_receiver() {
+        let g = graph(&[("callbacks.cpp", concat!(
+            "struct Ops { mutable int (*run)(); };\n",
+            "static int rx() { return 1; }\n",
+            "static int tx() { return 2; }\n",
+            "static const Ops input = { rx };\n",
+            "int update() { input.run = tx; return input.run(); }\n",
+        ))]);
+        let update = g.find("update")[0];
+        let mut targets: Vec<_> = crate::callees_through_slots(&g, update).iter()
+            .map(|c| (g.sym_name(c.caller), c.ambiguous)).collect();
+        targets.sort_unstable();
+        assert_eq!(targets, [("rx", true), ("tx", true)]);
+        for name in ["rx", "tx"] {
+            assert!(crate::callers_through_macros(&g, g.find(name)[0]).iter().any(|c| c.caller == update && c.ambiguous));
+        }
+    }
+
+    #[test]
+    fn immutable_objects_narrow_callbacks_in_both_directions() {
+        let g = graph(&[("callbacks.c", concat!(
+            "struct Ops { int (*run)(void); };\n",
+            "static int rx(void) { return 1; }\n",
+            "static int tx(void) { return 2; }\n",
+            "static const struct Ops input = { .run = rx };\n",
+            "static const struct Ops output = { tx };\n",
+            "static struct Ops changing = { .run = tx };\n",
+            "int both(void) { return input.run() + output.run(); }\n",
+            "int one(void) { return input.run(); }\n",
+            "int indirect(const struct Ops *p) { return p->run(); }\n",
+            "int mutable_call(void) { return changing.run(); }\n",
+        ))]);
+        let calls = |name: &str| {
+            let mut targets: Vec<_> = crate::callees_through_slots(&g, g.find(name)[0]).iter()
+                .map(|c| (g.sym_name(c.caller), c.ambiguous)).collect();
+            targets.sort_unstable();
+            targets.dedup();
+            targets
+        };
+        assert_eq!(calls("one"), [("rx", false)]);
+        assert_eq!(calls("both"), [("rx", false), ("tx", false)]);
+        assert_eq!(calls("indirect"), [("rx", true), ("tx", true)]);
+        assert_eq!(calls("mutable_call"), [("rx", true), ("tx", true)]);
+        let reverse = |name: &str| crate::callers_through_macros(&g, g.find(name)[0]).into_iter()
+            .filter(|c| g.sym_name(c.caller) == "one").map(|c| c.ambiguous).collect::<Vec<_>>();
+        assert_eq!(reverse("rx"), [false]);
+        assert!(reverse("tx").is_empty());
     }
 
     #[test]
@@ -3835,6 +4158,70 @@ void h() { CHECK_MSG(true); }
         assert_eq!(callers("SourceLocation::SourceLocation"), ["g"]);
         // `ar << ...` of an `ar` the body declares: its class's.
         assert_eq!(callers("AssertionResult::operator<<"), ["h"]);
+    }
+
+    #[test]
+    fn an_overload_can_have_just_a_prototype_or_its_own_default_argument() {
+        let g = graph(&[
+            ("api.hpp", "void mixed(int);\nvoid mixed(double);\nvoid supplied(int, int = 1);\n"),
+            ("impl.cpp", "void mixed(double) {}\nvoid supplied(int, int) {}\nvoid supplied(double, int) {}\n"),
+            ("app.cpp", concat!(
+                "#include \"api.hpp\"\n",
+                "void local(int);\n",
+                "void local(double) {}\n",
+                "void other(int);\n",
+                "void other(int, int) {}\n",
+                "void pick() { mixed(1); mixed(1.5); local(1); other(1); }\n",
+                "void unknown(int x) { local(x+1); mixed(x+1); }\n",
+                "void supplied(double, int);\n",
+                "void defaults() { supplied(1.5); }\n",
+            )),
+        ]);
+        let calls = |caller: &str| -> Vec<_> {
+            g.find(caller).iter().flat_map(|&s| g.refs_from(s))
+                .filter(|e| e.kind() == refkind::CALL)
+                .map(|e| {
+                    let s = g.syms[e.other as usize];
+                    (g.file_path(s.file), s.line, e.ambiguous())
+                }).collect()
+        };
+        assert_eq!(calls("pick"), [("api.hpp", 1, false), ("impl.cpp", 1, false), ("app.cpp", 2, false), ("app.cpp", 4, false)]);
+        assert_eq!(calls("unknown"), [("app.cpp", 2, true), ("app.cpp", 3, true), ("api.hpp", 1, true), ("impl.cpp", 1, true)]);
+        assert_eq!(calls("defaults"), [("impl.cpp", 2, false)]);
+    }
+
+    #[test]
+    fn overloads_need_a_unique_best_conversion_for_every_argument() {
+        let g = graph(&[("a.cpp", concat!(
+            "void choose(int) {}\n",
+            "void choose(double) {}\n",
+            "void choose(int, int) {}\n",
+            "void choose(float) {}\n",
+            "void choose(unsigned int) {}\n",
+            "void test() { choose(1); choose(1.5); choose(2, 3); choose(0.5f); choose(1U); }\n",
+            "void local(double x) { choose(x); { int x = 1; choose(x); } choose(x); }\n",
+            "void promote(int) {}\n",
+            "void promote(double) {}\n",
+            "void promotions(short x) { promote(x); promote(0.5f); }\n",
+            "void mixed(int, double) {}\n",
+            "void mixed(double, int) {}\n",
+            "void ambiguous() { mixed(1, 2); }\n",
+            "void unknown() { promote(get()); }\n",
+            "void ptr(const int *) {}\n",
+            "void ptr(int *) {}\n",
+            "void testptr(int *p) { ptr(p); }\n",
+        ))]);
+        let calls = |caller: &str| -> Vec<(u32, bool)> {
+            g.find(caller).iter().flat_map(|&s| g.refs_from(s))
+                .filter(|e| e.kind() == refkind::CALL)
+                .map(|e| (g.syms[e.other as usize].line, e.ambiguous())).collect()
+        };
+        assert_eq!(calls("test"), [(1,false), (2,false), (3,false), (4,false), (5,false)]);
+        assert_eq!(calls("local"), [(2,false), (1,false), (2,false)]);
+        assert_eq!(calls("promotions"), [(8,false), (9,false)]);
+        assert_eq!(calls("ambiguous"), [(11,true), (12,true)]);
+        assert_eq!(calls("unknown"), [(8,true), (9,true)]);
+        assert_eq!(calls("testptr"), [(16,false)]);
     }
 
     #[test]

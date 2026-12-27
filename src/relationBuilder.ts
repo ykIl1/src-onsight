@@ -15,7 +15,7 @@ import type {
   WorkspaceAnalyzerConfig,
 } from './internal';
 import { relationModeLabel } from './internal';
-import type { SymbolService } from './symbolService';
+import type { RelationRow, SymbolService } from './symbolService';
 
 interface BuildState {
   nodeMap: Map<string, HostNode>;
@@ -388,6 +388,32 @@ export class RelationBuilder {
     return tree.mode;
   }
 
+  /** Prefetch bounded windows of siblings, keeping DFS ordering, node limits
+   * and cycle detection identical to individual calls. Cache only one window
+   * per active depth, never share answers across builds or index updates. */
+  private siblings<T>(
+    items:T[], pick:(item:T)=>HostSymbol|undefined, mode:'references'|'callers'|'callees',
+    ancestors:Set<string>, state:BuildState, stale:()=>boolean,
+  ) {
+    let end=0, cache:Map<string,RelationRow>|undefined;
+    return async (index:number, symbol:HostSymbol) => {
+      if (index>=end) {
+        const room=Math.max(0,state.options.maxNodes-state.nodeCount);
+        end=Math.min(items.length,index+Math.min(16,room));
+        const targets=new Map<string,HostSymbol>();
+        for (let i=index;i<end;i++) {
+          const target=pick(items[i]);
+          if (!target || ancestors.has(target.key) || state.options.excludedSymbols.includes(target.name)) { continue; }
+          if (!state.options.expandDuplicateBranches && state.expandedSymbols.has(target.key)) { continue; }
+          targets.set(target.key,target);
+        }
+        cache=targets.size>1 && this.service.prefetch
+          ? await this.service.prefetch([...targets.values()],mode,stale) : undefined;
+      }
+      return cache?.get(symbol.key);
+    };
+  }
+
   private async buildCallerChildren(
     symbol: HostSymbol,
     levels: number,
@@ -397,16 +423,18 @@ export class RelationBuilder {
     state: BuildState,
     isStale: () => boolean,
     mode: 'callers' | 'references',
+    prefetched?: RelationRow,
   ): Promise<HostNode[]> {
     if (levels <= 0 || state.nodeCount >= state.options.maxNodes) {
       state.truncated = state.truncated || state.nodeCount >= state.options.maxNodes;
       return [];
     }
-    const { items, truncated } = await this.service.getReferences(symbol, isStale, mode);
+    const { items, truncated } = await this.service.getReferences(symbol, isStale, mode, prefetched);
     if (truncated) {
       state.warnings.add(`部分引用已截断，每个符号最多显示 ${items.length} 个有效位置。可调整 maxReferences。`);
     }
     const groups = groupReferences(items);
+    const siblings = this.siblings(groups,group=>group.caller,mode,ancestors,state,isStale);
     const nodes: HostNode[] = [];
     let index = 0;
     for (const group of groups) {
@@ -449,6 +477,7 @@ export class RelationBuilder {
           const duplicated = !state.options.expandDuplicateBranches &&
             state.expandedSymbols.has(caller.key);
           if (!duplicated) {
+            const row=await siblings(index-1,caller);
             state.expandedSymbols.add(caller.key);
             node.children = await this.buildCallerChildren(
               caller,
@@ -459,6 +488,7 @@ export class RelationBuilder {
               state,
               isStale,
               mode,
+              row,
             );
           }
         }
@@ -476,15 +506,17 @@ export class RelationBuilder {
     parent: HostNode,
     state: BuildState,
     isStale: () => boolean,
+    prefetched?: RelationRow,
   ): Promise<HostNode[]> {
     if (levels <= 0 || state.nodeCount >= state.options.maxNodes) {
       state.truncated = state.truncated || state.nodeCount >= state.options.maxNodes;
       return [];
     }
-    const callees = await this.service.getCallees(symbol, isStale);
+    const callees = await this.service.getCallees(symbol, isStale, prefetched);
+    const siblings = this.siblings(callees,entry=>entry.symbol,'callees',ancestors,state,isStale);
     const nodes: HostNode[] = [];
     let index = 0;
-    for (const entry of callees) {
+    for (const [offset,entry] of callees.entries()) {
       if (state.nodeCount >= state.options.maxNodes) {
         state.truncated = true;
         break;
@@ -516,6 +548,7 @@ export class RelationBuilder {
         const duplicated = !state.options.expandDuplicateBranches &&
           state.expandedSymbols.has(target.key);
         if (!duplicated) {
+          const row=await siblings(offset,target);
           state.expandedSymbols.add(target.key);
           node.children = await this.buildCalleeChildren(
             target,
@@ -525,6 +558,7 @@ export class RelationBuilder {
             node,
             state,
             isStale,
+            row,
           );
         }
       }

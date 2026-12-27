@@ -26,13 +26,14 @@ use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use std::sync::Arc;
 
 pub struct Session {
     root: PathBuf,
     /// Sorted, like `scan` gives them; the other vectors run parallel.
     files: Vec<PathBuf>,
     defines: Vec<Packed>,
-    facts: Vec<FileFacts>,
+    facts: Vec<Arc<FileFacts>>,
     sets: MacroSets,
     cache: Cache,
     options: Options,
@@ -49,11 +50,12 @@ pub struct Session {
     all_stale: bool,
     // Unsaved editor buffers are never written to the persistent index.
     buffers: std::collections::HashMap<PathBuf, String>,
+    hot: crate::extract::HotFiles,
     /// What working the conditions out again after an edit of `#if`s takes
     /// from (`units::Tree`), as the last reading of the tree left it and
     /// kept up with the files since; none until the tree is read.
     tree: Option<crate::units::Tree>,
-    pub graph: Graph,
+    pub graph: Arc<Graph>,
     pub stats: LinkStats,
     /// Files whose facts are still to be saved, after an index from
     /// nothing: saving is done a few at a time when nothing else is
@@ -192,8 +194,9 @@ impl Session {
 
     fn build(root: &Path, options: Options, reuse: Option<&crate::store::Reuse>, preview: Option<&mut dyn FnMut(Session)>) -> Session {
         let scope = Scope::load(root);
-        let files = crate::scan_scope(root, &scope);
-        let mut conditions = crate::conditions_of(root, &files);
+        let mut conditions = Conditions::load(root);
+        let files = crate::scan_configured(root, &scope, &conditions);
+        crate::configure_sources(&mut conditions, &files);
         let mut tree = None;
         let defines: Vec<Vec<Define>> = crate::settle_kept(root, &files, &mut conditions, &mut tree);
         let paths: Vec<String> = files.iter().map(|p| crate::rel_path(root, p)).collect();
@@ -203,7 +206,7 @@ impl Session {
         let facts = crate::extract_all_reusing(root, &files, &sets, reuse);
         let mut cache = Cache::default();
         cache.relinking();
-        let options = Options { readings: crate::readings_of(&conditions), not_built: conditions.not_built().to_vec(), given: crate::given_of(&conditions), ..options };
+        let options = Options { commands: conditions.commands.clone(), readings: crate::readings_of(&conditions), not_built: conditions.not_built().to_vec(), given: crate::given_of(&conditions), ..options };
         let stamps = files.par_iter().map(|p| stamp(p)).collect();
         cache.preview = preview.is_some();
         let (mut graph, mut stats) = link_cached(&facts, &options, &mut cache);
@@ -212,10 +215,10 @@ impl Session {
             // Publish a read-only view. The real session alone owns the
             // store. Never relink against incomplete expansions.
             let mut first = Session::empty(root);
-            first.graph = graph;
+            first.graph = Arc::new(graph);
             first.stats = stats;
             first.files = files.clone();
-            first.facts = facts.clone();
+            first.facts = facts.iter().cloned().map(Arc::new).collect();
             first.conditions = conditions.clone();
             send(first);
             cache = Cache::default();
@@ -226,7 +229,7 @@ impl Session {
             root: root.to_path_buf(),
             files,
             defines,
-            facts,
+            facts: facts.into_iter().map(Arc::new).collect(),
             sets,
             cache,
             options,
@@ -236,8 +239,9 @@ impl Session {
             conditions,
             all_stale: false,
             buffers: Default::default(),
+            hot: Default::default(),
             tree,
-            graph,
+            graph: Arc::new(graph),
             stats,
             unsaved: Vec::new(),
             unsaved_manifest: false,
@@ -248,7 +252,7 @@ impl Session {
 
     /// The conditions the tree's settings give now, with the names the
     /// indexed files define (as the facts have them).
-    fn conditions_now(root: &Path, facts: &[FileFacts]) -> Conditions {
+    fn conditions_now(root: &Path, facts: &[Arc<FileFacts>]) -> Conditions {
         let mut conditions = Conditions::load(root);
         if conditions.assumes() {
             let names = facts.iter().flat_map(|f| f.defined_names.iter().map(|&n| f.name(n as usize).as_bytes().to_vec()));
@@ -260,6 +264,12 @@ impl Session {
     /// The compile conditions as written in the tree.
     pub fn condition_settings(&self) -> Settings {
         Settings::load(&self.root)
+    }
+
+    /// Project-relative forced headers, including candidates that a build can
+    /// generate later and that may not be present in the published graph yet.
+    pub fn forced_inputs(&self) -> impl Iterator<Item = &str> {
+        self.conditions.commands.forced_inputs()
     }
 
     /// Replace every set of conditions the project has, and which is in
@@ -283,7 +293,21 @@ impl Session {
             return Some(f);
         }
         // During a relink the sorted file list can precede the new graph.
-        self.files.binary_search(&self.root.join(rel)).ok().and_then(|i| self.facts.get(i))
+        self.files.binary_search(&self.root.join(rel)).ok().and_then(|i| self.facts.get(i)).map(Arc::as_ref)
+    }
+
+    /// Resolve (operand, quoted) in the given translation unit. When opening a
+    /// header directly, return all distinct targets chosen by its readers.
+    pub fn includes_meant(&self, unit: &str, includer: &str, operands: &[(&str, bool)]) -> Vec<Vec<String>> {
+        if operands.is_empty() { return Vec::new(); }
+        let commands = self.conditions.commands.for_path(unit, &crate::readings_of(&self.conditions));
+        let found = crate::link::Includes::new((0..self.graph.files.len() as u32).map(|f| self.graph.file_path(f)))
+            .not_built(self.conditions.not_built());
+        operands.iter().map(|&(operand, quoted)| {
+            let mut out = Vec::new();
+            found.configured(includer, operand, quoted, &commands, &mut out);
+            out.into_iter().map(|id| self.graph.file_path(id).to_owned()).collect()
+        }).collect()
     }
 
     /// The calls of `name` on lines the conditions in force switch off,
@@ -402,19 +426,24 @@ impl Session {
         up
     }
 
+    fn scan(&self, changed: &FxHashSet<PathBuf>) -> Vec<crate::Seen> {
+        // What a file as it was when indexed includes is in its facts: it
+        // is not read again to find out.
+        let known = |path: &Path, at: Stamp| -> Option<crate::IncludeNames> {
+            if let Some(src) = self.buffers.get(path) { return Some(crate::included(src.as_bytes())); }
+            if changed.contains(path) { return None; }
+            let i = self.files.binary_search_by(|f| f.as_path().cmp(path)).ok()?;
+            (self.stamps[i] == at).then(|| self.facts[i].include_operands().map(|(n, q)| (n.to_owned(), q)).collect())
+        };
+        crate::scan_scope_with(&self.root, &self.scope, &self.conditions, &known)
+    }
+
     /// Files that are not as the index has them: new ones, ones that are
     /// gone or out of scope, and ones whose content changed; and of them,
     /// those the walk of the tree found to be in the project.
     fn out_of_date(&mut self) -> (Vec<PathBuf>, FxHashSet<PathBuf>) {
         let this = &*self;
-        // What a file as it was when indexed includes is in its facts: it
-        // is not read again to find out.
-        let known = |path: &Path, at: Stamp| -> Option<Vec<String>> {
-            let i = this.files.binary_search_by(|f| f.as_path().cmp(path)).ok()?;
-            let facts = &this.facts[i];
-            (this.stamps[i] == at).then(|| facts.includes.iter().map(|&n| facts.name(n as usize).to_string()).collect())
-        };
-        let now = crate::scan_scope_with(&this.root, &this.scope, &known);
+        let now = self.scan(&FxHashSet::default());
         // Both in order: what the walk saw of each indexed file (nothing,
         // if it is gone), and the files that are new.
         let mut seen: Vec<Option<Stamp>> = vec![None; this.files.len()];
@@ -516,7 +545,7 @@ impl Session {
                 }
                 let saved = session.store.as_ref().and_then(|s| s.load_graph()).filter(|g| g.0 == digest);
                 if let Some((_, graph, binds)) = saved {
-                    session.graph = graph;
+                    session.graph = Arc::new(graph);
                     session.stats.bind_sites = binds;
                     session.cache.last = last.map(Box::new);
                     profile("graph read");
@@ -529,7 +558,7 @@ impl Session {
             if let Some(store) = session.store.as_ref().filter(|s| s.graph_digest() == Some(digest)) {
                 if let Some(last) = store.load_last(digest).and_then(|l| l.restored(&session.cache.made)) {
                     if let Some((_, graph, binds)) = store.load_graph().filter(|g| g.0 == digest) {
-                        session.graph = graph;
+                        session.graph = Arc::new(graph);
                         session.stats.bind_sites = binds;
                         session.cache.last = Some(Box::new(last));
                         profile("graph read, to relink from");
@@ -574,14 +603,30 @@ impl Session {
             return None;
         }
         session.files = manifest.files.iter().map(|rel| root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))).collect();
-        session.graph = graph;
+        session.graph = Arc::new(graph);
         session.stats.bind_sites = binds;
         session.early = digest;
         Some(session)
     }
 
+    /// Read-only published state while a single writer builds the next index.
+    /// No mutable linker, source buffers, persistence or pending saves are shared.
+    pub fn snapshot(&self) -> Session {
+        let mut view = Session::blank(&self.root, self.scope.clone());
+        view.graph = self.graph.clone();
+        view.facts = self.facts.clone();
+        view.conditions = self.conditions.clone();
+        view.stats = self.stats.clone();
+        view.early = 0;
+        view
+    }
+
     /// A session of nothing, to stand in until there is one.
     pub fn empty(root: &Path) -> Session {
+        Self::blank(root, Scope::load(root))
+    }
+
+    fn blank(root: &Path, scope: Scope) -> Session {
         Session {
             root: root.to_path_buf(),
             files: Vec::new(),
@@ -596,12 +641,13 @@ impl Session {
             options: Options::default(),
             store: None,
             stamps: Vec::new(),
-            scope: Scope::load(root),
+            scope,
             conditions: Conditions::default(),
             all_stale: false,
             buffers: Default::default(),
+            hot: Default::default(),
             tree: None,
-            graph: Graph::default(),
+            graph: Default::default(),
             stats: LinkStats::default(),
             unsaved: Vec::new(),
             unsaved_manifest: false,
@@ -691,6 +737,9 @@ impl Session {
             if let Some(store) = &self.store {
                 let digest = self.state_digest();
                 store.save_graph(digest, &self.graph, &self.stats.bind_sites);
+                if let Some(graph) = Arc::get_mut(&mut self.graph) {
+                    graph.compact_if_flat();
+                }
                 if let Some(last) = self.cache.last.as_deref().filter(|l| l.of(&self.graph)) {
                     store.save_last(digest, last);
                 }
@@ -727,6 +776,7 @@ impl Session {
         }
         // Read by all threads, each between the files' bytes it has let go.
         crate::gather(&mut facts);
+        let facts: Vec<_> = facts.into_iter().map(Arc::new).collect();
         mark("gathered");
         // The facts were all extracted under these sets, or the save was
         // interrupted and cannot be trusted.
@@ -780,15 +830,16 @@ impl Session {
             facts,
             sets,
             cache,
-            options: Options { readings: crate::readings_of(&conditions), not_built: conditions.not_built().to_vec(), given: crate::given_of(&conditions), ..options.clone() },
+            options: Options { commands: conditions.commands.clone(), readings: crate::readings_of(&conditions), not_built: conditions.not_built().to_vec(), given: crate::given_of(&conditions), ..options.clone() },
             store: None,
             stamps,
             scope: Scope::load(root),
             conditions,
             all_stale: false,
             buffers: Default::default(),
+            hot: Default::default(),
             tree: None,
-            graph: Graph::default(),
+            graph: Default::default(),
             stats: LinkStats::default(),
             unsaved: Vec::new(),
             unsaved_manifest: false,
@@ -832,6 +883,14 @@ impl Session {
     /// Where facts are kept between runs, if they are.
     pub fn cache_dir(&self) -> Option<&Path> {
         self.store.as_ref().map(|s| s.dir())
+    }
+
+    /// Basenames of literal include operands that the source extension
+    /// filter misses, including files a generator has yet to create.
+    pub fn generated_names(&self) -> std::collections::BTreeSet<&str> {
+        self.facts.iter().flat_map(|f| f.include_operands())
+            .filter(|(name, _)| !name.is_empty() && !crate::is_source(name))
+            .filter_map(|(name, _)| name.rsplit(['/', '\\']).next()).collect()
     }
 
     pub fn files(&self) -> usize {
@@ -893,7 +952,33 @@ impl Session {
     }
 
     pub fn update(&mut self, paths: &[PathBuf]) -> Update {
+        // Creation/deletion can change the winning -include path without any
+        // change to the compilation database. Ordinary edits keep the command.
+        if self.forced_inputs().next().is_some() && paths.iter().any(|p| {
+            let path = if p.is_absolute() { p.clone() } else { self.root.join(p) };
+            self.conditions.commands.forced_changed(&crate::rel_path(&self.root, &path), &path)
+        }) {
+            return self.sync();
+        }
         self.update_listed(paths, None)
+    }
+
+    fn insert_file(&mut self, i: usize, path: &Path, src: &[u8]) {
+        let defines = mask::defines_of(src, &self.conditions, Some(&crate::rel_path(&self.root, path)));
+        self.files.insert(i, path.to_owned());
+        self.defines.insert(i, Packed::of(&defines));
+        self.facts.insert(i, Arc::new(FileFacts::new(String::new())));
+        self.stamps.insert(i, (0, 0));
+    }
+
+    fn remove_file(&mut self, i: usize) {
+        if let Some(store) = self.store.as_ref().filter(|_| self.buffers.is_empty()) {
+            store.remove(&crate::rel_path(&self.root, &self.files[i]));
+        }
+        self.files.remove(i);
+        self.defines.remove(i);
+        self.facts.remove(i);
+        self.stamps.remove(i);
     }
 
     /// The same, a walk of the tree having found which of `paths` are in
@@ -929,6 +1014,7 @@ impl Session {
         let mut told_changed = false;
         // Files came or went: every condition is worked out again.
         let mut whole = false;
+        let mut check_inputs = false;
         // The macros whose definitions an edit changed, in files whose
         // `#if`s and `#include`s it left as they were: unless an `#if`
         // tests one of them, only what the sources settle of macros is
@@ -936,6 +1022,7 @@ impl Session {
         let mut edited: FxHashSet<Vec<u8>> = FxHashSet::default();
         // The directives of the files changed, to keep `tree` up with them.
         let mut scripts: Vec<(usize, mask::Script)> = Vec::new();
+        let mut names_changed = false;
         for p in paths {
             let path = if p.is_absolute() { p.clone() } else { self.root.join(p) };
             if !path.starts_with(&self.root) || path.components().any(|c| c == std::path::Component::ParentDir) {
@@ -943,7 +1030,12 @@ impl Session {
             }
             // (A file of another kind is in the index when a source includes it.)
             let in_list = listed.map(|l| l.contains(&path));
-            if !(in_list == Some(true) || is_source(&path) || self.files.binary_search(&path).is_ok()) || !touched.insert(path.clone()) {
+            if in_list.is_none() && !is_source(&path) && self.files.binary_search(&path).is_err() {
+                // A previously missing generated header can have appeared.
+                check_inputs |= path.is_file();
+                continue;
+            }
+            if !touched.insert(path.clone()) {
                 continue;
             }
             // A file out of the project's scope is as good as not there.
@@ -967,9 +1059,21 @@ impl Session {
                     }
                     let rel = crate::rel_path(&self.root, &path);
                     let script = mask::script(&src);
+                    if listed.is_none() && !check_inputs {
+                        let old = self.facts[i].include_operands().filter(|(name, _)| !crate::is_source(name));
+                        let new = script.ops.iter().filter_map(|op| {
+                            let mask::Op::Include { name, quoted } = op else { return None };
+                            let name = std::str::from_utf8(name).ok()?;
+                            (!name.is_empty() && !crate::is_source(name)).then_some((name, *quoted))
+                        });
+                        check_inputs = old.ne(new);
+                    }
                     let skeleton = script.skeleton();
                     scripts.push((i, script));
                     let old = &self.facts[i].skeleton;
+                    if self.conditions.assumes() && !names_changed {
+                        names_changed = !self.facts[i].same_defined_names(&src);
+                    }
                     let shaped = self.conditions.uses_source() && !self.facts[i].path.is_empty() && old.branches == skeleton.branches;
                     // Only moved: what the sources say of it moves with its
                     // directives, first, its definitions being read with it.
@@ -1002,13 +1106,9 @@ impl Session {
                     up.changed += 1;
                 }
                 (Ok(i), false) => {
-                    if let Some(store) = self.store.as_ref().filter(|_| self.buffers.is_empty()) {
-                        store.remove(&crate::rel_path(&self.root, &path));
-                    }
-                    self.files.remove(i);
-                    self.defines.remove(i);
-                    self.facts.remove(i);
-                    self.stamps.remove(i);
+                    check_inputs |= self.facts[i].include_operands().any(|(name, _)| !crate::is_source(name))
+                        || self.conditions.commands.get(&self.facts[i].path).is_some_and(|c| !c.forced().is_empty());
+                    self.remove_file(i);
                     touched.remove(&path);
                     defines_changed = true;
                     sets_changed = true;
@@ -1016,10 +1116,12 @@ impl Session {
                     up.removed += 1;
                 }
                 (Err(i), true) => {
-                    self.files.insert(i, path.clone());
-                    self.defines.insert(i, Packed::of(&mask::defines_of(&self.source(&path), &self.conditions, Some(&crate::rel_path(&self.root, &path)))));
-                    self.facts.insert(i, FileFacts::new(String::new()));
-                    self.stamps.insert(i, (0, 0));
+                    let src = self.source(&path);
+                    if listed.is_none() {
+                        check_inputs |= crate::included(&src).iter().any(|(name, _)| !crate::is_source(name))
+                            || self.conditions.commands.get(&crate::rel_path(&self.root, &path)).is_some_and(|c| !c.forced().is_empty());
+                    }
+                    self.insert_file(i, &path, &src);
                     defines_changed = true;
                     sets_changed = true;
                     whole = true;
@@ -1031,6 +1133,32 @@ impl Session {
             }
         }
 
+        // New or removed non-source operands can change the set of inputs.
+        // Resolve their transitive closure before settling conditions and
+        // linking, so a single update publishes a consistent file set.
+        if listed.is_none() && check_inputs {
+            let inputs: FxHashSet<_> = self.scan(&touched).into_iter()
+                .filter_map(|(p, _)| (!is_source(&p)).then_some(p)).collect();
+            for i in (0..self.files.len()).rev() {
+                if !is_source(&self.files[i]) && !inputs.contains(&self.files[i]) {
+                    touched.remove(&self.files[i]);
+                    self.remove_file(i);
+                    up.removed += 1;
+                }
+            }
+            for path in inputs {
+                if let Err(i) = self.files.binary_search(&path) {
+                    self.insert_file(i, &path, &self.source(&path));
+                    touched.insert(path);
+                    up.added += 1;
+                }
+            }
+            if up.added + up.removed != 0 {
+                whole = true;
+                defines_changed = true;
+                sets_changed = true;
+            }
+        }
         mark(&format!("files read (definitions changed {defines_changed}, directives changed {told_changed}, files came or went {whole})"));
         // Every file said to have changed reads as it was indexed (saved
         // unchanged, or only touched), and the graph is of these files:
@@ -1043,6 +1171,20 @@ impl Session {
         }
         // New conditions: which `#define`s count has to be seen again, and
         // every file read under them.
+        // With assumeUndefined, a name defined anywhere (even in another
+        // branch) is no longer assumed absent. Recompute the union only if
+        // membership or a file's set of definitions may have changed.
+        if self.conditions.assumes() && (whole || names_changed) {
+            let mut names = FxHashSet::default();
+            for (path, f) in self.files.iter().zip(&self.facts) {
+                if touched.contains(path) || f.path.is_empty() {
+                    names.extend(mask::defined_names(&self.source(path)).into_iter().map(<[u8]>::to_vec));
+                } else {
+                    names.extend(f.defined_names.iter().map(|&n| f.name(n as usize).as_bytes().to_vec()));
+                }
+            }
+            self.all_stale |= self.conditions.refresh_in_source(names);
+        }
         let all_stale = std::mem::take(&mut self.all_stale);
         let uses_source = self.conditions.uses_source();
         // Every file's definitions, when they are wanted: to settle again
@@ -1081,11 +1223,12 @@ impl Session {
                 // (Where the sources settled nothing, nothing is settled again.)
                 if before.is_some() || check {
                     let mut all: Vec<Vec<Define>> = self.defines.par_iter().map(Packed::get).collect();
-                    let read = crate::settle_again(&self.root, &self.files, &mut self.conditions, &mut all);
+                    let read = crate::settle_again_in(&self.root, &self.files, &mut self.conditions, &mut all, &self.buffers);
                     sets_changed |= Packed::some(&mut self.defines, &all, &read);
                     if check {
                         let mut whole = self.conditions.clone();
-                        let from_nothing = crate::settle(&self.root, &self.files, &mut whole);
+                        let mut from_nothing = Vec::new();
+                        crate::settle_into(&self.root, &self.files, &mut whole, &mut from_nothing, None, &mut None, &self.buffers);
                         let differ: Vec<usize> = (0..self.files.len()).filter(|&i| from_nothing[i] != all[i]).collect();
                         eprintln!("settle    again: {} files' definitions differ from settling from nothing{}; conditions the same: {}", differ.len(), self.named(&differ), whole == self.conditions);
                     }
@@ -1099,19 +1242,24 @@ impl Session {
                 let mut all: Vec<Vec<Define>> = self.defines.par_iter().map(Packed::get).collect();
                 let changed: Vec<bool> = self.files.iter().map(|p| touched.contains(p)).collect();
                 let read;
-                (read, up.settled_from_readers) = crate::settle_changed(&self.root, &self.files, &mut self.conditions, &mut all, &changed, &mut self.tree);
+                (read, up.settled_from_readers) = crate::settle_into(&self.root, &self.files, &mut self.conditions, &mut all,
+                    Some(&changed), &mut self.tree, &self.buffers);
                 scripts.clear();
                 sets_changed |= Packed::some(&mut self.defines, &all, &read);
                 if std::env::var_os("SI_SETTLE_CHECK").is_some() {
                     let mut whole = self.conditions.clone();
-                    let from_nothing = crate::settle(&self.root, &self.files, &mut whole);
+                    let mut from_nothing = Vec::new();
+                    crate::settle_into(&self.root, &self.files, &mut whole, &mut from_nothing, None, &mut None, &self.buffers);
                     let differ: Vec<usize> = (0..self.files.len()).filter(|&i| from_nothing[i] != all[i]).collect();
                     eprintln!("settle    changed: {} of {} files read again, {} files' definitions differ from settling from nothing{}; conditions the same: {}", read.iter().filter(|r| **r).count(), self.files.len(), differ.len(), self.named(&differ), whole == self.conditions);
                 }
                 per_file = Some(all);
             } else {
                 per_file = None;
-                self.defines = Packed::all(crate::settle_kept(&self.root, &self.files, &mut self.conditions, &mut self.tree));
+                let mut all = Vec::new();
+                crate::settle_into(&self.root, &self.files, &mut self.conditions, &mut all,
+                    None, &mut self.tree, &self.buffers);
+                self.defines = Packed::all(all);
                 sets_changed = true;
                 scripts.clear();
             }
@@ -1172,7 +1320,17 @@ impl Session {
             .collect();
         let (root, files, sets) = (&self.root, &self.files, &self.sets);
         crate::progress::parsing(stale.len());
-        let fresh: Vec<FileFacts> =
+        let hot = stale.len() == 1 && !all_stale && !whole && !told_changed && !defines_changed
+            && retold.is_empty() && !self.facts[stale[0]].path.is_empty();
+        let fresh: Vec<FileFacts> = if hot {
+            let i = stale[0];
+            let src = self.source(&files[i]);
+            let mut facts = self.hot.extract(&src, sets, &self.facts[i]);
+            facts.skeleton = mask::script(&src).skeleton();
+            crate::progress::tick();
+            vec![facts]
+        } else {
+            self.hot = Default::default();
             stale.par_iter().map_init(Extractor::new, |ex, &i| {
                 if let Some(src) = self.buffers.get(&files[i]) {
                     let mut facts = ex.extract(&crate::rel_path(root, &files[i]), src.as_bytes(), sets);
@@ -1182,7 +1340,8 @@ impl Session {
                 } else {
                     crate::extract_file(ex, root, &files[i], sets)
                 }
-            }).collect();
+            }).collect()
+        };
         up.extracted = fresh.len();
         mark("extracted");
         for (&i, mut f) in stale.iter().zip(fresh) {
@@ -1190,7 +1349,7 @@ impl Session {
             // same text: what the link kept of the file no longer holds.
             self.cache.forget(i, &self.facts[i]);
             crate::gather([&mut f]);
-            self.facts[i] = f;
+            self.facts[i] = Arc::new(f);
             self.stamps[i] = stamp(&self.files[i]);
         }
         // Keep the save in step. Until the manifest is rewritten it does
@@ -1214,13 +1373,15 @@ impl Session {
         mark("saved");
 
         let t = Instant::now();
-        // The graph that was is the link's to take from (or let go first,
-        // when nothing of it holds): nobody can ask it anything while this runs.
         self.cache.keep(std::mem::take(&mut self.graph));
         self.options.readings = crate::readings_of(&self.conditions);
         self.options.not_built = self.conditions.not_built().to_vec();
+        self.options.commands = self.conditions.commands.clone();
         self.options.given = crate::given_of(&self.conditions);
-        (self.graph, self.stats) = link_cached(&self.facts, &self.options, &mut self.cache);
+        let facts: Vec<_> = self.facts.iter().map(Arc::as_ref).collect();
+        let (graph, stats) = crate::link::link_refs(&facts, &self.options, &mut self.cache);
+        self.graph = Arc::new(graph);
+        self.stats = stats;
         up.link_ms = ms(t);
         self.graph_unsaved = true;
         if !self.unsaved_manifest {
@@ -1284,6 +1445,265 @@ mod tests {
         let (mut s, up) = Session::open_deferred(root, Options::default(), Store::default_dir(root), None);
         while s.save_some(usize::MAX) {}
         (s, up)
+    }
+
+    #[test]
+    fn delta_rows_match_full_rebuilds_on_both_sides_and_after_reopening() {
+        let d = Dir::new("delta");
+        let text = |file: usize, body: &str| {
+            let mut s = format!("int a{file}(void) {{ return 1; }}\nint b{file}(void) {{ return 2; }}\n");
+            for n in 0..60 {
+                s += &format!("int site{file}_{n}(void) {{return a{file}() + b{file}();}}\n");
+            }
+            s + &format!("int edited{file}(void) {{ return {body}; }}\n")
+        };
+        for i in 0..32 { d.write(&format!("f{i}.c"), &text(i, &format!("a{i}()"))); }
+        let (mut session, _) = opened(&d.0);
+        let base = session.graph.clone();
+        let compare = |actual: &Graph, full: &Graph| {
+            assert_eq!(actual.edge_count(), full.edge_count());
+            assert_eq!(actual.offsets_digest(), full.offsets_digest());
+            for i in 0..full.syms.len() as u32 {
+                let edge = |(e,c): (&crate::model::EdgeHalf, u32)| (e.other, e.meta, c);
+                assert!(actual.sites_from(i).map(edge).eq(full.sites_from(i).map(edge)), "out {i}");
+                assert!(actual.sites_to(i).map(edge).eq(full.sites_to(i).map(edge)), "in {i}");
+            }
+        };
+        let long = format!("{}a0() + b0() + b0()", " ".repeat(300));
+        for (i, body) in [(0, long.as_str()), (2, "0"), (0, "b0()"), (2, "a2() + a2()")] {
+            let p = d.write(&format!("f{i}.c"), &text(i, body));
+            session.update(&[p]);
+            assert!(session.graph.overlay.is_some());
+            assert!(Arc::ptr_eq(&session.graph.base, &base.base));
+            compare(&session.graph, &Session::open(&d.0, Options::default()).graph);
+        }
+        while session.save_some(64) {}
+        assert!(session.graph.overlay.is_none());
+        let (reopened, up) = opened(&d.0);
+        assert_eq!(up.extracted, 0);
+        compare(&reopened.graph, &session.graph);
+        let p = d.write("f0.c", "int gone(void) { return 0; }\n");
+        session.update(&[p]);
+        assert!(session.graph.overlay.is_none());
+        compare(&session.graph, &Session::open(&d.0, Options::default()).graph);
+    }
+
+    #[test]
+    fn unsaved_directives_and_headers_use_one_generation() {
+        let d = Dir::new("buffer-header");
+        let header = d.write("config.h", "#define FEATURE 0\n");
+        d.write("main.c", "#include \"config.h\"\n#if FEATURE\nint yes(void){}\n#else\nint no(void){}\n#endif\n");
+        let mut s = Session::open(&d.0, Options::default());
+        assert_eq!(functions(&s, "no"), 1);
+        for (buffer, name, missing) in [(Some("#define FEATURE 1\n".into()), "yes", "no"), (None, "no", "yes")] {
+            s.buffer(d.0.join(&header), buffer);
+            s.update(std::slice::from_ref(&header));
+            assert_eq!((functions(&s,name), functions(&s,missing)), (1,0));
+        }
+    }
+
+    #[test]
+    fn forced_inputs_follow_generation_priority_deletion_and_reopening() {
+        for name in ["generated.h", "generated.def"] {
+            let d = Dir::new(name);
+            d.write("compile_commands.json", &serde_json::json!([
+                {"file":"a.c","arguments":["gcc","-Idev","-include",name,"a.c"]}
+            ]).to_string());
+            d.write("a.c", "#if BOARD\nint yes(void) {}\n#else\nint no(void) {}\n#endif\n");
+            let dev = format!("dev/{name}");
+            let check = |s: &Session, state| {
+                assert_eq!((functions(s,"yes"), functions(s,"no")), state, "{name}");
+                assert_eq!(shape(s), shape(&Session::open(&d.0, Options::default())));
+            };
+            let (mut s, _) = opened(&d.0);
+            assert!(s.forced_inputs().any(|p| p == name));
+            assert!(s.forced_inputs().any(|p| p == dev));
+            check(&s, (1,1));
+            s.update(&[d.write(&dev, "#define BOARD 1\n")]);
+            check(&s, (1,0));
+            s.update(&[d.write(name, "#define BOARD 0\n")]);
+            check(&s, (0,1));
+            while s.save_some(64) {}
+            let (mut s, _) = opened(&d.0);
+            check(&s, (0,1));
+            std::fs::remove_file(d.0.join(name)).unwrap();
+            s.update(&[d.0.join(name)]);
+            check(&s, (1,0));
+            std::fs::remove_file(d.0.join(&dev)).unwrap();
+            s.update(&[dev.into()]);
+            check(&s, (1,1));
+        }
+    }
+
+    #[test]
+    fn include_groups_keep_their_order_and_native_case_rules() {
+        let d = Dir::new("include-groups");
+        let args = ["gcc", "-idirafter", "after", "-isystem", "sys", "-Iinc", "-iquote", "q",
+            "-include", "flags.def", "a.c"];
+        let args: Vec<_> = args.iter().enumerate().map(|(i, arg)| {
+            if cfg!(windows) && matches!(i, 2 | 4 | 5 | 7 | 9) { arg.to_ascii_uppercase() } else { arg.to_string() }
+        }).collect();
+        d.write("compile_commands.json", &serde_json::json!([{"file":"a.c","arguments":args}]).to_string());
+        d.write("a.c", "#include \"shared.h\"\n#if SELECTED && QUOTED && ANGLED\nint ok(void) {}\n#else\nint bad(void) {}\n#endif\n");
+        d.write("shared.h", "#include \"quoted.h\"\n#include <angled.h>\n");
+        for dir in ["after","sys","inc","q"] {
+            d.write(&format!("{dir}/flags.def"), &format!("#define SELECTED {}\n", (dir == "q") as u8));
+            d.write(&format!("{dir}/quoted.h"), &format!("#define QUOTED {}\n", (dir == "q") as u8));
+            d.write(&format!("{dir}/angled.h"), &format!("#define ANGLED {}\n", (dir == "inc") as u8));
+            if dir == "after" || dir == "sys" { d.write(&format!("{dir}/system.h"), "int system_fn();\n"); }
+        }
+        d.write("after/last.h", "int last(void);\n");
+        let s = Session::open(&d.0, Options::default());
+        assert_eq!((functions(&s,"ok"), functions(&s,"bad")), (1,0));
+        assert!(s.facts_of("q/flags.def").is_some());
+        let got = s.includes_meant("shared.h", "shared.h", &[
+            ("quoted.h", true), ("angled.h", false), ("system.h", false), ("last.h", false), ("ANGLED.H", false)
+        ]);
+        assert_eq!(got[0], ["q/quoted.h"]);
+        assert_eq!(got[1], ["inc/angled.h"]);
+        assert_eq!(got[2], ["sys/system.h"]);
+        assert_eq!(got[3], ["after/last.h"]);
+        if cfg!(windows) { assert_eq!(got[4], ["inc/angled.h"]); } else { assert!(got[4].is_empty()); }
+    }
+
+    #[test]
+    fn new_includes_admit_generated_files_in_the_same_update_and_remove_unused_ones() {
+        let d = Dir::new("generated-inputs");
+        let old = "int a() { return 0; }\n";
+        let new = "#include \"defs.def\"\nint a() { return user_added(); }\n";
+        let file = d.write("a.cpp", old);
+        d.write("defs.def", "#include \"deps.data\"\nstatic int user_added() { return helper(); }\n");
+        d.write("deps.data", "static int helper() { return 1; }\n");
+        let verify = |s: &Session, active: bool| {
+            assert_eq!(s.files(), if active { 3 } else { 1 });
+            assert_eq!(functions(s,"user_added"), active as usize);
+            assert_eq!(functions(s,"helper"), active as usize);
+            if active {
+                let targets = crate::definition_at(&s.graph, "a.cpp", 2, "user_added");
+                assert_eq!(targets.len(), 1);
+                assert_eq!(s.graph.file_path(s.graph.syms[targets[0] as usize].file), "defs.def");
+            }
+        };
+        let (mut s, _) = opened(&d.0);
+        verify(&s, false);
+        s.buffer(d.0.join(&file), Some(new.into()));
+        assert_eq!(s.update(std::slice::from_ref(&file)).added, 2);
+        verify(&s, true);
+        s.sync();
+        verify(&s, true);
+        s.buffer(d.0.join(&file), None);
+        assert_eq!(s.update(std::slice::from_ref(&file)).removed, 2);
+        verify(&s, false);
+        assert_eq!(s.update(&[d.write("a.cpp", new)]).added, 2);
+        verify(&s, true);
+        while s.save_some(64) {}
+        let (mut s, up) = opened(&d.0);
+        assert_eq!(up.extracted, 0);
+        verify(&s, true);
+        assert_eq!(s.update(&[d.write("a.cpp", old)]).removed, 2);
+        verify(&s, false);
+        assert_eq!(shape(&s), shape(&Session::open(&d.0, Options::default())));
+    }
+
+    #[test]
+    fn forced_headers_and_their_generated_inputs_follow_commands_across_edits_and_reopen() {
+        let d = Dir::new("forced-def");
+        d.write("compile_commands.json", &serde_json::json!([
+            {"file":"a.c", "arguments":["gcc","-Idev","-include","config.def","a.c"]},
+            {"file":"b.c", "arguments":["cl","/Isim","/FIconfig.def","b.c"]}
+        ]).to_string());
+        for (dir, unit, board) in [("dev","a",0), ("sim","b",1)] {
+            d.write(&format!("{dir}/config.def"), "#include <board.data>\n");
+            d.write(&format!("{dir}/board.data"), &format!("#define BOARD {board}\n"));
+            d.write(&format!("{unit}.c"), &format!("#if BOARD\nint {unit}_on(void){{}}\n#else\nint {unit}_off(void){{}}\n#endif\n"));
+        }
+        d.write("other/config.def", "#define BOARD 9\n");
+        let check = |s: &Session, state| {
+            assert_eq!((functions(s,"a_on"), functions(s,"a_off"), functions(s,"b_on"), functions(s,"b_off")), state);
+            assert!(s.facts_of("other/config.def").is_none());
+        };
+        let (mut s, _) = opened(&d.0);
+        check(&s, (0,1,1,0));
+        let (s2, up) = opened(&d.0);
+        assert_eq!(up.extracted, 0);
+        check(&s2, (0,1,1,0));
+        s.update(&[d.write("dev/board.data", "#define BOARD 1\n")]);
+        check(&s, (1,0,1,0));
+        s.update(&[d.write("sim/config.def", "#define BOARD 0\n")]);
+        check(&s, (1,0,0,1));
+        while s.save_some(64) {}
+        let (mut s, _) = opened(&d.0);
+        check(&s, (1,0,0,1));
+        // A new higher-priority header wins even if the command never changed.
+        d.write("config.def", "#define BOARD 0\n");
+        s.sync();
+        check(&s, (0,1,0,1));
+        let (s, _) = opened(&d.0);
+        check(&s, (0,1,0,1));
+    }
+
+    #[test]
+    fn configured_include_resolution_distinguishes_quotes_and_shared_readers() {
+        let d = Dir::new("configured-includes");
+        d.write("compile_commands.json", &serde_json::json!([
+            {"file":"a.c","arguments":["gcc","-Idev","-Isim","a.c"]},
+            {"file":"b.c","arguments":["gcc","-Isim","-Idev","b.c"]}
+        ]).to_string());
+        d.write("a.c", "#include \"shared.h\"\n");
+        d.write("b.c", "#include \"shared.h\"\n");
+        d.write("shared.h", "#include <board.h>\n#include \"board.h\"\n");
+        for f in ["dev/board.h", "sim/board.h", "board.h"] {
+            d.write(f, "int fn(void);\n");
+        }
+        let check = |s: &Session| {
+            let ops = [("board.h", false), ("board.h", true)];
+            for (unit, dir) in [("a.c","dev"),("b.c","sim")] {
+                for path in [unit, "shared.h"] {
+                    let targets = s.includes_meant(unit, path, &ops);
+                    assert_eq!(targets[0], [format!("{dir}/board.h")]);
+                    assert_eq!(targets[1], ["board.h"]);
+                }
+            }
+            let targets = s.includes_meant("shared.h", "shared.h", &ops);
+            assert_eq!(targets[0], ["dev/board.h", "sim/board.h"]);
+            assert_eq!(targets[1], ["board.h"]);
+        };
+        let (s, _) = opened(&d.0);
+        check(&s);
+        check(&s.snapshot());
+        let (s, up) = opened(&d.0);
+        assert_eq!(up.extracted, 0);
+        check(&s);
+    }
+
+    #[test]
+    fn per_unit_build_commands_reach_headers_and_invalidate_the_cache() {
+        let d = Dir::new("commands");
+        let db = |a: u8| {
+            d.write("compile_commands.json", &serde_json::json!([
+                {"directory": d.0.join("build"), "file":"../a.c",
+                 "arguments":["gcc","-DBOARD=9","-U", "BOARD",format!("-DBOARD={a}"),"-include","../pre.h","-I../dev","-isystem","../sim","../a.c"]},
+                {"directory":d.0,"file":"b.c","command":"gcc -DBOARD=1 -I sim -Idev -c b.c"}
+            ]).to_string());
+        };
+        db(0);
+        d.write("pre.h", "#define PRE 1\n");
+        d.write("shared.h", "#include <board.h>\n");
+        d.write("dev/board.h", "#if BOARD == 0 && PRE\n#define GOOD 1\n#else\n#define GOOD 0\n#endif\n");
+        d.write("sim/board.h", "#define GOOD 7\n");
+        d.write("a.c", "#include <shared.h>\n#if GOOD == 1 && !BOARD\nint ok_a(void) {}\n#else\nint other_a(void) {}\n#endif\n");
+        d.write("b.c", "#include <shared.h>\n#if BOARD && GOOD == 7\nint ok_b(void) {}\n#else\nint other_b(void) {}\n#endif\n");
+        let (mut s, _) = opened(&d.0);
+        let frozen = s.snapshot();
+        assert_eq!((functions(&s,"ok_a"), functions(&s,"other_a"), functions(&s,"ok_b"), functions(&s,"other_b")), (1,0,1,0));
+        db(1);
+        s.sync();
+        assert_eq!((functions(&s,"ok_a"), functions(&s,"other_a"), functions(&s,"ok_b"), functions(&s,"other_b")), (0,1,1,0));
+        assert_eq!(functions(&frozen, "ok_a"), 1);
+        assert_eq!(shape(&s), shape(&Session::open(&d.0, Options::default())));
+        db(0);
+        let (restored, _) = opened(&d.0);
+        assert_eq!(shape(&frozen), shape(&restored));
     }
 
     #[test]
@@ -1373,12 +1793,109 @@ int slow (void) { return 0; }
             g.str_bytes.as_bytes().to_vec(),
             cast_slice(&g.str_off).to_vec(),
             cast_slice(&g.syms).to_vec(),
+            cast_slice(&g.by_name_off).to_vec(),
             cast_slice(&g.by_name).to_vec(),
+            cast_slice(&g.owner).to_vec(),
+            cast_slice(&g.signatures).to_vec(),
+            cast_slice(&g.slot_targets).to_vec(),
+            cast_slice(&(0..g.out.len()).map(|i| g.out_columns.get(i)).collect::<Vec<_>>()).to_vec(),
+            cast_slice(&(0..g.inc.len()).map(|i| g.in_columns.get(i)).collect::<Vec<_>>()).to_vec(),
             cast_slice(&g.out_off).to_vec(),
             cast_slice(&g.out).to_vec(),
             cast_slice(&g.in_off).to_vec(),
             cast_slice(&g.inc).to_vec(),
         ]
+    }
+
+    #[test]
+    fn assumed_absence_tracks_added_and_removed_definitions_across_files() {
+        let d = Dir::new("assumptions");
+        d.write(".source-onsight/config.json", r#"{"assumeUndefined":["FEATURE_"],"sourceDefines":false}"#);
+        d.write("a.c", "#ifdef FEATURE_A\nint enabled;\n#endif\n");
+        d.write("b.c", "");
+        let mut s = Session::open(&d.0, Options::default());
+        assert!(s.graph.find("enabled").is_empty());
+        for (file, text, enabled) in [
+            ("b.c", "#define FEATURE_A 1\n", true),
+            ("extra.h", "#define FEATURE_A 0\n", true),
+            ("b.c", "", true),
+            ("extra.h", "", false),
+            ("extra.h", "#ifndef FEATURE_A\n#define FEATURE_A\n#endif\n", true),
+            ("extra.h", "#ifndef FEATURE_B\n#define FEATURE_B\n#endif\n", false),
+        ] {
+            s.update(&[d.write(file, text)]);
+            assert_eq!(!s.graph.find("enabled").is_empty(), enabled, "{file} {text}");
+            assert_eq!(layout(&s.graph), layout(&Session::open(&d.0, Options::default()).graph));
+        }
+        let path = d.0.join("b.c");
+        s.buffer(path.clone(), Some("#define FEATURE_A 1\n".to_string()));
+        s.update(std::slice::from_ref(&path));
+        assert!(!s.graph.find("enabled").is_empty());
+        s.buffer(path.clone(), None);
+        s.update(&[path]);
+        assert!(s.graph.find("enabled").is_empty());
+    }
+
+    #[test]
+    fn mixed_edits_match_a_new_session_after_every_generation() {
+        let d = Dir::new("mixed-edits");
+        d.write("config.h", "#define MODE 0\n");
+        d.write("api.cpp", "int pick(int a){return 1;}\nint pick(double a){return 2;}\n");
+        d.write("cb.c", "int first(void){return 1;} int second(void){return 2;}\n");
+        let unit = |value: &str| format!("#include \"config.h\"\n#if MODE\nint on(){{return pick(1);}}\n#else\nint off(){{return pick(1.0);}}\n#endif\nint use(){{return pick({value})+pick(1);}}\n");
+        d.write("user.cpp", &unit("1"));
+        let mut s = Session::open(&d.0, Options::default());
+        let mut seed = 19u32;
+        for step in 0..32 {
+            // Deterministic interleaving of body, header, interface, file
+            // membership, and binding changes, including restored old text.
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let path = match (seed >> 16) % 6 {
+                0 => d.write("user.cpp", &unit(if seed & 1 == 0 { "1.0" } else { "42" })),
+                1 => d.write("config.h", &format!("#define MODE {}\n", seed & 1)),
+                2 => d.write("api.cpp", &format!("int pick(int a){{return {step};}}\nint pick(float a){{return 2;}}\n")),
+                3 => {
+                    let target = if seed & 1 == 0 { "first" } else { "second" };
+                    d.write("table.c", &format!("struct ops {{ int (*run)(void); }};\nstatic const struct ops t = {{.run={target}}};\nint invoke(void){{return t.run();}}\n"))
+                }
+                _ if d.0.join("extra.cpp").is_file() => {
+                    std::fs::remove_file(d.0.join("extra.cpp")).unwrap();
+                    PathBuf::from("extra.cpp")
+                }
+                _ => d.write("extra.cpp", "int pick(double a){return pick(2);}\n"),
+            };
+            let reader = s.snapshot();
+            let old = layout(&reader.graph);
+            s.update(&[path]);
+            assert_eq!(layout(&reader.graph), old, "snapshot changed at step {step}");
+            let fresh = Session::open(&d.0, Options::default());
+            for (i, (actual, expected)) in layout(&s.graph).iter().zip(layout(&fresh.graph)).enumerate() {
+                assert_eq!(*actual, expected, "table {i}, step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn cpp_body_reuses_unchanged_edges_but_overload_changes_rebind_users() {
+        let d = Dir::new("cpp-relink");
+        d.write("api.cpp", "void pick(int) {}\nvoid pick(double) {}\n");
+        d.write("user.cpp", "void run() { pick(1); }\n");
+        d.write("other.cpp", "void other() {}\n");
+        let mut s = Session::open(&d.0, Options::default());
+        for (text, resolved) in [
+            ("void pick(int) { pick(2.0); }\nvoid pick(double) {}\n", 1),
+            ("void pick(double) {}\nvoid pick(int) { pick(2.0); }\n", 3),
+            ("void pick(double) {}\nvoid pick(int) { pick(4); }\n", 1),
+            ("void pick(double) {}\nvoid pick(int, int) {}\n", 3),
+            ("void pick(double) {}\ntemplate<class T> void pick(T x) {}\n", 3),
+            ("void pick(double) {}\ntemplate<class T> void pick(T x) { pick(1.0); }\n", 3),
+        ] {
+            s.update(&[d.write("api.cpp", text)]);
+            assert_eq!(s.stats.resolved_files, resolved, "{text}");
+            let fresh = Session::open(&d.0, Options::default());
+            assert_eq!(layout(&s.graph), layout(&fresh.graph), "{text}");
+            assert_eq!(s.graph.signatures, fresh.graph.signatures);
+        }
     }
 
     #[test]

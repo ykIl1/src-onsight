@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 /// Bumped whenever what extraction records, or how it is laid out, changes:
 /// facts written by another version are not read.
-const FORMAT: u32 = 0x52000004;
+const FORMAT: u32 = 0x52000005;
 
 /// Size and modification time of a source file when its facts were made.
 pub type Stamp = (u64, u64);
@@ -188,6 +188,8 @@ impl Store {
             crate::graph::write_vec(&mut w, &graph.out)?;
             crate::graph::write_vec(&mut w, &graph.in_off)?;
             crate::graph::write_vec(&mut w, &graph.inc)?;
+            graph.out_columns.save(&mut w)?;
+            graph.in_columns.save(&mut w)?;
             w.flush()
         };
         if write().is_ok() {
@@ -230,10 +232,14 @@ impl Store {
         }
         let binds: Vec<[u32; 4]> = crate::graph::read_vec(&mut r).ok()?;
         let mut graph = crate::graph::Graph::read_tables(&mut r).ok()?;
-        graph.out_off = crate::graph::read_vec(&mut r).ok()?;
-        graph.out = crate::graph::read_vec(&mut r).ok()?;
-        graph.in_off = crate::graph::read_vec(&mut r).ok()?;
-        graph.inc = crate::graph::read_vec(&mut r).ok()?;
+        graph.base = std::sync::Arc::new(crate::graph::Csr {
+            out_off: crate::graph::read_vec(&mut r).ok()?,
+            out: crate::graph::read_vec(&mut r).ok()?,
+            in_off: crate::graph::read_vec(&mut r).ok()?,
+            inc: crate::graph::read_vec(&mut r).ok()?,
+            out_columns: crate::graph::Columns::read(&mut r).ok()?,
+            in_columns: crate::graph::Columns::read(&mut r).ok()?,
+        });
         graph.validate_edges().ok()?;
         if binds.iter().any(|b| b[0] as usize >= graph.files.len() || b[2] as usize >= graph.syms.len() || b[3] as usize >= graph.syms.len()) {
             return None;

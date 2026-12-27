@@ -69,6 +69,9 @@
 //! or `.config`, at the root or in a build folder of it), then the build
 //! descriptions `discover` finds.
 
+mod commands;
+pub use commands::Commands;
+pub(crate) use commands::{Command, IncludePaths, path_key};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::ops::Not;
@@ -511,11 +514,8 @@ fn compile_commands(text: &str) -> Vec<Build> {
     let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
     let mut common: Option<Build> = None;
     for entry in &entries {
-        let words: Vec<String> = match (entry.get("arguments").and_then(|a| a.as_array()), entry.get("command").and_then(|c| c.as_str())) {
-            (Some(args), _) => args.iter().filter_map(|a| a.as_str()).map(str::to_string).collect(),
-            (None, Some(line)) => words(line),
-            _ => continue,
-        };
+        let words = commands::argv(entry);
+        if words.is_empty() { continue; }
         let mut one = Build { compiler: words.first().and_then(|w| compiler_named(w.rsplit(['/', '\\']).next().unwrap_or(w))), ..Build::default() };
         let mut words = words.iter();
         while let Some(word) = words.next() {
@@ -524,6 +524,9 @@ fn compile_commands(text: &str) -> Vec<Build> {
                 // `-D NAME` as well as `-DNAME`.
                 let value = if rest.is_empty() { words.next().map_or("", String::as_str) } else { rest };
                 if !value.is_empty() {
+                    let key = value.split('=').next().unwrap_or(value);
+                    one.defines.retain(|d| d.split('=').next() != Some(key));
+                    one.undefines.retain(|u| u != key);
                     if define { &mut one.defines } else { &mut one.undefines }.push(value.to_string());
                 }
                 break;
@@ -798,6 +801,7 @@ fn cpp_properties(text: &str) -> Vec<Build> {
 /// What is known about macros when conditions are evaluated.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Conditions {
+    pub commands: std::sync::Arc<Commands>,
     defined: FxHashMap<Vec<u8>, Vec<u8>>,
     undefined: FxHashSet<Vec<u8>>,
     assume_undefined: Vec<Vec<u8>>,
@@ -1342,6 +1346,9 @@ impl Conditions {
         let text = String::from_utf8_lossy(&text);
         let Some(builds) = builds_of(path, &text) else { return self.read_file(&text) };
         let Some(b) = builds.iter().find(|b| wanted.is_none_or(|w| b.name == w)) else { return };
+        if path.ends_with("compile_commands.json") {
+            std::sync::Arc::make_mut(&mut self.commands).read(root, &text);
+        }
         for d in &b.defines {
             // `-DNAME` is `#define NAME 1`.
             let (name, value) = d.split_once('=').unwrap_or((d, "1"));
@@ -1410,7 +1417,7 @@ impl Conditions {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.defined.is_empty() && self.undefined.is_empty() && self.assume_undefined.is_empty() && !self.assume_all && !self.assume_built && !self.undecided_off && self.not_built.is_empty() && self.include_first.is_empty()
+        self.commands.is_empty() && self.defined.is_empty() && self.undefined.is_empty() && self.assume_undefined.is_empty() && !self.assume_all && !self.assume_built && !self.undecided_off && self.not_built.is_empty() && self.include_first.is_empty()
     }
 
     /// Do these conditions assume anything about names they do not list?
@@ -1421,6 +1428,12 @@ impl Conditions {
 
     pub fn set_in_source(&mut self, names: FxHashSet<Vec<u8>>) {
         self.in_source = std::sync::Arc::new(names);
+    }
+
+    pub(crate) fn refresh_in_source(&mut self, names: FxHashSet<Vec<u8>>) -> bool {
+        if *self.in_source == names { return false; }
+        self.set_in_source(names);
+        true
     }
 
     /// Are macros the sources define to one value to be taken as known?
@@ -1493,7 +1506,7 @@ impl Conditions {
         let b = self.not_built.iter().fold(0, |acc, k| acc ^ h(k.as_bytes(), 15));
         let f = self.include_first.iter().enumerate().fold(0, |acc, (i, k)| acc ^ h(k.as_bytes(), 16 + i as u64));
         let t = self.texts.iter().fold(0, |acc, (k, (head, body))| acc ^ h(body.as_bytes(), h(head.as_bytes(), h(k, 17))));
-        d ^ u ^ a ^ s ^ c ^ b ^ f ^ t
+        d ^ u ^ a ^ s ^ c ^ b ^ f ^ t ^ self.commands.fingerprint
     }
 
     pub fn defined(&self, name: &[u8]) -> Tri {

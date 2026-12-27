@@ -1,6 +1,6 @@
 //! Source Onsight assembly reader, adapted from prvlI's parseAssemblyFile (MIT).
 //! Emit native Norn facts so both directions of every edge share the graph.
-use crate::model::{flag, kind, refkind, Def, FileFacts, Ref};
+use crate::model::{flag, kind, refkind, Def, FileFacts, Ref, NONE};
 use std::collections::HashSet;
 
 pub fn supports(path: &str) -> bool {
@@ -93,6 +93,7 @@ pub fn extract(path: &str, src: &[u8]) -> FileFacts {
     facts.bytes = src.len() as u32;
     let file = facts.push_name(path);
     facts.defs.push(Def {
+        offset: NONE,
         name: file,
         line: 1,
         end_line: 0,
@@ -101,12 +102,13 @@ pub fn extract(path: &str, src: &[u8]) -> FileFacts {
     });
     let mut owner = 0;
     let mut in_entry = false;
-    let mut exports: Vec<(String, u32)> = Vec::new();
+    let mut exports: Vec<(String, u32, u32)> = Vec::new();
     let mut labels = HashSet::new();
     let mut block = false;
     let text = String::from_utf8_lossy(src);
     for (idx, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = idx as u32 + 1;
+        let origin = raw.as_ptr() as usize - text.as_ptr() as usize;
         let mut raw = raw;
         let mut cleaned = String::new();
         while !raw.is_empty() {
@@ -114,6 +116,7 @@ pub fn extract(path: &str, src: &[u8]) -> FileFacts {
                 let Some((_, rest)) = raw.split_once("*/") else {
                     break;
                 };
+                cleaned.extend(std::iter::repeat_n(' ', raw.len() - rest.len()));
                 raw = rest;
                 block = false;
             } else {
@@ -124,7 +127,7 @@ pub fn extract(path: &str, src: &[u8]) -> FileFacts {
                     .unwrap_or(raw.len());
                 if let Some((code, _)) = raw[..end].split_once("/*") {
                     cleaned.push_str(code);
-                    cleaned.push(' ');
+                    cleaned.push_str("  ");
                     raw = &raw[code.len() + 2..];
                     block = true;
                 } else {
@@ -133,6 +136,8 @@ pub fn extract(path: &str, src: &[u8]) -> FileFacts {
                 }
             }
         }
+        let column = |label: &str| (label.as_ptr() as usize - cleaned.as_ptr() as usize) as u32;
+        let offset = |label: &str| origin as u32 + column(label);
         let mut code = cleaned.trim();
         if code.starts_with(['#', '@']) {
             continue;
@@ -147,7 +152,7 @@ pub fn extract(path: &str, src: &[u8]) -> FileFacts {
             owner = facts.defs.len() as u32;
             in_entry = true;
             facts.defs.push(Def {
-                name, line, end_line: line, kind: kind::FUNCTION, flags,
+                offset: offset(label), name, line, end_line: line, kind: kind::FUNCTION, flags,
             });
             continue;
         }
@@ -163,7 +168,7 @@ pub fn extract(path: &str, src: &[u8]) -> FileFacts {
             if ident(label) {
                 // An internal jump label remains a definition, but calls below
                 // it still belong to the explicit function entry.
-                if !in_entry || exports.iter().any(|(name, _)| name == label) {
+                if !in_entry || exports.iter().any(|(name, ..)| name == label) {
                     if owner != 0 {
                         facts.defs[owner as usize].end_line = line - 1;
                     }
@@ -178,6 +183,7 @@ pub fn extract(path: &str, src: &[u8]) -> FileFacts {
                     0
                 };
                 facts.defs.push(Def {
+                    offset: offset(label),
                     name,
                     line,
                     end_line: line,
@@ -199,11 +205,12 @@ pub fn extract(path: &str, src: &[u8]) -> FileFacts {
             ".global" | ".globl" | ".export" | ".public" | "global" | "public" | "export"
         ) {
             for label in args.split(',').map(str::trim).filter(|l| ident(l)) {
-                exports.push((label.to_owned(), line));
+                exports.push((label.to_owned(), line, offset(label)));
             }
         } else if let Some((kind, target)) = target(&op, args) {
             let name = facts.push_name(target);
             facts.refs.push(Ref {
+                column: column(target),
                 name,
                 line,
                 scope: owner,
@@ -211,10 +218,11 @@ pub fn extract(path: &str, src: &[u8]) -> FileFacts {
             });
         }
     }
-    for (label, line) in exports {
+    for (label, line, offset) in exports {
         if labels.insert(label.clone()) {
             let name = facts.push_name(&label);
             facts.defs.push(Def {
+                offset,
                 name,
                 line,
                 end_line: line,

@@ -21,6 +21,148 @@ async function show(file,line,col) {
   editor.selection=new v.Selection(line-1,col-1,line-1,col-1);
   return editor;
 }
+async function testIndexUpdates(){
+  const root=v.workspace.workspaceFolders[0].uri.fsPath;
+  const fixture=path.dirname(process.env.SOURCE_ONSIGHT_LOG);
+  assert.match(path.basename(fixture),/^source-onsight-host-[a-f0-9]{32}$/);
+  assert.equal(path.resolve(root).toLowerCase(),path.resolve(fixture,'sample').toLowerCase());
+  const status=()=>cmd('__query','si/status',{});
+  const waitFor=async (predicate,label)=>{
+    for (let i=0;i<100;i++) {
+      if (await predicate()) return;
+      await wait(100);
+    }
+    assert.fail(label);
+  };
+  const has=async name=>(await cmd('__query','si/search',{query:name})).some(hit=>hit.name===name);
+  assert(await has('switch_disabled'));
+  assert(await has('board_before'));
+  assert((await status()).extraInputs.some(u=>u.endsWith('/board.def')));
+  // Each input independently has to cause reindexing, even without an
+  // ordinary C/C++ file change or an explicit manual sync.
+  fs.writeFileSync(path.join(root,'board.def'),'int board_after;\n');
+  await waitFor(()=>has('board_after'),'included nonstandard header stayed stale');
+  assert(!await has('board_before'));
+  assert((await status()).includeNames.includes('later.def'));
+  fs.writeFileSync(path.join(root,'later.def'),'int created_after_open;\n');
+  await waitFor(()=>has('created_after_open'),'generated header creation stayed stale');
+  fs.writeFileSync(path.join(root,'compile_flags.txt'),'-DSWITCH_BUILD=1\n');
+  await waitFor(()=>has('switch_enabled'),'compiler flags stayed stale');
+  assert(!await has('switch_disabled'));
+  log('Native manifest, nonstandard headers and compiler configuration watcher OK');
+
+  const editor=await show('probe.cpp',9,26);
+  await until(d=>!d.state.loading && d.debug?.name==='init' && d.debug.definition.startLine===6);
+  const uri=editor.document.uri.toString();
+  const change=async qualifier=>{
+    const before=editor.document.lineAt(8).text;
+    const colon=before.indexOf('::init');
+    const start=before.lastIndexOf(' ',colon)+1;
+    assert(['net','io'].includes(before.slice(start,colon)));
+    assert(await editor.edit(b=>b.replace(new v.Range(8,start,8,colon),qualifier)));
+    const col=editor.document.lineAt(8).text.indexOf('::init')+3;
+    editor.selection=new v.Selection(8,col,8,col);
+  };
+  const check=async (expected,locked)=>{
+    const line=expected==='io'?7:6;
+    await until(d=>!d.state.loading && d.state.context?.targetStartLine===line &&
+      d.debug?.definition.startLine===(locked??line) && d.debug.name==='init');
+    const defs=await cmd('__query','textDocument/definition',{textDocument:{uri},position:editor.selection.active});
+    assert.deepEqual(defs.map(d=>d.range.start.line),[line]);
+    const now=await status();
+    const doc=Object.entries(now.versions).find(([key])=>v.Uri.parse(key).toString()===uri);
+    assert.equal(doc?.[1],editor.document.version);
+    return now.generation;
+  };
+  let generation=(await status()).generation;
+  for (const name of ['io','net','io']) {
+    await change(name);
+    const next=await check(name);
+    assert(next>generation);
+    generation=next;
+  }
+  await cmd('toggleRelationLock');
+  await change('net');
+  await check('net',7);
+  await cmd('toggleRelationLock');
+  await change('io');
+  await change('net');
+  await change('io');
+  await check('io');
+  await v.commands.executeCommand('workbench.action.files.revert');
+  assert(!editor.document.isDirty && editor.document.lineAt(8).text.includes('net::init()'));
+  if (editor.document.getText(editor.document.getWordRangeAtPosition(editor.selection.active))!=='init') {
+    // Revert may put the caret at EOF if it replaced the whole document.
+    editor.selection=new v.Selection(8,25,8,25);
+  }
+  await check('net');
+  log('Dirty document versions, automatic cursor rebinding, pinned relation and rapid edits OK');
+
+  const provider=await show('provider.c',1,6);
+  const caller={textDocument:{uri:v.Uri.joinPath(v.workspace.workspaceFolders[0].uri,'client.c').toString()},
+    position:{line:0,character:32}};
+  // Ask in another file immediately. The changed target has no time to pass
+  // the normal edit debounce, and no caller selection event can help here.
+  assert(await provider.edit(b=>b.insert(new v.Position(0,0),'\n'.repeat(9))));
+  const defs=await cmd('__query','textDocument/definition',caller);
+  assert.deepEqual(defs.map(row=>row.range.start),[{line:9,character:4}]);
+  await v.commands.executeCommand('workbench.action.files.revert');
+  const client=await show('client.c',1,6);
+  const rename={textDocument:{uri:provider.document.uri.toString()},position:{line:0,character:5},newName:'moved'};
+  assert(await cmd('__query','textDocument/rename',rename));
+  assert(await client.edit(b=>b.insert(new v.Position(1,0),'int another(void) { return other_target(); }\n')));
+  assert.equal(await cmd('__query','textDocument/rename',rename),null);
+  await v.commands.executeCommand('workbench.action.files.revert');
+  log('Cross-file navigation flushes changes and rename rejects stale edits OK');
+
+  await show('batch.c',4,8);
+  await until(d=>!d.state.loading && d.debug?.name==='tree_root');
+  await cmd('relationCallees');
+  await cmd('increaseDepth');
+  const out=await until(d=>!d.state.loading && d.debug?.mode==='callees' && d.debug.depth===2);
+  assert.deepEqual(out.state.relation.right.map(n=>[n.name,n.children[0].name]).sort(),[['branch_a','leaf'],['branch_b','leaf']]);
+  await show('batch.c',1,7);
+  await cmd('refresh');
+  const incoming=await until(d=>!d.state.loading && d.debug?.name==='leaf' && d.debug.mode==='references');
+  assert.deepEqual(incoming.state.relation.right.map(n=>[n.name,n.children[0].name]).sort(),[['branch_a','tree_root'],['branch_b','tree_root']]);
+  await cmd('decreaseDepth');
+  log('Multi-level relation batches for callees and references OK');
+}
+async function testClangd(){
+  const config=v.workspace.getConfiguration('source-onsight.clangd');
+  const status=async()=>(await cmd('__query','si/status',{})).clangd;
+  assert.equal((await status()).enabled,false);
+  assert.equal((await status()).checked,0);
+  if (!process.env.SOURCE_ONSIGHT_TEST_CLANGD) return;
+  const editor=await show('batch.c',2,30);
+  const target={textDocument:{uri:editor.document.uri.toString()},position:{line:1,character:29}};
+  const ask=async(method,opts={})=>cmd('__query',method,{...target,...opts});
+  try {
+    await config.update('enabled',true,v.ConfigurationTarget.Workspace);
+    const before=await status();
+    assert(before.enabled && !before.failed);
+    const resolved=await ask('source-onsight/resolve');
+    assert.equal(resolved[0]?.clangd,'confirmed',JSON.stringify({resolved,clangd:await status()}));
+    assert.equal(resolved[0].name,'leaf');
+    assert.deepEqual((await ask('textDocument/definition')).map(row=>row.range.start.line),[0]);
+    const refs=await ask('textDocument/references',{context:{includeDeclaration:false}});
+    assert.deepEqual(refs.map(row=>row.range.start.line).sort(),[1,2]);
+    assert(await ask('textDocument/prepareRename'));
+    const edit=await ask('textDocument/rename',{newName:'renamed_leaf'});
+    assert.equal(Object.values(edit?.changes??{}).flat().length,3,JSON.stringify({edit,clangd:await status()}));
+    assert(await editor.edit(b=>b.insert(new v.Position(0,0),'// 😀\n')));
+    target.position.line++;
+    const moved=await ask('source-onsight/resolve');
+    assert.equal(moved[0]?.clangd,'confirmed');
+    assert.equal(moved[0]?.range.start.line,1);
+    const after=await status();
+    assert(after.checked>=before.checked+6 && !after.failed,JSON.stringify(after));
+    log('clangd definitions, references, rename verification and unsaved document OK '+JSON.stringify(after));
+  } finally {
+    await config.update('enabled',undefined,v.ConfigurationTarget.Workspace);
+    if (editor.document.isDirty) { await v.commands.executeCommand('workbench.action.files.revert'); }
+  }
+}
 async function suite(){
   const ext=v.extensions.getExtension('source-onsight-local.source-onsight');
   assert(ext);
@@ -195,6 +337,8 @@ async function suite(){
   await cmd('rebuildIndex');
   assert(!await dirty());
   log('Unsaved edit, discard and manual rebuild OK');
+  await testIndexUpdates();
+  await testClangd();
   // Only write the disposable --user-data-dir created by host.ps1.
   const fixture=path.dirname(process.env.SOURCE_ONSIGHT_LOG);
   assert.match(path.basename(fixture),/^source-onsight-host-[a-f0-9]{32}$/);
