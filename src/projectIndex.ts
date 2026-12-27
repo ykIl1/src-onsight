@@ -9,7 +9,7 @@ import { ClangdMode, type ConfirmEnable } from './clangdMode';
 import { SemanticQueue, type SemanticQuery, type Scope } from './semantic';
 import { showProjectSearch } from './symbolViews';
 import type { CallHierarchyItem } from 'vscode-languageclient/node';
-import type { IndexStatus } from './indexCoverage';
+import { IndexFeedback, type IndexActivity, type IndexStatus } from './indexCoverage';
 
 function readExclusions(folder: vscode.WorkspaceFolder) {
   const config = vscode.workspace.getConfiguration('source-onsight.index', folder.uri);
@@ -89,6 +89,7 @@ const status = (phase: IndexStatus['phase'], current = 0, total = 0): IndexStatu
 
 class Engine {
   private readonly client: LanguageClient;
+  private readonly feedback: IndexFeedback;
   private readonly clangd: ClangdVerifier;
   readonly semantic: SemanticQueue;
   private readonly watcher: vscode.FileSystemWatcher;
@@ -106,6 +107,7 @@ class Engine {
   private needsSync=false;
   private flushing?:Promise<void>;
   private syncingFiles?:Promise<void>;
+  private rebuilding?:Promise<void>;
   generation=0;
   private includeNames=new Set<string>();
   private versions=new Map<string,number>();
@@ -116,7 +118,8 @@ class Engine {
   private readonly indexed = new Promise<void>(resolve => { this.ready = resolve; });
 
   constructor(readonly folder: vscode.WorkspaceFolder, bin: string, private log: vscode.OutputChannel,
-              private progress: (s: IndexStatus) => void, private changed: (delta:IndexDelta) => void, mode:ClangdMode) {
+              progress: (s: IndexStatus) => void, private changed: (delta:IndexDelta) => void, mode:ClangdMode) {
+    this.feedback = new IndexFeedback(progress);
     this.exclusions = readExclusions(folder);
     this.watchDatabase();
     const enabled=()=>mode.isEnabled(folder);
@@ -164,20 +167,22 @@ class Engine {
         initializationOptions: () => ({followBuildConfig:true,fastPreview:true,...this.indexOptions()}) });
     this.handles.push(
       this.client.onNotification('si/progress', ({phase,done,total}) => {
-        if (!this.preview && phase !== 'done') { this.progress(status('building',done,total)); }
+        if (!this.preview && phase !== 'done') { this.feedback.reset(status('building',done,total)); }
       }),
+      this.client.onNotification('source-onsight/indexActivity', (activity:IndexActivity) => this.feedback.activity(activity)),
       this.client.onNotification('source-onsight/preview', (stats: Stats) => {
         this.preview=true;
         this.progressLabel?.dispose();
         this.progressLabel=vscode.window.setStatusBarMessage('$(sync~spin) Source Onsight 快速预览 · 正在核对宏展开');
         log.appendLine(folder.name+' · 快速预览 '+JSON.stringify(stats));
         this.ready();
-        this.progress(status('preview',stats.files,stats.files));
+        this.feedback.reset(status('preview',stats.files,stats.files));
         this.publish(stats);
       }),
       this.client.onNotification('source-onsight/changed', (stats: Stats) => {
+        if (this.stale(stats)) { return; }
         if (logging()) { log.appendLine('[perf] index '+stats.ms?.toFixed(1)+'ms parsed='+stats.parsed+' changed='+stats.changed); }
-        this.report(stats);
+        this.feedback.changed(this.coverage(stats));
         this.publish(stats);
       }),
       this.client.onNotification('si/ready', (stats: Stats) => {
@@ -189,13 +194,23 @@ class Engine {
         }
         log.appendLine(folder.name + ' · Norn 已就绪 ' + JSON.stringify(stats));
         this.ready();
-        if (stats.error) { this.progress({...status('error'),error:stats.error}); return; }
-        this.report(stats);
+        this.feedback.reset(this.coverage(stats));
+        if (stats.error) { return; }
         this.publish(stats);
       }),
       this.client.onDidChangeState(e => {
-        if (e.newState === State.Starting) { this.generation=0; this.versions.clear(); }
-        if (e.newState === State.Stopped) { this.ready(); }
+        if (e.newState === State.Starting) {
+          this.generation=0;
+          this.versions.clear();
+          this.feedback.reset(status('scanning'));
+        }
+        if (e.newState === State.Stopped) {
+          this.preview=false;
+          this.progressLabel?.dispose();
+          this.progressLabel=undefined;
+          this.feedback.reset({...status('error'),error:'Norn 语言服务已停止'});
+          this.ready();
+        }
       }),
       vscode.workspace.onDidChangeConfiguration(e=>{
         if (e.affectsConfiguration('source-onsight',folder.uri) || e.affectsConfiguration('clangd',folder.uri)) {
@@ -219,10 +234,10 @@ class Engine {
         if (this.belongs(doc.uri)) { this.semantic.reset(); }
       }),
       ...[this.watcher.onDidChange,this.watcher.onDidCreate,this.watcher.onDidDelete].map(event=>event(uri=>this.queue(uri))));
-    this.progress(status('scanning'));
+    this.feedback.reset(status('scanning'));
     this.started = this.client.start();
     void this.started.catch(e => {
-      this.progress({...status('error'),error:String(e)});
+      this.feedback.reset({...status('error'),error:String(e)});
       log.appendLine('Norn 启动失败 ' + String(e));
       this.ready();
     });
@@ -287,8 +302,11 @@ class Engine {
     } finally { this.flushing=undefined; }
   }
   indexedVersion(uri:string) { return this.versions.get(uri); }
+  private stale(stats:Stats) {
+    return this.closed || (stats.generation!==undefined && stats.generation<this.generation);
+  }
   private publish(stats:Stats) {
-    if (this.closed || (stats.generation!==undefined && stats.generation<this.generation)) { return; }
+    if (this.stale(stats)) { return; }
     this.semantic.reset();
     if (stats.generation!==undefined) { this.generation=stats.generation; }
     if (stats.versions) {
@@ -341,16 +359,15 @@ class Engine {
       throw error;
     } finally { this.syncingFiles=undefined; }
   }
-  private report(stats: Stats) {
-    if (stats.error) { throw new Error(stats.error); }
+  private coverage(stats: Stats): IndexStatus {
+    if (stats.error) { return {...status('error'),error:stats.error}; }
     if (stats.limited) {
       const error='宏展开达到安全上限 '+stats.limited+' 次，部分关系可能不完整，未缓存关系图。';
-      this.progress({...status('partial',stats.files,stats.files),error});
       this.log.appendLine(error);
-      return;
+      return {...status('partial',stats.files,stats.files),error};
     }
     const skipped=stats.skipped??0;
-    this.progress({...status(skipped?'partial':stats.files?'ready':'empty',stats.files,stats.files+skipped),skipped,pending:0});
+    return {...status(skipped?'partial':stats.files?'ready':'empty',stats.files,stats.files+skipped),skipped,pending:0};
   }
   async wait() {
     await this.started;
@@ -372,13 +389,22 @@ class Engine {
       }
     }
   }
-  async sync(scope?: Scope, force=false) {
+  sync(scope?:Scope, force=false) {
+    if (!force) { return this.runSync(scope,false); }
+    // Repeated rebuild commands should share the first build's progress.
+    return this.rebuilding ??= this.runSync(undefined,true).finally(()=>{this.rebuilding=undefined;});
+  }
+  private async runSync(scope:Scope|undefined, force:boolean) {
     this.clangd.reset();
     this.semantic.reset();
-    this.progress(status('updating'));
+    if (force && !this.preview) { this.feedback.reset(status('building')); }
     try {
       const stats=await this.ask<Stats>(scope ? 'si/setScope' : force ? 'source-onsight/rebuild' : 'si/sync', scope ?? this.indexOptions());
-      this.report(stats);
+      if (stats.error) { throw new Error(stats.error); }
+      if (!this.stale(stats)) {
+        if (force) { this.feedback.reset(this.coverage(stats)); }
+        else { this.feedback.changed(this.coverage(stats)); }
+      }
       // A dirty document can re-enter the scope without another edit. Forced
       // rebuilds already restore unsaved buffers in the si/ready handler.
       if (!force) {
@@ -388,12 +414,15 @@ class Engine {
       }
       this.publish(stats);
     } catch (e) {
-      this.progress(this.preview?status('preview'):{...status('error'),error:String(e)});
+      const failure={...status('error'),error:String(e)};
+      if (force && !this.preview) { this.feedback.reset(failure); }
+      else { this.feedback.changed(failure); }
       throw e;
     }
   }
   async stop() {
     this.closed = true;
+    this.feedback.dispose();
     this.semantic.reset();
     this.clangd.reset();
     this.progressLabel?.dispose();
@@ -453,6 +482,11 @@ export class ProjectIndex {
         this.engines.delete(key);
         this.byFolder.delete(key);
         if (this.activeFolder===key) { this.activeFolder=undefined; }
+      }
+      if (!this.activeFolder) {
+        this.activeFolder=vscode.workspace.workspaceFolders?.find(f=>f.uri.scheme==='file')?.uri.toString();
+        this.indexStatus=this.byFolder.get(this.activeFolder ?? '') ?? status('idle');
+        this.progress.fire(this.indexStatus);
       }
       void this.ensureIndexed().catch(err => log.appendLine(String(err)));
     });

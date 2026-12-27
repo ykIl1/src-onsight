@@ -14,6 +14,72 @@ const parse=s=>({scheme:'file',fsPath:s.slice(7),toString:()=>s});
 const api={Uri:{parse}};
 const lib={'vscode-languageclient/node':{ResponseError:class extends Error {}}};
 const {mergeLocations,agreeEdits}=load('clangd',api,{...lib,'./core':load('core')});
+const {IndexFeedback}=load('indexCoverage');
+const covered={phase:'partial',current:8,total:10,percent:80,skipped:2,pending:0,failed:0};
+const ready={...covered,phase:'ready',current:10,percent:100,skipped:0};
+
+test('short updates do not repaint and consecutive slow batches keep the previous coverage', t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const seen=[];
+  const feedback=new IndexFeedback(s=>seen.push(s));
+  feedback.reset(covered);
+  for(let i=0;i<100;i++) feedback.changed({...covered});
+  feedback.activity({active:false});
+  assert.deepEqual(seen,[covered]);
+  feedback.activity({active:true,files:null});
+  feedback.activity({active:true,files:3});
+  feedback.activity({active:true,files:3});
+  assert.deepEqual(seen,[covered,{...covered,phase:'updating',updateFiles:undefined},
+    {...covered,phase:'updating',updateFiles:3}]);
+  feedback.activity({active:false});
+  feedback.changed(ready);
+  t.mock.timers.tick(155);
+  feedback.activity({active:true,files:1});
+  t.mock.timers.tick(500);
+  assert.deepEqual(seen.at(-1),{...covered,phase:'updating',updateFiles:1});
+  assert.equal(seen.length,4);
+  feedback.activity({active:false});
+  t.mock.timers.tick(180);
+  assert.deepEqual(seen.at(-1),ready);
+  assert.equal(seen.length,5);
+});
+
+test('builds and restarts supersede old batches and disposal cancels pending feedback per root', t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const seen=[], other=[];
+  const a=new IndexFeedback(s=>seen.push(s)), b=new IndexFeedback(s=>other.push(s));
+  for (const f of [a,b]) {
+    f.reset(ready);
+    f.activity({active:true,files:2});
+    f.activity({active:false});
+    f.changed(covered);
+  }
+  const build={...ready,phase:'building',current:2,percent:20,pending:8};
+  a.reset(build);
+  a.changed(ready);
+  a.activity({active:true,files:1});
+  t.mock.timers.tick(200);
+  assert.deepEqual(seen.at(-1),build);
+  assert.deepEqual(other.at(-1),covered);
+  for (const phase of ['preview','scanning']) {
+    a.reset({...build,phase});
+    a.activity({active:true,files:4});
+    assert.equal(seen.at(-1).phase,phase);
+  }
+  a.reset(ready);
+  a.activity({active:true,files:1});
+  a.reset({...ready,phase:'error',error:'stopped'});
+  a.activity({active:false});
+  t.mock.timers.tick(1000);
+  assert.equal(seen.at(-1).phase,'error');
+  b.activity({active:true,files:1});
+  b.activity({active:false});
+  b.dispose();
+  const count=other.length;
+  b.reset(ready);
+  t.mock.timers.tick(1000);
+  assert.equal(other.length,count);
+});
 const location=(n,id,decl=false)=>({
   uri,range:{start:{line:1,character:n},end:{line:1,character:n+3}},
   data:{symbolId:id},declaration:decl,

@@ -195,12 +195,14 @@
   };
   function renderIndex(status) {
     if (!status) { return; }
-    const { phase, percent, total, current, pending, skipped, failed, error } = status;
+    const { phase, percent, total, current, pending, skipped, failed, error, updateFiles } = status;
     const busy = ['scanning', 'building', 'updating'].includes(phase);
     const label = phase === 'scanning' ? '…' : phase === 'disabled' ? '关'
       : phase === 'error' ? '!' : `${percent}%`;
     const tooltip = [
-      `Norn 符号索引 · ${indexLabels[phase]}${total ? `（${current}/${total}，${percent}%）` : ''}`,
+      `Norn 符号索引 · ${indexLabels[phase]}`,
+      phase === 'updating' && (updateFiles == null ? '正在检查工程文件变化' : `本批涉及 ${updateFiles} 个文件`),
+      total && `${phase === 'updating' ? '上次索引覆盖' : phase === 'building' ? '重建进度' : '索引覆盖'} ${current}/${total}（${percent}%）`,
       total && `待更新 ${pending} · 超限跳过 ${skipped} · 失败 ${failed}`,
       error,
       '索引包括当前工程的 C/C++、头文件与汇编文件。可在 Source Onsight 设置中编辑排除目录和文件后缀。',

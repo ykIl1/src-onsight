@@ -5,6 +5,7 @@ use super::*;
 use std::sync::mpsc::Sender;
 
 pub(super) struct Schedule {
+    pub(super) progress: progress::Reporter,
     writer: Sender<(Session, Vec<PathBuf>)>,
     generation: u64,
     pub(super) docs: HashMap<PathBuf, i64>,
@@ -30,7 +31,7 @@ impl Schedule {
             }));
             if let Err(panic) = run { let _ = events.send(Event::WriterFailed(panic)); }
         });
-        Self { writer, generation: 0, docs: HashMap::new(), dirty: Default::default(),
+        Self { writer, progress: progress::Reporter::new(), generation: 0, docs: HashMap::new(), dirty: Default::default(),
             pending: Default::default(), indexed: HashMap::new(), paths: None, extra: Vec::new(), include_names: Vec::new() }
     }
 
@@ -86,6 +87,7 @@ impl Server {
 
     pub(super) fn begin_update(&mut self, paths: Vec<PathBuf>) {
         debug_assert!(!self.loading && !self.schedule.busy());
+        self.schedule.progress.update(Some(paths.len()));
         let snapshot = self.session.snapshot();
         let writer = std::mem::replace(&mut self.session, snapshot);
         self.schedule.paths = Some(paths.clone());

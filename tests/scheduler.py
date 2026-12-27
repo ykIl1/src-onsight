@@ -34,8 +34,9 @@ def scheduling(binary):
             proc.stdin.write(b''.join(frames))
             proc.stdin.flush()
 
-        def receive(ids):
+        def receive(ids, *, build=False):
             replies, changed = {}, []
+            activity, progress = None, []
             while len(replies) < len(ids):
                 headers = {}
                 while True:
@@ -47,11 +48,31 @@ def scheduling(binary):
                     k, v = line.decode().split(':', 1)
                     headers[k.lower()] = v.strip()
                 msg = json.loads(proc.stdout.read(int(headers['content-length'])))
+                # Short batches can finish without any activity messages.
+                # Visible ones must be balanced before the update is published.
+                if msg.get('method') == 'source-onsight/indexActivity':
+                    event = msg['params']
+                    if event['active']:
+                        assert activity is None or (activity['files'] is None and event['files'] is not None), event
+                        activity = event
+                    else:
+                        assert activity is not None, event
+                        activity = None
+                if msg.get('method') == 'si/progress':
+                    assert build and activity is None, msg
+                    progress.append(msg['params'])
                 if 'id' in msg:
                     assert msg['id'] in ids, msg
                     replies[msg['id']] = msg
                 if msg.get('method') == 'source-onsight/changed':
+                    assert activity is None, activity
                     changed.append((list(replies), msg['params']))
+            assert activity is None, activity
+            if build:
+                # Restoring the single editor buffer must not restart the
+                # progress bar with a one-file denominator.
+                assert progress and progress[-1]['phase']=='done', progress
+                assert all(event['total']==3 for event in progress), progress
             return replies, changed
 
         def edit(version, text):
@@ -63,7 +84,7 @@ def scheduling(binary):
 
         try:
             send(frame('initialize',dict(rootUri=root.as_uri(),capabilities={}),1),frame('initialized',{}),frame('si/sync',{},2))
-            initial=receive([1,2])[0][2]['result']
+            initial=receive([1,2],build=True)[0][2]['result']
             send(frame('textDocument/didOpen',dict(textDocument=dict(**doc,version=1,text=before))),
                  edit(2,before.replace('return a()', 'return b()')),
                  frame('source-onsight/buffers',dict(changes=[dict(**doc,dirty=True,version=2)])),
@@ -90,7 +111,7 @@ def scheduling(binary):
             replies, _=receive([10])
             assert replies[10]['result'][0]['range']['start']=={'line':11, 'character':4},replies[10]
             send(frame('source-onsight/rebuild',{},11))
-            ready = receive([11])[0][11]['result']
+            ready = receive([11],build=True)[0][11]['result']
             assert version(ready)==4
             send(frame('textDocument/definition',cross,12))
             assert receive([12])[0][12]['result'][0]['range']['start']['line']==11
@@ -119,7 +140,7 @@ def scheduling(binary):
                  frame('textDocument/didOpen',dict(textDocument=dict(**doc,version=1,text=restored))),
                  frame('textDocument/documentSymbol',dict(textDocument=doc),17),
                  frame('source-onsight/rebuild',{},18))
-            replies,_=receive([17,18])
+            replies,_=receive([17,18],build=True)
             assert replies[17]['result'][0]['name']=='restored',replies[17]
             assert version(replies[18]['result'])==1
             # Decoration providers also combine graph positions with text.
@@ -148,7 +169,7 @@ def scheduling(binary):
                  frame('source-onsight/rebuild',{},23),
                  frame('textDocument/didOpen',dict(textDocument=dict(**doc,version=1,text=restored))),
                  frame('textDocument/documentSymbol',dict(textDocument=doc),24))
-            replies,_=receive([23,24])
+            replies,_=receive([23,24],build=True)
             assert replies[24]['result'][0]['name']=='restored',replies[24]['result'][:2]
             send(frame('textDocument/didClose',dict(textDocument=doc)),frame('shutdown',{},9))
             receive([9])

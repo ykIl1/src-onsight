@@ -181,6 +181,40 @@ function page(mode) {
     render:context=>window.message({data:{type:'state',state:{context},display:'context'}})};
 }
 
+test('database activity preserves coverage in every panel and yields to real rebuild progress',()=>{
+  for(const mode of [undefined,'both','context','relation']) {
+    const p=page(mode), button=p.node('index-button'), label=p.node('index-percent');
+    const fill=p.node('index-fill');
+    fill.appendChild(new Element());
+    fill.appendChild(new Element());
+    const status={current:9,total:10,percent:90,skipped:1,failed:0,pending:0};
+    const show=(phase,extra={})=>p.receive({type:'indexStatus',status:{...status,phase,...extra}});
+    show('partial');
+    assert.equal(button.disabled,false);
+    show('updating');
+    assert.equal(button['aria-busy'],'true');
+    assert.equal(button.disabled,true);
+    assert.match(button.title,/正在增量更新.*\n正在检查工程文件变化/);
+    show('updating',{updateFiles:3});
+    assert.match(button.title,/本批涉及 3 个文件\n上次索引覆盖 9\/10（90%）/);
+    assert.equal(button['aria-label'],button.title);
+    assert.doesNotMatch(button.title,/点击重建/);
+    assert.equal(label.textContent,'90%');
+    assert.deepEqual(fill.children.map(s=>s.offset),['90%','90%']);
+    show('building',{current:3,percent:30,pending:7,skipped:0});
+    assert.equal(button['aria-busy'],'true');
+    assert.match(button.title,/重建进度 3\/10/);
+    assert.doesNotMatch(button.title,/增量|本批/);
+    assert.equal(label.textContent,'30%');
+    assert.deepEqual(fill.children.map(s=>s.offset),['30%','30%']);
+    show('ready',{current:10,percent:100,skipped:0});
+    assert.equal(button['aria-busy'],'false');
+    assert.equal(button.disabled,false);
+    assert.equal(label.textContent,'100%');
+    assert.match(button.title,/点击重建/);
+  }
+});
+
 test('bookmark shortcuts only override editor defaults in supported source files',()=>{
   const binding = id => contributes.keybindings.find(k=>k.command==='source-onsight.'+id);
   assert.equal(binding('addBookmark').key,'ctrl+m');

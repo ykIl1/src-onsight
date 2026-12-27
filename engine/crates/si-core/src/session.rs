@@ -421,6 +421,9 @@ impl Session {
             self.all_stale = true;
         }
         let (paths, listed) = self.out_of_date();
+        // A configuration-only sync can invalidate every source while the
+        // list of filesystem changes is empty. Count it after scope changes.
+        if !self.all_stale { crate::progress::set_update_files(Some(paths.len())); }
         let mut up = self.update_listed(&paths, Some(&listed));
         up.extract_ms = ms(t) - up.link_ms;
         up
@@ -1186,6 +1189,9 @@ impl Session {
             self.all_stale |= self.conditions.refresh_in_source(names);
         }
         let all_stale = std::mem::take(&mut self.all_stale);
+        if all_stale && listed.is_some() {
+            crate::progress::set_update_files(Some(self.files.len() + up.removed));
+        }
         let uses_source = self.conditions.uses_source();
         // Every file's definitions, when they are wanted: to settle again
         // from them, and for the macro sets.

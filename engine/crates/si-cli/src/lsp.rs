@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 mod more;
 mod scheduler;
 mod compilation;
+mod progress;
 
 /// Results sent for one request at most.
 const LIMIT: usize = 2000;
@@ -2112,6 +2113,7 @@ impl Server {
             result["names"] = json!(names);
         }
         let result = self.publish(result, inputs);
+        self.schedule.progress.finish();
         write_message(&mut std::io::stdout(), &json!({"jsonrpc":"2.0","method":"source-onsight/changed","params":result}));
     }
 
@@ -2518,27 +2520,6 @@ pub fn run(
             before(info);
         }));
     }
-    // Indexing takes its time; a thread says how far it has got
-    // (`si/progress`), and that it is over.
-    std::thread::spawn(|| {
-        use si_core::progress::{now, Phase};
-        let mut last = (Phase::Idle, 0, 0);
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            let at = now();
-            if at == last || (at.0 == Phase::Idle && last.0 == Phase::Idle) {
-                continue;
-            }
-            last = at;
-            let phase = match at.0 {
-                Phase::Idle => "done",
-                Phase::Parsing => "parsing",
-                Phase::Linking => "linking",
-            };
-            let params = json!({ "phase": phase, "done": at.1, "total": at.2 });
-            write_message(&mut std::io::stdout(), &json!({ "jsonrpc": "2.0", "method": "si/progress", "params": params }));
-        }
-    });
     let (events, inbox) = std::sync::mpsc::channel::<Event>();
     {
         let events = events.clone();
@@ -2588,9 +2569,11 @@ pub fn run(
                 let (events, at) = (events.clone(), dir.clone());
                 std::thread::spawn(move || hold(&at, events));
             }
+            let schedule = scheduler::Schedule::new(events.clone());
+            schedule.progress.build();
             start_index(dir.clone(), have, params["initializationOptions"]["fastPreview"] == true, None);
             let contexts = compilation::Contexts::new(&dir, &params["initializationOptions"]);
-            *server = Some(Server { session, opened: (0, 0), root: dir, open: HashMap::new(), lines: HashMap::new(), listing: [None, None], hidden: None, contexts, alongside: params["initializationOptions"]["alongside"].as_bool().unwrap_or(false), loading: true, waiting: Vec::new(), schedule: scheduler::Schedule::new(events.clone()) });
+            *server = Some(Server { session, opened: (0, 0), root: dir, open: HashMap::new(), lines: HashMap::new(), listing: [None, None], hidden: None, contexts, alongside: params["initializationOptions"]["alongside"].as_bool().unwrap_or(false), loading: true, waiting: Vec::new(), schedule });
             let mut capabilities = json!({
                 "textDocumentSync": { "openClose": true, "change": 1, "save": true },
                 "definitionProvider": true, "declarationProvider": true, "typeDefinitionProvider": true, "implementationProvider": true, "referencesProvider": true,
@@ -2635,14 +2618,19 @@ pub fn run(
                     write_message(out, &json!({ "jsonrpc":"2.0", "id":id, "error":{"code":-32002,"message":"Index already running"} }));
                 } else {
                     s.loading = true;
+                    s.schedule.progress.build();
                     start_index(s.root.clone(), None, false, Some(id));
                 }
             }
             (Some(s), Some(id)) => {
+                let incremental = !s.loading && (matches!(method.as_str(), "si/sync" | "si/setScope" | "si/setConditions")
+                    || method == "si/mcp" && params["params"]["name"] == "switch_configuration");
+                if incremental { s.schedule.progress.update(None); }
                 let reply = match s.request(&method, params) {
                     Some(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                     None => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("{method} is not supported") } }),
                 };
+                if incremental { s.schedule.progress.finish(); }
                 write_message(out, &reply);
             }
             (Some(s), None) => s.notification(&method, params),
@@ -2676,10 +2664,13 @@ pub fn run(
         };
         // An agent's message, answered from this index.
         let answer = |s: &mut Server, msg: &Value| {
+            let switching = !s.loading && msg["params"]["name"] == "switch_configuration";
+            if switching { s.schedule.progress.update(None); }
             let answer = crate::mcp::message(msg, Some(&s.root), |tool, args| crate::mcp::Tools::new(&s.root, &mut s.session).call(tool, args)).unwrap_or(Value::Null);
             if msg["params"]["name"] == "switch_configuration" {
                 s.config_changed();
             }
+            if switching { s.schedule.progress.finish(); }
             answer
         };
         match event {
@@ -2742,6 +2733,10 @@ pub fn run(
                 // clients that do not resubmit them on si/ready.
                 s.schedule.pending.extend(s.schedule.dirty.iter().cloned());
                 let paths = s.flush_pending();
+                // Stop sampling the full build before restoring overlays.
+                // A one-file draft must not replace the project's denominator.
+                // si/ready below still waits for all drafts to be restored.
+                s.schedule.progress.finish();
                 if !paths.is_empty() { s.session.update(&paths); }
                 let ready = json!({ "skipped":si_core::skipped_files(), "files": s.session.files(), "symbols": s.g().syms.len(), "edges": s.g().edge_count(), "loaded": up.loaded, "parsed": up.extracted,
                     "limited":s.session.stats.limited_expansions, "ms":up.extract_ms + up.link_ms });

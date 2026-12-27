@@ -7,6 +7,18 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 static PHASE: AtomicU8 = AtomicU8::new(0);
 static DONE: AtomicUsize = AtomicUsize::new(0);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
+// Input paths for an incremental batch, independent of parser work (a
+// header can invalidate many translation units). A disk scan starts unknown.
+static INPUTS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+pub fn set_update_files(files: Option<usize>) {
+    INPUTS.store(files.unwrap_or(usize::MAX), Relaxed);
+}
+
+pub fn update_files() -> Option<usize> {
+    let n = INPUTS.load(Relaxed);
+    (n != usize::MAX).then_some(n)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {

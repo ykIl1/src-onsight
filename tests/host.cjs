@@ -127,6 +127,34 @@ async function testIndexUpdates(){
   assert.deepEqual(incoming.state.relation.right.map(n=>[n.name,n.children[0].name]).sort(),[['branch_a','tree_root'],['branch_b','tree_root']]);
   await cmd('decreaseDepth');
   log('Multi-level relation batches for callees and references OK');
+
+  // A watcher update goes through the real language client, not a command.
+  // Fast machines may finish before either the animation or our first poll.
+  const base=(await until(d=>d.state.indexStatus?.phase==='ready')).state.indexStatus;
+  const batch=path.join(root,'activity.c');
+  const large=Array.from({length:40000},(_,i)=>`int activity_${i}(int x){return x+${i};}\n`).join('');
+  fs.writeFileSync(batch,large,{flag:'wx'});
+  let seen=false;
+  try {
+    await until(({state:{indexStatus:s}})=>{
+      assert(['ready','updating'].includes(s.phase),JSON.stringify(s));
+      if (s.phase==='updating') {
+        seen=true;
+        assert.equal(s.updateFiles,1);
+        assert.equal(s.current,base.current);
+        assert.equal(s.percent,base.percent);
+      }
+      return s.phase==='ready' && s.current===base.current+1;
+    });
+    const before=(await status()).generation;
+    await Promise.all([cmd('rebuildIndex'),cmd('rebuildIndex')]);
+    assert.equal((await status()).generation,before+1,'overlapping rebuild commands must share one build');
+    await until(d=>d.state.indexStatus.phase==='ready' && d.state.indexStatus.current===base.current+1);
+  } finally {
+    fs.unlinkSync(batch);
+  }
+  await until(d=>d.state.indexStatus.phase==='ready' && d.state.indexStatus.current===base.current);
+  log('Watcher activity, coverage and single-flight rebuild OK (animation observed: '+seen+')');
 }
 async function testClangd(){
   const config=v.workspace.getConfiguration('source-onsight.clangd');
