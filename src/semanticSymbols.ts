@@ -33,16 +33,68 @@ function validRange(range?:Location['range']):range is Location['range'] {
 export function mergeSymbols(native:Entry[], peer:Entry[], limit:number):Entry[] {
   if (!peer.length || native.length>=limit) { return native; }
   const files=new Map<string,string>();
-  function identity(e:Entry) {
+  function lineKey(e:Entry) {
     if (!files.has(e.uri)) { files.set(e.uri,normalizeUriForComparison(e.uri)); }
-    const {line,character}=e.range.start;
-    return files.get(e.uri)+'#'+line+':'+character+':'+e.data.name;
+    return files.get(e.uri)+'#'+e.range.start.line+':';
   }
-  const seen=new Set(native.map(identity));
+  const identity=(e:Entry)=>lineKey(e)+e.range.start.character+':'+e.data.name;
+  const seen=new Set<string>();
+  const functions=new Map<string,Set<string>>();
+  const globals=new Map<string,Entry>();
+  const macros=new Map<string,Entry>();
+  for (const e of native) {
+    seen.add(identity(e));
+    if (e.kind==='global') { globals.set(lineKey(e),e); }
+    if (e.kind==='macro') { macros.set(files.get(e.uri)+'#'+e.data.name,e); }
+    if (e.kind!=='function' || e.declaration) { continue; }
+    const site=lineKey(e)+e.range.start.character;
+    if (!functions.has(site)) { functions.set(site,new Set()); }
+    functions.get(site)!.add(e.data.name);
+  }
+  // Consult only already open buffers and only at conflicting function
+  // sites. A workspace-symbol query must not open files or read from disk.
+  let open:Map<string,vscode.TextDocument>|undefined;
+  function conflicts(e:Entry) {
+    if (e.kind!=='function' || e.declaration) { return false; }
+    const {line,character}=e.range.start;
+    const key=lineKey(e);
+    const at=functions.get(key+character);
+    const leading=functions.get(key+'0');
+    const variable=globals.get(key);
+    if (!variable && !at && (!leading || leading.size<2)) { return false; }
+    open ??= new Map(vscode.workspace.textDocuments?.map(d=>[normalizeUriForComparison(d.uri.toString()),d]));
+    const doc=open.get(files.get(e.uri)!);
+    if (!doc || doc.isClosed || line>=doc.lineCount) { return false; }
+    const text=doc.lineAt(line).text;
+    const token=/^([A-Za-z_]\w*)\s*\(/.exec(text.slice(character))?.[1];
+    if (!token) {
+      // With missing includes clangd may parse a storage attribute as a
+      // function. Require both a plain C variable and the exact replacement
+      // in a local object-like macro, e.g. ATTR -> SECTION(partition).
+      if (!variable || doc.languageId!=='c' || text.slice(0,character).trim()) { return false; }
+      const prefix=/^(\w+)\s+(?:static|extern)\s+\w[\w\s*]*;\s*$/.exec(text.slice(character))?.[1];
+      if (!prefix || text.slice(variable.range.start.character).trim()!==variable.data.name+';') { return false; }
+      const macro=macros.get(files.get(e.uri)+'#'+prefix)?.range.start;
+      if (!macro || macro.line>=line) { return false; }
+      const replacement=/^\w+\s+(\w+)\s*\([^()]*\)\s*$/.exec(doc.lineAt(macro.line).text.slice(macro.character));
+      return replacement?.[1]===e.data.name;
+    }
+    const head=/^\s*(?:(?:static|inline|extern)\s+)*$/.test(text.slice(0,character));
+    if (head) {
+      // Norn can anchor several expanded functions at the start of a
+      // macro invocation (including a leading "static"). A fallback parse
+      // may mistake the macro name itself for another function.
+      const expanded=at ?? leading;
+      return token===e.data.name && !!expanded && expanded.size>1 && !expanded.has(token);
+    }
+    // A borrowed build command can rename a directly spelled function
+    // via a platform macro. Keep the source-backed native identity.
+    return token!==e.data.name && !!at?.has(token);
+  }
   const result=native.slice();
   for (const row of peer) {
     const key=identity(row);
-    if (seen.has(key)) { continue; }
+    if (seen.has(key) || conflicts(row)) { continue; }
     seen.add(key);
     result.push(row);
     if (result.length>=limit) { break; }

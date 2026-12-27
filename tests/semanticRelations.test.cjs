@@ -67,6 +67,61 @@ test('supplemental references respect excluded owners before truncation',async()
   assert.deepEqual(uses.map(u=>[u.site,u.owner.name]),[[loc(2,12),'show']]);
 });
 
+test('a local or parameter cannot acquire references from another file or before its declaration',async()=>{
+  const {queryRelations,query,replies}=setup();
+  const local=symbol(item('j',3));
+  const valid=loc(4,1);
+  replies.references=[loc(2,12),loc(3,0),loc(3,4),loc(6,2,other),valid];
+  for (const kind of ['local','parameter']) {
+    local.entry.kind=kind;
+    const {uses}=await queryRelations(local,'references',query,config);
+    assert.deepEqual(uses.map(u=>u.site),[valid]);
+  }
+});
+
+test('references skip the definition and linked prototype even when token lengths disagree',async()=>{
+  const {queryRelations,query,replies}=setup();
+  const s=symbol();
+  s.declaration={uri:other,startLine:3,startCharacter:4};
+  const site=loc(2,16);
+  replies.references=[{uri:file,range:span(0,4,1)},loc(3,4,other),site,{uri:file,range:span(2,16,1)}];
+  const {uses}=await queryRelations(s,'references',query,config);
+  assert.deepEqual(uses.map(u=>u.site),[site]);
+});
+
+test('new local uses stay grouped under their native owner and never escape that function',()=>{
+  const {mergeRelations}=setup();
+  const root=symbol(item('j',3));
+  root.entry.kind='local';
+  const owner={...symbol().entry,kind:'function',line:1,endLine:7};
+  const original={site:loc(4,11),text:'j',owner};
+  const extra={site:loc(6,14),text:'j',clangd:'supplement'};
+  const native={uses:[original]};
+  const peer={uses:[extra,{...extra,site:loc(7,1)},{...extra,site:loc(5,0,other)}]};
+  const merged=mergeRelations(native,peer,'references',20,root);
+  assert.deepEqual(merged.uses,[{...extra,owner},original]);
+  assert.equal(extra.owner,undefined);
+  const noOwner={uses:[{...original,owner:undefined}]};
+  assert.equal(mergeRelations(noOwner,peer,'references',20,root),noOwner);
+});
+
+test('a lone same-name function in another file cannot redirect calls, a linked prototype can',async()=>{
+  const {queryRelations,query,replies,requests}=setup(['int hub() { f(); }']);
+  const s=symbol(), prototype=item('hub',8,other);
+  replies.prepareCallHierarchy=[prototype];
+  for (const direction of ['callers','callees']) {
+    assert.deepEqual(await queryRelations(s,direction,query,config),{});
+  }
+  assert.deepEqual(requests.map(([method])=>method),Array(2).fill('textDocument/prepareCallHierarchy'));
+  s.declaration={uri:other,startLine:8,startCharacter:4};
+  replies.incomingCalls=[];
+  await queryRelations(s,'callers',query,config);
+  assert.deepEqual(requests.at(-1),['callHierarchy/incomingCalls',{item:prototype}]);
+  replies.prepareCallHierarchy=[prototype,hub];
+  await queryRelations(s,'callers',query,config);
+  assert.deepEqual(requests.at(-1),['callHierarchy/incomingCalls',{item:hub}]);
+});
+
 test('reference merge prioritizes agreement, preserves Norn metadata and avoids equivalent repaints',()=>{
   const {mergeRelations}=setup();
   const a={site:loc(2,7),text:'native',call:true}, b={site:loc(3,7),text:'other'};
@@ -140,6 +195,20 @@ test('relation merge is immutable and keeps distinct native edges to the same ta
   // Two different functions emitted by the same macro share a location.
   const generated={...peer,name:'generated',data:{...peer.data,name:'generated'}};
   assert.equal(mergeRelations(native,{entries:[generated]},'callees').entries.length,3);
+});
+
+test('shorter operator ranges do not duplicate references or calls and new locations still merge',()=>{
+  const {mergeRelations}=setup();
+  const a={uri:file,range:span(2,9,9)}, b={uri:file,range:span(2,9,8)}, c=loc(2,24);
+  const native={uses:[{site:a,text:'operator+'}]};
+  assert.equal(mergeRelations(native,{uses:[{site:b}]},'references'),native);
+  for (const direction of ['callers','callees']) {
+    const entry={...symbol().entry,sites:[a]};
+    const result=mergeRelations({entries:[entry]},{entries:[{...entry,sites:[b,c]}]},direction);
+    assert.equal(result.entries.length,1);
+    assert.deepEqual(result.entries[0].sites,[a,c]);
+    assert.deepEqual(entry.sites,[a]);
+  }
 });
 
 test('a supplemental truncation marker cannot evict native references or call sites after file sorting',async()=>{
@@ -218,6 +287,47 @@ test('a large response lets the event loop deliver cancellation before enrichmen
   assert.deepEqual(result,{});
 });
 
+test('mixed edges keep native root identities and site indices while showing and removing new sites',async()=>{
+  const {RelationBuilder}=load('relationBuilder',{'./core':core,'./internal':load('internal')});
+  const location=line=>({uri:file,startLine:line,startCharacter:1,endLine:line,endCharacter:4});
+  const make=(name,line)=>({key:name,name,isFunction:true,kindLabel:'function',definition:location(line),
+    entry:{data:{name,symbolId:name}}});
+  const root=make('root',0), owner=make('owner',1);
+  const marked={...owner,tags:['clangd 补充'],entry:{...owner.entry,clangd:'supplement'}};
+  for (const direction of ['references','callers','callees']) {
+    const role=direction==='references'?'read':'call';
+    const site=line=>({location:location(line),role});
+    const sites=row=>row ? [site(2),site(5),site(8)] : [site(5),site(8)];
+    const service={
+      async getReferences(_s,_stale,_mode,row){
+        return {items:sites(row).map(s=>({...s,caller:row?marked:owner,callerName:owner.name}))};
+      },
+      async getCallees(_s,_stale,row){
+        return [{symbol:row?marked:owner,sites:sites(row),count:sites(row).length,siteName:owner.name}];
+      },
+    };
+    const builder=new RelationBuilder(service,()=>config);
+    const tree=await builder.build(root,direction,1,()=>false);
+    const old=tree.right[0];
+    for(let i=0;i<2;i++){
+      await builder.supplement(tree,tree.root,direction,{},()=>false);
+      const node=tree.right[0];
+      assert.equal(node.id,old.id);
+      assert.equal(node.symbol,owner);
+      assert(node.tags.includes('clangd 补充'));
+      assert.equal(node.openLocation,old.openLocation);
+      assert.deepEqual(node.sites.map(s=>s.location.startLine),[5,8,2]);
+      assert.equal(node.count,3);
+      assert.equal(node.readCount,direction==='references'?3:0);
+    }
+    assert(builder.restoreNative(tree));
+    assert.equal(tree.right[0],old);
+    assert.deepEqual(old.sites.map(s=>s.location.startLine),[5,8]);
+    assert.equal(old.tags,undefined);
+    assert.equal(old.count,2);
+  }
+});
+
 test('enrichment keeps expanded native branches at the node cap and fills only available slots',async()=>{
   const {RelationBuilder}=load('relationBuilder',{'./core':core,'./internal':load('internal')});
   const location=line=>({uri:file,startLine:line,startCharacter:0,endLine:line,endCharacter:1});
@@ -268,4 +378,14 @@ test('enrichment keeps expanded native branches at the node cap and fills only a
   assert.deepEqual(tree.right.map(node=>[node.id,node.name]),identities);
   assert.equal(tree.nodeMap.size,3);
   assert.equal(tree.totalNodes,3);
+});
+
+test('virtual method declarations are not new uses of an override',async()=>{
+  const inline='struct C { virtual int go() { return hub(); } };';
+  const after='void test(){ log("virtual"); hub(); }';
+  const {queryRelations,query,replies}=setup(['','virtual int hub(void) = 0;','obj.hub();',inline,after]);
+  const calls=[loc(2,4),loc(3,inline.indexOf('hub')),loc(4,after.indexOf('hub'))];
+  replies.references=[loc(1,12),...calls];
+  const {uses}=await queryRelations(symbol(),'references',query,config);
+  assert.deepEqual(uses.map(u=>u.site),calls);
 });

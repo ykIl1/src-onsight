@@ -12,6 +12,8 @@ import type {
 
 /** Internal, non-serializable rich symbol model. */
 export interface HostSymbol {
+  /** Original Norn item for queries when clangd found the body of a prototype. */
+  nativeDeclaration?: HostSymbol;
   key: string;
   name: string;
   kindId: string;

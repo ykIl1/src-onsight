@@ -362,12 +362,32 @@ export class RelationBuilder {
     const layers=tree.nativeLayers ??= new Map<string,HostNode[]>();
     const branch=parent===tree.root ? (left?'left':'right') : parent.id;
     if (!layers.has(branch)) { layers.set(branch,previous); }
+    const native=new Map(layers.get(branch)!.map(node=>[node.id,node]));
     let next=0;
     const layer:HostNode[]=[];
     for (const node of fresh) {
       const old=prior.get(identity(node))?.shift();
       if (old) {
         node.id=old.id;
+        const original=native.get(old.id);
+        if (original) {
+          // The new sites belong to this edge, not to the identity used
+          // for pinning, navigating to or expanding the native symbol.
+          node.symbol=original.symbol;
+          node.openLocation=original.openLocation;
+          if (original.sites.length) {
+            // The webview can still dispatch a click on a native site by
+            // index while the background update is being delivered.
+            const key=({location:l}:HostNodeSite)=>normalizeUriForComparison(l.uri)+'#'+l.startLine+':'+l.startCharacter;
+            const known=new Set(original.sites.map(key));
+            const extra=node.sites.filter(site=>!known.has(key(site)))
+              .slice(0,Math.max(0,node.sites.length-original.sites.length));
+            node.sites=original.sites.concat(extra);
+            node.count=original.count+extra.length;
+            node.readCount=original.readCount+extra.filter(site=>site.role==='read').length;
+            node.writeCount=original.writeCount+extra.filter(site=>site.role==='write').length;
+          }
+        }
         node.children=old.children;
         for (const child of node.children) { child.parent=node; }
       } else {

@@ -9,7 +9,9 @@ export interface SemanticQuery {
   position:Point;
   accept(uri:string):boolean;
   stale():boolean;
-  request<T>(method:string,params:unknown):Promise<T>;
+  request<T>(method:string,params:unknown,target?:vscode.TextDocument):Promise<T>;
+  // A provider may reuse only locations accepted by the semantic adapter.
+  retainLocations?(method:string,locations:Location[]):void;
 }
 
 export interface Scope { include:string[]; exclude:string[] }
@@ -108,11 +110,22 @@ export class SemanticQueue {
           if (expired() || !accept(uri)) { return; }
           const textDocument=client.code2ProtocolConverter.asTextDocumentIdentifier(doc);
           const collected=new Map<string,Location[]>();
-          const request=async<R>(method:string,params:unknown)=>{
+          const request=async<R>(method:string,params:unknown,target=doc)=>{
             if (expired()) { throw new vscode.CancellationError(); }
             const p=params as {textDocument?:{uri:string}};
-            const answer=await client.sendRequest<R>(method,p.textDocument?{...p,textDocument}:p,source.token);
-            if (expired()) { throw new vscode.CancellationError(); }
+            // A cross-file symbol identity check is allowed only on a
+            // synchronized, already open buffer owned by the same client.
+            let identifier=textDocument;
+            const targetVersion=target.version;
+            if (target!==doc) {
+              if (method!=='textDocument/symbolInfo' || target.isClosed || !accept(target.uri.toString()) ||
+                  runningClient(officialExtension(target.uri),target).client!==client) {
+                throw new vscode.CancellationError();
+              }
+              identifier=client.code2ProtocolConverter.asTextDocumentIdentifier(target);
+            }
+            const answer=await client.sendRequest<R>(method,p.textDocument?{...p,textDocument:identifier}:p,source.token);
+            if (expired() || target.isClosed || target.version!==targetVersion) { throw new vscode.CancellationError(); }
             if (method==='textDocument/definition' || method==='textDocument/references') {
               const items=Array.isArray(answer)?answer:[answer];
               if (items.length<=2000) {
@@ -122,10 +135,17 @@ export class SemanticQueue {
             }
             return answer;
           };
-          const value=await run({uri,position,accept,stale:expired,request});
+          const retainLocations=(method:string,hits:Location[])=>{
+            if (hits.length && !collected.has(method)) { return; }
+            // Store plain protocol locations, never an Entry or hierarchy.
+            const rows=hits.map(({uri,range})=>({uri,range}));
+            collected.set(method,rows);
+          };
+          const value=await run({uri,position,accept,stale:expired,request,retainLocations});
           if (expired()) { return; }
           for (const [method,rows] of collected) {
             const key=JSON.stringify([method,doc.uri.toString(),position.line,position.character]);
+            if (!rows.length) { this.locations.delete(key); continue; }
             if (this.locations.size>=16) { this.locations.delete(this.locations.keys().next().value!); }
             this.locations.set(key,{rows,until:Date.now()+4000});
           }

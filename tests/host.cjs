@@ -190,6 +190,17 @@ async function testClangd(){
     assert.equal(client(),initial);
     log('Shared clangd definitions, references, rename verification and unsaved document OK '+JSON.stringify(after));
     await cmd('focusRelation');
+    await show('semantic.cpp',8,5);
+    await cmd('refresh');
+    await until(d=>d.debug?.name==='start_clock' && d.debug.definition.startLine===7);
+    await cmd('relationCallers');
+    await until(d=>d.debug?.mode==='callers' && d.state.relation?.right.some(n=>n.name==='read_clock'));
+    await cmd('refresh');
+    await wait(600);
+    const checked=await get();
+    assert.equal(checked.debug.definition.startLine,7);
+    assert(checked.state.relation.right.some(n=>n.name==='read_clock'));
+    log('Implementation stays selected and keeps its native caller after clangd settles');
     const sem=await show('semantic.cpp',3,1);
     const col=sem.document.lineAt(2).text.indexOf('+');
     sem.selection=new v.Selection(2,col,2,col);

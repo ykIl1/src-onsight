@@ -491,6 +491,52 @@ test('clangd symbol conversion flattens macro children, filters scope and preser
   assert.deepEqual(await documentSymbols({...queryFor(()=>[outline('new',1)]),stale:()=>true}),[]);
 });
 
+test('symbol merge rejects false macro heads and platform rewrites while preserving generated siblings',async()=>{
+  const {api,symbols:{documentSymbols,workspaceSymbols,mergeSymbols}}=provider();
+  const lines=['CASE(name) {','static CASE(other) {','void arch_enable(int n) {',
+    'int REAL(int n) {','ALIAS(base, alias);','DECLARE(first, second)'];
+  api.workspace.textDocuments=[{uri,lineCount:lines.length,lineAt:n=>({text:lines[n]})}];
+  function named(name,line,col=0) {
+    return {...entry(),...loc(col,line+1),line:line+1,name,data:{name}};
+  }
+  const native=[named('test_name',0),named('wrapper_name',0),named('test_other',1),
+    named('wrapper_other',1),named('arch_enable',2,5),named('first',5)];
+  const candidates=[named('CASE',0),named('CASE',1,7),named('other_enable',2,5),named('REAL',3,4),
+    named('alias',4,12),named('second',5),named('expanded_sibling',0)];
+  const outline=await documentSymbols(queryFor(()=>candidates.map(item=>({
+    name:item.name,kind:12,selectionRange:item.range,range:item.range,
+  }))));
+  const search=await workspaceSymbols(queryFor(()=>candidates.map(item=>({
+    name:item.name,kind:12,location:item,
+  }))),'e');
+  for (const rows of [outline,search]) {
+    const merged=mergeSymbols(native,rows,10);
+    assert.deepEqual(merged.slice(0,native.length),native);
+    assert.deepEqual(merged.slice(native.length).map(e=>e.data.name),['REAL','alias','second','expanded_sibling']);
+  }
+  // Don't guess from capitalization alone or use stale text for a closed file.
+  api.workspace.textDocuments[0].isClosed=true;
+  assert.equal(mergeSymbols(native,search,100).length,native.length+candidates.length);
+});
+
+test('a C storage attribute is not an extra function on a confirmed data declaration',()=>{
+  const {api,symbols:{mergeSymbols}}=provider();
+  const lines=['#define ATTR SECTION(bank)','ATTR static size_t bytes;','#define IMPL int generated(void) {return 0;}',
+    'IMPL static int other;','ALIAS(base, name);'];
+  const doc={uri,languageId:'c',lineCount:lines.length,lineAt:n=>({text:lines[n]})};
+  api.workspace.textDocuments=[doc];
+  const named=(line,source,name,kind='function')=>({
+    ...loc(lines[line].indexOf(source),line+1),name,kind,data:{name},
+  });
+  const native=[named(0,'ATTR','ATTR','macro'),named(1,'bytes','bytes','global'),
+    named(2,'IMPL','IMPL','macro'),named(3,'other','other','global')];
+  const peer=[named(1,'ATTR','SECTION'),named(3,'IMPL','generated'),named(4,'name','name')];
+  assert.deepEqual(mergeSymbols(native,peer,20).slice(native.length),peer.slice(1));
+  assert.ok(mergeSymbols(native.slice(1),peer,20).includes(peer[0]));
+  doc.languageId='cpp';
+  assert.ok(mergeSymbols(native,peer,20).includes(peer[0]));
+});
+
 test('File Symbols publishes Norn immediately, then adds only new symbols without resetting a local use',async()=>{
   const peer=deferred();
   let calls=0;

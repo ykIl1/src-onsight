@@ -2,6 +2,7 @@
 // document synchronization, compiler options and process lifecycle.
 import * as vscode from 'vscode';
 import type { BaseLanguageClient, Range, TextEdit, WorkspaceEdit } from 'vscode-languageclient/node';
+import { normalizeUriForComparison } from './core';
 import type { Location } from './projectIndex';
 import type { VerificationState } from './protocol';
 
@@ -22,7 +23,10 @@ function prepareSpan(value:unknown) {
   const range=(value as {range?:Range})?.range ?? value as Range;
   return range?.start && range?.end ? span(range) : undefined;
 }
-const locationKey=(loc:Location)=>uriKey(loc.uri)+'#'+span(loc.range);
+// An operator or expansion may have different end positions in the two
+// parsers. Keep the full native span at a shared start. Rename still
+// compares both ends of every edit.
+const locationKey=(loc:Location)=>normalizeUriForComparison(loc.uri)+'#'+loc.range.start.line+':'+loc.range.start.character;
 function edits(value:WorkspaceEdit | null):string[] {
   if (!value || (value.changes && value.documentChanges)) { return []; }
   const all:Edit[]=Object.entries(value.changes??{}).map(([uri,edits])=>({uri,edits}));

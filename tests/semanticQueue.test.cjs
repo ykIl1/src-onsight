@@ -69,10 +69,12 @@ function setup() {
   const workspace={textDocuments:[doc],get isTrusted(){return state.trusted;},
     asRelativePath:uri=>uri.fsPath.slice('/root/'.length),
     getConfiguration:()=>({get:(_,fallback)=>fallback})};
-  const vscode={workspace,Uri:{parse},CancellationTokenSource,CancellationError:class extends Error {},
+  const vscode={workspace,FileType:{File:1},Uri:{parse},CancellationTokenSource,
+    Position:class {constructor(line,character){Object.assign(this,{line,character});}},
+    Range:class {constructor(start,end){Object.assign(this,{start,end});}},CancellationError:class extends Error {},
     extensions:{getExtension(){state.lookups++;return state.installed?extension:undefined;}},
     languages:{match:()=>state.matched?10:0}};
-  const clangd=load('clangd',{vscode});
+  const clangd=load('clangd',{vscode,'./core':core});
   const clock={
     start:fn=>{timers.add(fn);return fn;},stop:fn=>timers.delete(fn),
     Date:class extends Date {static now(){return state.clock;}},
@@ -85,7 +87,7 @@ function setup() {
   const lookup=q=>q.request('textDocument/definition',{textDocument:{uri:q.uri},position:q.position});
   const ask=(key='lookup',{uri=source,point=position,run=lookup,token}={})=>queue.run(uri,point,key,run,token);
   const resolve=(native,word)=>ask('definition',{run:q=>definitions.semanticDefinitions(q,native,word)});
-  return {ask,resolve,...definitions,queue,inScope,requests,timers,state,client,doc};
+  return {ask,resolve,...definitions,queue,inScope,requests,timers,state,client,doc,workspace,vscode,definitions};
 }
 
 test('readers share one request, preserve the official document identifier and serialize unrelated work',async()=>{
@@ -357,4 +359,215 @@ test('definition filtering ignores invalid ranges and other folders while resolv
   assert.equal(hits[0].kind,'function');
   assert.equal(hits[0].data.name,'run');
   assert.equal(hits[0].file,'src/other.cpp');
+});
+
+test('an implementation under the cursor cannot toggle to its prototype or leak into F12',async()=>{
+  const {state,resolve,requests,queue}=setup();
+  state.reply=async()=>[loc(50,'file:///root/src/ksched.h')];
+  const current={...entry(position.line,'z_sched_init'),range:span(position.line,15,12)};
+  assert.deepEqual(await resolve([current],'z_sched_init'),[]);
+  assert.equal(requests.length,0);
+  assert.equal(queue.recent(definition,params),undefined);
+});
+
+test('a known implementation wins over an uncorroborated same-name candidate at a use',async()=>{
+  const {state,resolve,requests,queue}=setup();
+  state.reply=async()=>[loc(50,'file:///root/src/ksched.h'),loc(50,'file:///root/src/unrelated.cpp')];
+  assert.deepEqual(await resolve([entry(3,'z_sched_init')],'z_sched_init'),[]);
+  assert.equal(requests.length,1);
+  assert.equal(queue.recent(definition,params),undefined);
+});
+
+test('a local or parameter cannot be rebound to a same-name field or a shadow in another scope',async()=>{
+  for (const kind of ['local','parameter']) {
+    const {resolve,state,requests,mergeDefinitions,queue}=setup();
+    const local={...entry(2,'j'),kind};
+    state.reply=async()=>[loc(89,'file:///root/src/w1_gpio.c'),loc(54)];
+    assert.deepEqual(await resolve([local],'j'),[]);
+    assert.equal(requests.length,0);
+    assert.deepEqual(mergeDefinitions([local],[entry(54,'j')]),[local]);
+    assert.equal(queue.recent(definition,params),undefined);
+  }
+});
+
+test('only corroborated locations are published for the standard definition provider',async()=>{
+  const {resolve,queue,state}=setup();
+  state.reply=async()=>[loc(40,'file:///root/src/fake.h'),loc(2)];
+  const peers=await resolve([entry(1),entry(2)],'foo');
+  assert.deepEqual(peers.map(p=>p.data.symbolId),['id-2']);
+  assert.deepEqual(queue.recent(definition,params),[loc(2)]);
+});
+
+test('an implementation found for a lone prototype retains its native references and calls',async()=>{
+  const {state,doc,queue,vscode,definitions}=setup();
+  const target='file:///root/src/body.cpp', prototype=entry(2);
+  prototype.declaration=true;
+  const saved=JSON.stringify(prototype);
+  let info={name:'foo',declarationRange:loc(2),definitionRange:loc(0,target)};
+  doc.getWordRangeAtPosition=()=>span(5,17);
+  doc.getText=()=> 'foo';
+  const deps={vscode,'./core':core,'./contextSnapshots':{ContextSnapshots:class {}},
+    './semanticDefinition':definitions,'./semanticRelations':load('semanticRelations',{vscode,'./core':core})};
+  const {SymbolService}=load('symbolService',deps);
+  const lookups=[];
+  const service=new SymbolService({
+    semantic:queue.run.bind(queue),
+    async ask(method,options) {
+      if(method==='source-onsight/resolve')return [prototype];
+      lookups.push(options);
+      return method==='si/relation'?{entries:[{...entry(3,'caller'),sites:[loc(10)]}]}:
+        [{site:loc(10),text:'    foo(1);'}];
+    },
+  });
+  const stale=()=>false;
+  const native=await service.resolveEditorSymbol({document:doc,selection:{active:position}},'symbol',true,stale);
+  state.reply=async method=>method===definition?[loc(0,target)]:
+    method==='textDocument/symbolInfo'?[info]:[loc(10),loc(12)];
+  const overlay=()=>service.supplementDefinitions(doc,position,native.matchSymbols,stale);
+  const found=await overlay();
+  assert.equal(found.symbol.definition.uri,target);
+  assert.equal(found.symbol.declaration.uri,source);
+  assert.deepEqual(found.matchSymbols.slice(1),native.matchSymbols);
+  const anchor={uri:source,startLine:5,startCharacter:17,endLine:5,endCharacter:17};
+  const row=await service.supplementRelations(found.symbol,'references',stale,anchor);
+  assert.deepEqual(row.uses.map(u=>u.site.range.start.line),[10,12]);
+  assert.equal((await service.getReferences(found.symbol,stale,'callers')).items[0].callerName,'caller');
+  assert(lookups.every(p=>p.item===prototype.data && p.textDocument.uri===source));
+  assert.equal(JSON.stringify(prototype),saved);
+  for (const invalid of [{...info,name:'unrelated'},{...info,definitionRange:loc(1,target)},
+    {...info,declarationRange:loc(0,target)},undefined]) {
+    info=invalid;
+    queue.reset();
+    assert.equal(await overlay(),undefined);
+    assert.equal(queue.recent(definition,params),undefined);
+  }
+});
+
+test('a confirmed C header fallback remains selectable without displacing the external implementation',async()=>{
+  const {resolve,state,mergeDefinitions}=setup();
+  const implementation={...entry(2),file:'src/clock.c',uri:'file:///root/src/clock.c'};
+  const stub={...entry(4),file:'src/clock.h',uri:'file:///root/src/clock.h'};
+  state.reply=async()=>[loc(4,stub.uri)];
+  for (const kind of ['function','macro']) {
+    const native=[implementation,{...stub,kind}];
+    assert.deepEqual(mergeDefinitions(native,await resolve(native,'foo')),native);
+  }
+});
+
+test('a rejected suggestion revokes a previously cached F12 result at the same position',async()=>{
+  const {state,queue,ask,resolve}=setup();
+  const foreign=loc(40,'file:///root/src/fake.h');
+  state.reply=async()=>[foreign];
+  await ask('earlier');
+  assert.deepEqual(queue.recent(definition,params),[foreign]);
+  assert.deepEqual(await resolve([entry(2)],'foo'),[]);
+  assert.equal(queue.recent(definition,params),undefined);
+});
+
+test('a different class, overload or static implementation cannot inherit a prototype by spelling',async()=>{
+  for (const [name,other] of [['Clock::foo',loc(2)],['foo',loc(3)],['foo',loc(0,'file:///root/src/other.c')]]) {
+    const {state,resolve,queue,requests}=setup();
+    const proto={...entry(1),name,declaration:true};
+    state.reply=async method=>method===definition?[other]:[{name:'foo',declarationRange:other,definitionRange:other}];
+    assert.deepEqual(await resolve([proto],'foo'),[]);
+    assert.deepEqual(requests.map(r=>r.method),[definition,'textDocument/symbolInfo']);
+    assert.equal(queue.recent(definition,params),undefined);
+  }
+});
+
+test('a cross-file implementation needs the same clangd ID in a live, unchanged target buffer',async()=>{
+  for (const condition of ['ok','unopened','changed','other-id','only-declaration','closed']) {
+    const {workspace,resolve,requests,client,state,queue}=setup();
+    const uri='file:///root/src/body.cpp',target={uri:parse(uri),languageId:'cpp',version:3,isClosed:false};
+    const proto={...entry(1),declaration:true};
+    if (condition!=='unopened') workspace.textDocuments.push(target);
+    client.code2ProtocolConverter.asTextDocumentIdentifier=d=>({uri:d===target?uri:encoded});
+    state.reply=async (method,p)=>{
+      if (method===definition) return [loc(3,uri)];
+      if (p.textDocument.uri===encoded) return [{name:'foo',id:'id',declarationRange:loc(1)}];
+      if (condition==='changed') target.version++;
+      if (condition==='closed') target.isClosed=true;
+      return [{name:'foo',id:condition==='other-id'?'other':'id',
+        definitionRange:condition==='only-declaration'?undefined:loc(3,uri)}];
+    };
+    const peers=await resolve([proto],'foo');
+    if (condition==='ok') {
+      assert.equal(peers[0].uri,uri);
+      assert.deepEqual(requests[2].params,{textDocument:{uri},position:loc(3).range.start});
+      assert.deepEqual(queue.recent(definition,params),[loc(3,uri)]);
+    } else {
+      assert.deepEqual(peers,[],condition);
+      assert.equal(queue.recent(definition,params),undefined,condition);
+    }
+    assert.equal(requests.length,condition==='unopened'?2:3);
+  }
+});
+
+test('an evicted C target needs matching external linkage and a bounded spelled body',async()=>{
+  const cases=[
+    ['void foo(int n) /* ok */\n{ (void)n; }',true],
+    ['void foo(int n);',false],['static\nvoid foo(int n) {}',false],
+    ['void notfoo(int n) {}',false],['static void foo(int n);\nvoid foo(int n) {}',false,'earlier-static'],
+    ['void foo(int n) {}',false,'as-cpp'],['void foo(int n) {}',false,'ambiguous'],
+    ['void foo_other(int n) {}',false],['void foo(int n) {}',false,'other-id'],
+    ['void foo(int n) {}',false,'too-large'],['void foo(int n) {}',false,'changed'],
+  ];
+  for (const [body,expected,scenario] of cases) {
+    const {doc,workspace,state,ask,definitions,queue}=setup();
+    const uri='file:///root/src/start.c',target='file:///root/src/impl.c';
+    doc.uri=parse(uri);doc.languageId=scenario==='as-cpp'?'cpp':'c';
+    const lines=body.split('\n'),line=lines.findLastIndex(s=>s.includes('foo'));
+    const site={uri:target,range:span(line,lines[line].indexOf('foo'))};
+    const proto={...entry(1),uri:'file:///root/src/api.h',name:'foo',declaration:true};
+    let reads=0;
+    workspace.fs={
+      stat:async()=>({type:1,size:scenario==='too-large'?1024*1024+1:body.length}),
+      readFile:async()=>{reads++;return Buffer.from(scenario==='changed'?body+' ':body);},
+    };
+    state.reply=async method=>method===definition?
+      (scenario==='ambiguous'?[site,loc(7,'file:///external/lib.c')]:[site]):[{name:'foo',id:'id',declarationRange:proto,
+      usr:scenario==='other-id'?'c:other.c@F@foo':'c:@F@foo'}];
+    const peers=await ask('lookup',{uri,run:q=>definitions.semanticDefinitions(q,[proto],'foo')});
+    assert.equal(peers.length,expected?1:0,body);
+    assert.equal(reads,['too-large','other-id','as-cpp','ambiguous'].includes(scenario)?0:1);
+    assert.equal(!!queue.recent(definition,{textDocument:{uri},position}),expected);
+  }
+});
+
+test('an unsupported symbolInfo request or a known prototype cannot displace a native body',async()=>{
+  const {state,resolve,queue}=setup();
+  const proto={...entry(1),declaration:true};
+  state.reply=async method=>{
+    if (method===definition) return [loc(3)];
+    throw new Error('unsupported');
+  };
+  assert.deepEqual(await resolve([proto],'foo'),[]);
+  queue.reset();
+  state.reply=async()=>[loc(1)];
+  assert.deepEqual(await resolve([entry(2),proto],'foo'),[]);
+  assert.equal(queue.recent(definition,params),undefined);
+});
+
+test('an unmatched overload cannot claim one of several same-name declarations',async()=>{
+  const {requests,resolve}=setup();
+  const declarations=[entry(3),entry(4)].map(e=>({...e,declaration:true}));
+  assert.deepEqual(await resolve(declarations,'foo'),[]);
+  assert.equal(requests.length,1);
+});
+
+test('a verified missing C++ overload is only appended and cannot redirect references or F12',async()=>{
+  const {workspace,doc,state,queue,resolve,mergeDefinitions}=setup();
+  const line='int foo(double value) {return 2;}';
+  Object.assign(doc,{lineCount:2,lineAt:()=>({text:line}),offsetAt:()=>4,positionAt:()=>({line:1,character:line.length}),
+    getText:()=>line.slice(4)});
+  assert.equal(workspace.textDocuments[0],doc);
+  state.reply=async method=>method===definition ? [loc(1)] :
+    [{name:'foo',kind:12,range:span(1,0,line.length),selectionRange:span(1)}];
+  const known=entry(3);
+  const peers=await resolve([known],'foo');
+  const merged=mergeDefinitions([known],peers);
+  assert.equal(merged.length,2);
+  assert.equal(merged[0],known);
+  assert.equal(merged[1].clangd,'supplement');
+  assert.equal(queue.recent(definition,params),undefined);
 });

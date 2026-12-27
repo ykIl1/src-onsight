@@ -10,11 +10,14 @@ import type { RelationRow } from './symbolService';
 
 type Direction = 'references' | 'callers' | 'callees';
 type Use = NonNullable<RelationRow['uses']>[number];
-const startKey = ({uri,range:{start}}:Location) => uriKey(uri)+'#'+start.line+':'+start.character;
-const siteKey = (site:Location) => startKey(site)+'-'+site.range.end.line+':'+site.range.end.character;
+// Operators and macro uses can have different token lengths in the two
+// providers. A use is anchored by its start; keep the native range on ties.
+const siteKey = ({uri,range:{start}}:Location) => uriKey(uri)+'#'+start.line+':'+start.character;
+const declarationKey = (s:HostSymbol) => s.declaration &&
+  uriKey(s.declaration.uri)+'#'+s.declaration.startLine+':'+s.declaration.startCharacter;
 const identifier = (name:string) => name.split('::').pop()!.trim();
 // Distinct macro-generated functions can share a start position.
-const targetKey = (entry:Entry) => startKey(entry)+'#'+identifier(entry.data.name);
+const targetKey = (entry:Entry) => siteKey(entry)+'#'+identifier(entry.data.name);
 const yieldTurn = () => new Promise<void>(resume=>setImmediate(resume));
 const callable = (item:CallHierarchyItem) =>
   // LSP SymbolKind.Method, Constructor, Function and Operator.
@@ -42,11 +45,12 @@ async function prepare(s:HostSymbol,query:SemanticQuery) {
   if (query.stale() || !Array.isArray(items)) { return; }
   const candidates=items.filter(item=>usable(query,item));
   const sameName=(item:CallHierarchyItem)=>identifier(item.name)===identifier(s.entry.data.name);
-  const exact=candidates.find(item=>sameName(item) && startKey({uri:item.uri,range:item.selectionRange})===startKey(s.entry));
-  // At a use site clangd may return a header declaration for the definition
-  // selected by Norn. Never choose an arbitrary item out of several overloads.
-  if (exact) { return exact; }
-  if (candidates.length===1 && sameName(candidates[0])) { return candidates[0]; }
+  const key=(item:CallHierarchyItem)=>siteKey({uri:item.uri,range:item.selectionRange});
+  const definition=siteKey(s.entry), declaration=declarationKey(s);
+  // A unique name match can still be a static in an unrelated source file.
+  // A known prototype is an alternate anchor for the same native definition.
+  return candidates.find(item=>sameName(item) && key(item)===definition) ??
+    (declaration ? candidates.find(item=>sameName(item) && key(item)===declaration) : undefined);
 }
 
 function lineText(doc:vscode.TextDocument | undefined, line:number) {
@@ -85,16 +89,29 @@ async function references(s:HostSymbol,query:SemanticQuery,config:WorkspaceAnaly
   }
   const open=new Map(vscode.workspace.textDocuments.map(d=>[uriKey(d.uri.toString()),d]));
   const seen=new Set<string>([siteKey(s.entry)]);
+  const declaration=declarationKey(s);
+  if (declaration) { seen.add(declaration); }
+  const local=s.entry.kind==='local' || s.entry.kind==='parameter';
+  const localFile=local ? uriKey(s.entry.uri) : undefined;
   const uses:Use[]=[];
   for (const site of rows) {
     if (++scanned%256===0) { await yieldTurn(); if (query.stale()) { return {}; } }
     if (!valid(site?.range) || !accepted(query,site.uri)) { continue; }
+    if (local) {
+      const {start}=site.range, {end}=s.entry.range;
+      if (uriKey(site.uri)!==localFile || start.line<end.line ||
+          (start.line===end.line && start.character<end.character)) { continue; }
+    }
     const key=siteKey(site);
     const owner=owners.get(key);
     if (seen.has(key) || (filtered && !owner) || (excluded.size && excluded.has(fileNameFromUri(site.uri)))) { continue; }
     seen.add(key);
     // Don't open hundreds of source files just to classify references.
     const text=lineText(open.get(uriKey(site.uri)),site.range.start.line);
+    // clangd may include a base class's virtual declarations with an
+    // override. They are not uses of the derived method.
+    if (s.isFunction && /\bvirtual\b[^;{}()"']*$/.test(text.slice(0,site.range.start.character)) &&
+        /^\s*\([^;{}]*\)[^;{}]*;/.test(text.slice(site.range.end.character))) { continue; }
     uses.push({site,owner,text,clangd:'supplement'});
     if (uses.length>config.maxReferences) { break; }
   }
@@ -236,17 +253,29 @@ export async function queryRelations(s:HostSymbol,direction:Direction,query:Sema
  *  extra site goes last so SymbolService can report truncation before sorting.
  *  Returning the original object signals that no repaint is needed. */
 export function mergeRelations(native:RelationRow,peer:RelationRow,direction:Direction,
-                               maxReferences=Infinity):RelationRow {
+                               maxReferences=Infinity,root?:HostSymbol):RelationRow {
   if (direction==='references') {
     let room=maxReferences-(native.uses?.length ?? 0);
     if (!peer.uses?.length || room<0) { return native; }
-    const bySite=new Map(peer.uses.map(use=>[siteKey(use.site),use]));
+    let candidates=peer.uses;
+    if (root && (root.entry.kind==='local' || root.entry.kind==='parameter')) {
+      // Norn's source range for a local covers its declaration only. The
+      // owning function on its uses gives the upper bound on the binding.
+      const file=uriKey(root.entry.uri), line=root.entry.range.start.line+1;
+      const owner=native.uses?.find(u=>u.owner?.kind==='function' && uriKey(u.owner.uri)===file &&
+        u.owner.line<=line && u.owner.endLine>=line)?.owner;
+      if (!owner) { return native; }
+      candidates=candidates.filter(u=>uriKey(u.site.uri)===file && u.site.range.start.line<owner.endLine &&
+        (!u.owner || targetKey(u.owner)===targetKey(owner))).map(u=>({...u,owner}));
+    }
+    const bySite=new Map(candidates.map(use=>[siteKey(use.site),use]));
     const owners=new Map<string,Entry>();
     const uses:Use[]=[], remaining:Use[]=[];
     for (const use of native.uses ?? []) {
       (bySite.delete(siteKey(use.site))?uses:remaining).push(use);
       if (use.owner) { owners.set(targetKey(use.owner),use.owner); }
     }
+    if (!bySite.size) { return native; }
     // Keep the same native owner (and its expandable identity) when a
     // filtered request found more uses in a function already on screen.
     let overflow:Use|undefined;

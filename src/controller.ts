@@ -742,7 +742,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
 
   // Keep the original Norn result for the lifetime of the corrected pane.
   // Opting out must not move a pinned preview to a different editor.
-  private readonly nativePreviews=new WeakMap<ContextPaneState,ContextPaneState>();
+  private readonly nativePreviews=new WeakMap<HostSymbol,ContextPaneState>();
   private readonly nativeTrees=new WeakMap<HostSymbol,HostRelationTree>();
 
   private modeChanged() {
@@ -762,8 +762,17 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
 
   private discardDisabledOverlays() {
     const disabled=(s:HostSymbol)=>s.entry.clangd==='supplement' && !this.projectIndex.semanticEnabled(s.definition.uri);
-    const restore=(p?:ContextPaneState)=>p && (disabled(p.symbol) || p.matchSymbols.some(disabled))
-      ? this.nativePreviews.get(p) : p;
+    const restore=(p?:ContextPaneState):ContextPaneState|undefined=>{
+      if (!p) { return; }
+      if (disabled(p.symbol)) { return this.nativePreviews.get(p.symbol); }
+      // A user may have changed views or selected another native match
+      // after enrichment. Keep that exact preview, including its lock.
+      if (!p.matchSymbols.some(disabled)) { return p; }
+      const matchSymbols=p.matchSymbols.filter(s=>!disabled(s));
+      const matches=p.matches.filter((_,i)=>!disabled(p.matchSymbols[i])).map((m,index)=>({...m,index}));
+      const activeMatch=Math.max(0,matchSymbols.findIndex(s=>s.key===p.symbol.key));
+      return {...p,matchSymbols,matches,activeMatch,context:{...p.context,matches,activeMatch}};
+    };
     const previous=this.contextState;
     this.contextState=restore(previous);
     let changed=this.contextState!==previous;
@@ -775,7 +784,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       changed=true;
     }
     for (const tab of this.relationTabs) {
-      tab.preview=restore(tab.preview);
+      tab.preview=tab.preview===previous ? this.contextState : restore(tab.preview);
       const history=tab.history.filter(e=>!disabled(e.root));
       if (history.length!==tab.history.length) {
         tab.history=history;
@@ -794,7 +803,8 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         tab.refreshToken=undefined;
         tab.dirty=false;
         changed=true;
-      } else if (this.builder.restoreNative(tab.tree)) {
+      }
+      if (tab.tree && this.builder.restoreNative(tab.tree)) {
         this.treeViews.delete(tab.tree);
         changed=true;
       }
@@ -865,7 +875,12 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         this.contextState={origin,context,symbol:root,view:'definition',matches:resolution.matches,
           matchSymbols:resolution.matchSymbols,activeMatch:0};
         if (previous && previous.origin?.key===origin.key && previous.symbol.key===native?.symbol.key) {
-          this.nativePreviews.set(this.contextState,this.nativePreviews.get(previous) ?? previous);
+          // View changes rebuild the pane but keep its symbol identity.
+          for (const match of resolution.matchSymbols) {
+            if (match.entry.clangd==='supplement') {
+              this.nativePreviews.set(match,this.nativePreviews.get(previous.symbol) ?? previous);
+            }
+          }
         }
         this.resetContextHistory();
         this.lastAnalysisKey=origin.key;
@@ -887,7 +902,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         this.state.notice=undefined;
         this.publishSnapshot();
       }
-      const anchor=resolution ? {uri:origin.uri,startLine:position.line,startCharacter:position.character,
+      const anchor=resolution?.confirmedUse ? {uri:origin.uri,startLine:position.line,startCharacter:position.character,
         endLine:position.line,endCharacter:position.character} : undefined;
       if (this.tab.root?.key===root.key && this.tab.tree) {
         await this.enrichTree(this.tab.tree,this.tab.tree.root,stale,anchor);
@@ -1451,6 +1466,14 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     const tree = await this.builder.build(symbol, effectiveMode, this.tab.depth, stale);
     if (stale()) {
       return;
+    }
+    // Manual selection of an added overload must be as reversible as
+    // automatic selection, even if the user subsequently pins the tree.
+    const previous=this.tab.root;
+    if (symbol.entry.clangd==='supplement' && previous && this.tab.tree &&
+        matchSymbols.some(match=>match.key===previous.key)) {
+      const original=previous.entry.clangd==='supplement' ? this.nativeTrees.get(previous) : this.tab.tree;
+      if (original) { this.nativeTrees.set(symbol,original); }
     }
     this.tab.root = symbol;
     this.tab.origin=undefined;

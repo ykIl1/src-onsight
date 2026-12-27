@@ -41,7 +41,10 @@ try {
       'int measure(Reading a, Reading b) { return (a + b).value; }',
       '#define DECLARE_READER(NAME) int read_##NAME(int i) { return i; }',
       'DECLARE_READER(board)',
-      'int run(int x) { return read_board(x); }'
+      'int run(int x) { return read_board(x); }',
+      'int start_clock(int);',
+      'int start_clock(int p) { return p; }',
+      'int read_clock(int v) { return start_clock(v); }'
     ) | Set-Content -Encoding ascii -LiteralPath "$work\semantic.cpp"
     $env:SOURCE_ONSIGHT_TEST_CLANGD='1'
   } else { $env:SOURCE_ONSIGHT_TEST_CLANGD=$null }

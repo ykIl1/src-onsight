@@ -13,7 +13,7 @@ const uri='file:///src/a.cpp';
 const parse=s=>({scheme:'file',fsPath:s.slice(7),toString:()=>s});
 const api={Uri:{parse}};
 const lib={'vscode-languageclient/node':{ResponseError:class extends Error {}}};
-const {mergeLocations,agreeEdits}=load('clangd',api,lib);
+const {mergeLocations,agreeEdits}=load('clangd',api,{...lib,'./core':load('core')});
 const location=(n,id,decl=false)=>({
   uri,range:{start:{line:1,character:n},end:{line:1,character:n+3}},
   data:{symbolId:id},declaration:decl,
@@ -36,6 +36,8 @@ test('warm compiler locations add missing sites, retaining companion declaration
   assert.deepEqual(mergeLocations(hits,[second,other,other]),[second,other,first,decl]);
   assert.deepEqual(mergeLocations([], [other]),[other]);
   assert.deepEqual(mergeLocations(hits,[]),hits);
+  const shorter={uri,range:{start:second.range.start,end:{line:1,character:6}}};
+  assert.deepEqual(mergeLocations(hits,[shorter,other]),[second,other,first,decl]);
 });
 
 test('rename checks every file and exact UTF-16 span and refuses extra edits and file operations',()=>{
@@ -286,6 +288,66 @@ test('native rendering precedes a delayed supplement, and opt-out restores the p
   assert.equal(c.contextLocked,true);
   assert.equal(c.contextHistory[0].symbol.key,'native');
   assert.equal(c.debounceTimer,undefined);
+});
+
+test('opting out keeps the selected native declaration view when an alternative disappears',async()=>{
+  const {SourceOnsightController}=load('controller');
+  const c=Object.create(SourceOnsightController.prototype);
+  const native={key:'native',entry:{},definition:{uri}};
+  const peer={key:'peer',entry:{clangd:'supplement'},definition:{uri}};
+  const matchSymbols=[peer,native];
+  const matches=matchSymbols.map((s,index)=>({index,label:s.key}));
+  const tab={history:[]};
+  Object.assign(c,{
+    state:{},tab,relationTabs:[tab],contextHistory:[],contextHistoryIndex:-1,analysisRevision:0,
+    nativePreviews:new WeakMap(),projectIndex:{semanticEnabled:()=>false},
+    contextState:{symbol:native,matchSymbols,matches,activeMatch:1,context:{availableViews:['declaration']}},
+    postState(){},publishSnapshot(){},updateStatusBar(){},panelStateFields(){return {};},
+    service:{async getContext(symbol,activeView){return {symbol,activeView,matches,activeMatch:1};}},
+  });
+  await c.setContextView('declaration');
+  c.contextLocked=true;
+  tab.preview=c.contextState;
+  c.discardDisabledOverlays();
+  assert.equal(tab.preview,c.contextState);
+  assert.equal(c.contextState.symbol,native);
+  assert.equal(c.contextState.view,'declaration');
+  assert.deepEqual(c.contextState.matchSymbols,[native]);
+  for (const state of [c.contextState,c.contextState.context]) {
+    assert.equal(state.activeMatch,0);
+    assert.deepEqual(state.matches,[{index:0,label:'native'}]);
+  }
+  assert.equal(matches[1].index,1);
+});
+
+test('a manual supplemental selection restores a locked native tree without its overlay sites',async()=>{
+  const {SourceOnsightController}=load('controller',{},{
+    './relationBuilder':{availableModesFor:()=>[{value:'callers'}]},
+  });
+  const c=Object.create(SourceOnsightController.prototype);
+  const native={key:'native',entry:{},definition:{uri}};
+  const peer={key:'peer',entry:{clangd:'supplement'},definition:{uri}};
+  const tree={root:{symbol:native},mode:'callers',depth:2};
+  const tab={root:native,tree,history:[],mode:'callers',depth:2};
+  let restored;
+  Object.assign(c,{
+    state:{},tab,relationTabs:[tab],contextHistory:[],analysisRevision:0,treeViews:new WeakMap([[tree,{}]]),
+    nativePreviews:new WeakMap(),nativeTrees:new WeakMap(),projectIndex:{semanticEnabled:()=>false},
+    contextState:{symbol:native,matchSymbols:[native,peer],matches:[],activeMatch:0,context:{}},
+    panes:{relation:true},cancelPendingAnalysis(){},publishSnapshot(){},supplementTree(){},
+    service:{async findDeclarationFromReferences(){}},
+    builder:{async build(symbol){return {root:{symbol}};},restoreNative(t){restored=t;return true;}},
+  });
+  await c.selectMatch(1);
+  assert.equal(tab.root,peer);
+  tab.locked=true;
+  c.discardDisabledOverlays();
+  assert.equal(tab.locked,true);
+  assert.equal(tab.root,native);
+  assert.equal(tab.tree,tree);
+  assert.equal(restored,tree);
+  assert.equal(c.treeViews.has(tree),false);
+  assert.equal(tab.history[tab.historyIndex].root,native);
 });
 
 test('a view hidden during the debounce retries at the same position when shown again',async t=>{
