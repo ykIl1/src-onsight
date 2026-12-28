@@ -11,7 +11,9 @@
     loadingBar: $('loading-bar'),
     providerState: $('provider-state'),
     trackingState: $('tracking-state'),
+    navigationWrap: $('navigation-wrap'),
     navigationMode: $('navigation-mode'),
+    navigationStatus: $('navigation-status'),
     verifyClangd: $('verify-clangd'),
     followButton: $('follow-button'),
     indexButton: $('index-button'),
@@ -225,15 +227,9 @@
     els.verifyClangd.disabled = !available;
     const value = available && verification.enabled ? 'clangd' : 'norn';
     if (mode.value !== value) { mode.value = value; }
-    mode.title = [
-      available ? (value === 'clangd' ? '已启用 clangd 语义补充。' : '当前仅使用 Norn。')
-        : verification?.reason || '未检测到可用的共享 clangd 服务。',
-      '仅 Norn（默认）使用内置工程索引，独立解析符号、引用和调用关系。',
-      'Norn + clangd 先显示 Norn 结果，再复用官方扩展的现有服务，按需补充 C/C++ 符号、引用和调用关系。',
-      '开启后，C/C++ 重命名需双方结果一致。关闭后仅使用 Norn，不会停止官方服务。',
-      '仅开启时需要确认，关闭立即生效。服务中断后回到仅 Norn，恢复后需手动开启。',
-    ].filter(Boolean).join('\n');
-    mode.setAttribute('aria-description', mode.title);
+    const status = available ? (value === 'clangd' ? '已启用 clangd 语义补充。' : '当前仅使用 Norn。')
+      : verification?.reason || '未检测到可用的共享 clangd 服务。';
+    if (els.navigationStatus.textContent !== status) { els.navigationStatus.textContent = status; }
   }
 
   function render() {
@@ -1282,6 +1278,15 @@
     }
   }
 
+  const allowModeHelp = () => els.navigationWrap.classList.remove('dismissed');
+  const dismissModeHelp = () => els.navigationWrap.classList.add('dismissed');
+  els.navigationWrap.addEventListener('pointerenter', allowModeHelp);
+  els.navigationWrap.addEventListener('pointerleave', dismissModeHelp);
+  els.navigationMode.addEventListener('focus', allowModeHelp);
+  // The native menu consumes Escape's keydown but returns keyup to the select.
+  els.navigationMode.addEventListener('keyup', (event) => {
+    if (event.key === 'Escape') { dismissModeHelp(); }
+  });
   els.navigationMode.addEventListener('change', () => {
     const { verification } = state;
     const value = els.navigationMode.value;
@@ -1416,6 +1421,8 @@
     }
   });
   document.addEventListener('keydown', (event) => {
+    // A stationary pointer over the select must not obscure the next Tab stop.
+    if (event.key === 'Escape' || event.key === 'Tab') { dismissModeHelp(); }
     if (event.key === 'Escape') {
       closeNodeMenu();
       window.getSelection().removeAllRanges();

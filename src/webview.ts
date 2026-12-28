@@ -90,11 +90,17 @@ export function getWebviewHtml(
       <div class="topbar-right">
         <span class="tracking-state" id="tracking-state" title="自动符号跟踪"></span>
         <div class="provider-state" id="provider-state" title="当前符号"></div>
-        <div class="select-wrap navigation-mode">
-          <select id="navigation-mode" aria-label="符号分析模式" disabled>
+        <div class="select-wrap navigation-mode" id="navigation-wrap">
+          <select id="navigation-mode" aria-label="符号分析模式" aria-describedby="navigation-help" disabled>
             <option value="norn" selected>仅 Norn</option>
             <option id="verify-clangd" value="clangd" disabled>Norn + clangd</option>
           </select>
+          <div id="navigation-help" role="tooltip" tabindex="-1">
+            <strong id="navigation-status"></strong>
+            <div><b>仅 Norn（默认）</b>：用内置索引解析符号、引用和调用关系。</div>
+            <div><b>Norn + clangd</b>：先显示 Norn 结果，再由官方扩展补充 C/C++ 符号、引用和调用关系。C/C++ 重命名需双方结果一致。</div>
+            <div>仅开启时需要确认，关闭立即生效，不会停止官方服务。服务中断后回到仅 Norn，恢复后需手动开启。</div>
+          </div>
         </div>
         <button class="tool-button" id="follow-button" type="button" title="跟随编辑器光标" aria-label="跟随编辑器光标" aria-pressed="true">
           <span class="tool-icon" aria-hidden="true">

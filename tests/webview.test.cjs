@@ -633,7 +633,10 @@ test('a single unlabelled dropdown explains semantic supplementation and enable-
   assert.match(setting.markdownDescription,/默认关闭.*关闭.*仅使用 Norn.*开启.*异步补充符号、引用与调用关系.*重命名.*仅开启时需要确认，关闭立即生效.*手动开启/s);
   for (const mode of [undefined,'both','context','relation']) {
     const p=page(mode), select=p.node('navigation-mode'), clangd=p.node('verify-clangd');
-    assert.match(p.html,/<select id="navigation-mode" aria-label="符号分析模式" disabled>/);
+    const status=p.node('navigation-status');
+    assert.match(p.html,/<select id="navigation-mode" aria-label="符号分析模式" aria-describedby="navigation-help" disabled>/);
+    assert.match(p.html,/id="navigation-help" role="tooltip" tabindex="-1"/);
+    assert.match(p.html,/id="navigation-status".*仅 Norn（默认）.*先显示 Norn.*补充 C\/C\+\+ 符号、引用和调用关系.*重命名.*仅开启时需要确认，关闭立即生效.*手动开启/s);
     assert.doesNotMatch(p.html,/>导航<|校验暂停|value="offline"/);
     assert(p.html.indexOf('id="navigation-mode"') < p.html.indexOf('id="toolbar-extras"'));
     assert.match(p.html,/<option value="norn" selected>仅 Norn<\/option>/);
@@ -643,6 +646,8 @@ test('a single unlabelled dropdown explains semantic supplementation and enable-
     const root='file:///first', reason='官方 clangd 服务未就绪';
     const ready={root,enabled:false,available:true};
     assert.equal(select.disabled,true);
+    assert.match(status.textContent,/未检测到可用/);
+    assert.equal(select.title,undefined);
     assert.equal(select.value,'norn');
     assert.equal(clangd.disabled,true);
     choose('clangd');
@@ -653,29 +658,52 @@ test('a single unlabelled dropdown explains semantic supplementation and enable-
       send({...ready,available:false,reason});
       assert.equal(select.value,'norn');
       assert.equal(clangd.disabled,true);
-      assert(select.title.includes(reason));
-      assert.equal(select['aria-description'],select.title);
+      assert.equal(status.textContent,reason);
       choose('clangd');
       assert.equal(select.value,'norn');
       assert.equal(p.sent.length,0);
       send(ready);
       assert.equal(select.disabled,false);
       assert.equal(clangd.disabled,false);
-      assert.match(select.title,/仅 Norn（默认）.*先显示 Norn.*补充 C\/C\+\+ 符号、引用和调用关系.*重命名.*仅开启时需要确认，关闭立即生效.*手动开启/s);
-      assert(!select.title.includes(reason));
+      assert.equal(status.textContent,'当前仅使用 Norn。');
       choose('norn');
       choose('clangd');
       assert.equal(select.value,'norn');
       assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setVerification',enabled:true,root}]);
       send({...ready,enabled:true});
       assert.equal(select.value,'clangd');
-      assert.match(select.title,/已启用 clangd 语义补充/);
+      assert.match(status.textContent,/已启用 clangd 语义补充/);
       choose('clangd');
       choose('norn');
       assert.equal(select.value,'clangd');
       assert.deepEqual(p.sent.splice(0),[{fromTab:undefined,type:'setVerification',enabled:false,root}]);
     }
   }
+});
+
+test('mode help can be dismissed with or without a native menu and reopens without changing modes',()=>{
+  const p=page(), wrap=p.node('navigation-wrap'), select=p.node('navigation-mode');
+  p.window.getSelection=()=>({removeAllRanges(){}});
+  const dismissed=()=>wrap.classList.contains('dismissed');
+  wrap.pointerenter();
+  p.document.keydown({key:'Escape'});
+  assert(dismissed());
+  wrap.pointerleave();
+  wrap.pointerenter();
+  assert(!dismissed());
+  p.receive({type:'state',state:{verification:{root:'file:///project',available:true,enabled:true}}});
+  select.keyup({key:'Escape'}); // The native menu consumed keydown.
+  assert(dismissed());
+  select.focus();
+  assert(!dismissed());
+  p.document.keydown({key:'Tab'});
+  assert(dismissed());
+  select.focus();
+  assert(!dismissed());
+  wrap.pointerleave();
+  assert(dismissed());
+  assert.equal(select.value,'clangd');
+  assert.deepEqual(p.sent,[]);
 });
 
 test('a lost service has no third mode and a recovered client needs an explicit opt-in',()=>{
@@ -688,8 +716,8 @@ test('a lost service has no third mode and a recovered client needs an explicit 
   assert.equal(select.disabled,false);
   assert.equal(select.value,'norn');
   assert.equal(clangd.disabled,true);
-  assert(select.title.includes(offline.reason));
-  assert.match(select.title,/恢复后需手动开启/);
+  assert.equal(p.node('navigation-status').textContent,offline.reason);
+  assert.match(p.html,/恢复后需手动开启/);
   for(const value of ['norn','clangd','offline','unknown']) {
     select.value=value;
     select.change();
