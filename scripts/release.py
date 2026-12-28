@@ -36,7 +36,7 @@ def verify(package, path):
         if identity is None or any(identity.get(k) != v for k, v in expected.items()):
             raise ValueError(f"Unexpected VSIX identity, expected {expected}")
         for file in (
-            "package.json", "bin/source-onsight-engine.exe", "dist/extension.js",
+            "package.json", "bin/source-onsight-engine.exe", "bin/panel-hover.exe", "dist/extension.js",
             "media/webview.js", "media/relationGraph.js", "media/webview.css",
             "media/symbols.js", "media/symbols.css", "media/fileSymbols.js",
             "NOTICE", "licenses/THIRD_PARTY_NOTICES.txt",

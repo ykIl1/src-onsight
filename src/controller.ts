@@ -42,6 +42,7 @@ import {
 } from './symbolService';
 import { getWebviewHtml } from './webview';
 import { FloatingViews } from './floatingViews';
+import { PanelTitleHover } from './panelTitleHover';
 import { ToolbarShortcuts } from './shortcuts';
 import { fileNameFromUri } from './core';
 import { ProjectIndex, type IndexDelta } from './projectIndex';
@@ -94,6 +95,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   private view: vscode.WebviewView | undefined;
   private webviewReady = false;
   private readonly windows: FloatingViews;
+  private readonly titleHover: PanelTitleHover;
   private readonly shortcuts: ToolbarShortcuts;
   private readonly panes: PanelState['panes'];
   private get viewVisible(): boolean {
@@ -156,6 +158,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     this.verificationDocument = this.lastEditor?.document;
 
     this.log = vscode.window.createOutputChannel('Source Onsight');
+    this.titleHover = new PanelTitleHover(context.extensionPath, this.log);
     this.projectIndex = new ProjectIndex(context, this.log,confirmEnable);
     this.service = new SymbolService(this.projectIndex);
     this.builder = new RelationBuilder(this.service, readConfig);
@@ -192,6 +195,8 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
 
     this.disposables.push(
       this.windows,
+      this.titleHover,
+      vscode.window.onDidChangeWindowState(() => this.updateTitleHover()),
       this.shortcuts,
       this.statusContext,
       this.statusRelation,
@@ -314,6 +319,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       webviewView.webview.onDidReceiveMessage((message: WebviewMessage) => this.receiveMessage(message)),
       webviewView.onDidChangeVisibility(() => {
         if (!webviewView.visible) {
+          this.updateTitleHover();
           this.windows.resetState(webviewView.webview);
           if (!this.viewVisible) { this.cancelSupplement(); }
           return;
@@ -328,6 +334,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         if (this.view === webviewView) {
           this.view = undefined;
           this.webviewReady = false;
+          this.titleHover.dispose();
         }
       }),
     );
@@ -2205,7 +2212,16 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     this.windows.showState(this.state);
     if (this.view?.visible && this.webviewReady) {
       this.windows.sendState(this.view.webview, this.state, this.windows.dockLayout);
+      this.updateTitleHover();
     }
+  }
+
+  private updateTitleHover(): void {
+    const layout = this.windows.dockLayout;
+    const hasContext = this.panes.context && this.state.context && (layout === 'both' || layout === 'context');
+    const hasRelation = this.panes.relation && this.state.relation && (layout === 'both' || layout === 'relation');
+    const enabled = !this.disposed && this.webviewReady && this.state.autoHideToolbar && (hasContext || hasRelation);
+    this.titleHover.update(enabled ? this.view : undefined);
   }
 
   private flushPendingFocus(): void {

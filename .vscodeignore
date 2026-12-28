@@ -8,3 +8,4 @@
 !media/**
 !dist/extension.js
 !bin/source-onsight-engine.exe
+!bin/panel-hover.exe

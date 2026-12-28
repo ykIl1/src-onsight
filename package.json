@@ -196,7 +196,7 @@
       },
       {
         "command": "source-onsight.enableToolbarAutoHide",
-        "title": "自动隐藏工具栏（悬停在面板上沿时显示）",
+        "title": "自动隐藏工具栏（悬停在标签栏空白处或面板上沿时显示）",
         "category": "Source Onsight",
         "icon": "$(pinned)"
       },
@@ -739,7 +739,7 @@
           "type": "boolean",
           "scope": "application",
           "default": false,
-          "description": "自动隐藏停靠面板的工具栏、Context 标题和切换栏、Relation 标签和选项。鼠标悬停在面板上沿时显示，不影响独立窗口。"
+          "description": "自动隐藏停靠面板的工具栏、Context 标题和切换栏、Relation 标签和选项。悬停在面板上沿或 Windows 本地窗口中标签栏的空白处时显示，不影响独立窗口。"
         },
         "source-onsight.contextLineNumbers": {
           "order": 1,
@@ -892,7 +892,7 @@
   },
   "scripts": {
     "engine": "node scripts/engine.cjs",
-    "compile": "esbuild src/extension.ts --bundle --platform=node --target=node18 --external:vscode --alias:jsonc-parser=jsonc-parser/lib/esm/main.js --outfile=dist/extension.js",
+    "compile": "node scripts/build-panel-hover.cjs && esbuild src/extension.ts --bundle --platform=node --target=node18 --external:vscode --alias:jsonc-parser=jsonc-parser/lib/esm/main.js --outfile=dist/extension.js",
     "check": "tsc --noEmit",
     "vscode:prepublish": "npm run check && npm run compile",
     "test": "python tests/regression.py && node --test \"tests/*.test.cjs\"",

@@ -402,4 +402,6 @@ export interface HostStateMessage {
 }
 
 export type HostMessage = HostStateMessage | HostFocusPaneMessage
+  | { type: 'resetToolbarHover' }
+  | { type: 'panelTitleHover'; inside: boolean }
   | { type: 'indexStatus'; status: import('./indexCoverage').IndexStatus };

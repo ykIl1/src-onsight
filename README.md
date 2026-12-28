@@ -105,7 +105,9 @@ int main(void) {
 
 在底部面板的标签栏上右键，选择 **对齐面板 → 两端对齐**（Align Panel → Justify），面板就能横跨两侧边栏下方。这个布局由编辑器管理，终端等其他底部标签也会一起变宽。
 
-Source Onsight 的工具栏默认固定。点击面板右上角 **「…」旁的图钉**，可自动隐藏顶部工具栏、Context 标题和切换栏、Relation 标签和选项。将鼠标停在面板上沿的短横线处，或用 `Tab` 聚焦工具栏，即可临时展开；再次点击图钉恢复常显。此设置（`source-onsight.autoHideToolbar`）会保留，不影响弹出的独立窗口。
+Source Onsight 的工具栏默认固定。点击面板右上角 **「…」旁的图钉**，可自动隐藏顶部工具栏、Context 标题和切换栏、Relation 标签和选项。再次点击图钉恢复常显。此设置（`source-onsight.autoHideToolbar`）会保留，不影响弹出的独立窗口。
+
+在 Windows 本地窗口中，选中 Source Onsight 后，将鼠标停在**底部标签与图钉之间的空白处**即可展开，然后直接移入工具栏操作。也可以悬停在面板上沿的短横线处，或用 `Tab` 聚焦工具栏。
 
 **需要打开 clangd 吗？**
 

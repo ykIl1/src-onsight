@@ -1156,13 +1156,41 @@
   const toolbarSelector = '.topbar, .pane-tools';
   let autoHide = false;
   let toolbarTimer;
+  let overPanelTitle = false;
+  let overTools = false;
 
   function setToolbarAutoHide(enabled) {
     if (enabled === autoHide) { return; }
     autoHide = enabled;
-    window.clearTimeout(toolbarTimer);
     els.app.classList.toggle('auto-hide', enabled);
+    resetToolbarHover();
+  }
+
+  function resetToolbarHover() {
+    overPanelTitle = overTools = false;
+    window.clearTimeout(toolbarTimer);
     closeToolbar();
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && autoHide) { resetToolbarHover(); }
+  });
+
+  function scheduleToolbar(open) {
+    window.clearTimeout(toolbarTimer);
+    if (open) {
+      toolbarTimer = window.setTimeout(() => els.app.classList.add('toolbar-open'), 130);
+    } else {
+      toolbarTimer = window.setTimeout(closeToolbar, 180);
+    }
+  }
+
+  // The title bar and webview deliver events on separate queues. A late
+  // leave from the title must not close a toolbar already under the pointer.
+  function panelTitleHover(inside) {
+    if (!autoHide || document.hidden || overPanelTitle === inside) { return; }
+    overPanelTitle = inside;
+    if (!overTools) { scheduleToolbar(inside); }
   }
 
   function closeToolbar() {
@@ -1190,9 +1218,10 @@
   for (const area of [edge, topbar, $('context-tools'), $('relation-tools')]) {
     area.addEventListener('pointerenter', event => {
       if (!autoHide || event.buttons) { return; }
+      overTools = true;
       window.clearTimeout(toolbarTimer);
       if (area === edge && !event.relatedTarget?.closest?.(toolbarSelector)) {
-        toolbarTimer = window.setTimeout(() => els.app.classList.add('toolbar-open'), 130);
+        scheduleToolbar(true);
       }
     });
     // Tab can reveal the controls under a stationary pointer. Only take over
@@ -1204,8 +1233,8 @@
     }
     area.addEventListener('pointerleave', () => {
       if (!autoHide) { return; }
-      window.clearTimeout(toolbarTimer);
-      toolbarTimer = window.setTimeout(closeToolbar, 180);
+      overTools = false;
+      if (!overPanelTitle) { scheduleToolbar(false); }
     });
   }
 
@@ -1395,6 +1424,14 @@
   window.addEventListener('message', (event) => {
     const message = event.data;
     if (!message || typeof message !== 'object') {
+      return;
+    }
+    if (message.type === 'resetToolbarHover') {
+      if (autoHide) { resetToolbarHover(); }
+      return;
+    }
+    if (message.type === 'panelTitleHover') {
+      panelTitleHover(message.inside === true);
       return;
     }
     if (message.type === 'indexStatus') {

@@ -133,6 +133,8 @@ npm run package
 
 `npm run engine` 构建 Rust 后端并生成依赖许可清单。`npm test` 使用临时样例目录验证 CLI 与 LSP。宿主测试也使用独立的用户数据目录和扩展目录。可运行 `pwsh -File tests/host.ps1 -CodePath "D:\tools\VSCode\Code.exe"` 指定便携版本。调试时可在源码目录按 F5 启动扩展开发宿主。
 
+Windows 上 `npm run compile` 同时使用系统 .NET Framework 4.x 的 `csc.exe` 和 WPF 辅助功能库构建 `bin/panel-hover.exe`。底部标签栏在 Webview 外，只有在本地编辑器处于前台、面板可见且启用自动隐藏时才需要该程序。它通过 Windows UI Automation 识别当前标签栏与按钮的边界，仅向插件发送进入或离开信号。若辅助功能不可用，面板上沿和键盘入口仍然有效。
+
 默认宿主测试覆盖未安装官方扩展的情形。验证共享服务时，指定已有的官方扩展目录，在隔离的 VS Code 用户配置中运行以下命令。测试用的 `-ClangdPath` 只传给官方扩展，若 `clangd.exe` 在 PATH 中可省略。测试覆盖开启确认与取消、直接关闭、重载运算符、宏生成符号、引用与双向调用、未保存编辑、重命名预览，以及停服后手动重新启用。
 
 ```powershell

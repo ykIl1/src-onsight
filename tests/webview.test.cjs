@@ -313,6 +313,126 @@ test('toolbar waits for edge hover, bridges panes and cancels pending timers on 
   }
 });
 
+test('title detection starts only when data is visible in the dock',()=>{
+  const {SourceOnsightController}=load('../src/controller.ts',{});
+  const c=Object.create(SourceOnsightController.prototype);
+  const updates=[];
+  Object.assign(c,{
+    view:{visible:true},webviewReady:true,panes:{context:true,relation:true},
+    windows:{dockLayout:'both'},state:{autoHideToolbar:true},titleHover:{update:v=>updates.push(v)},
+  });
+  c.updateTitleHover();
+  c.state.context={};
+  c.updateTitleHover();
+  c.windows.dockLayout='relation';
+  c.updateTitleHover();
+  c.state.relation={};
+  c.updateTitleHover();
+  c.state.autoHideToolbar=false;
+  c.updateTitleHover();
+  assert.deepEqual(updates,[undefined,c.view,undefined,c.view,undefined]);
+});
+
+test('native title watcher follows the focused dock and drops stale reports', {skip:process.platform!=='win32'},()=>{
+  const {EventEmitter}=require('node:events');
+  const {PassThrough}=require('node:stream');
+  const children=[], messages=[], logs=[];
+  const api={window:{state:{focused:true}},env:{}};
+  const {PanelTitleHover}=load('../src/panelTitleHover.ts',api,{
+    'node:child_process':{spawn(file,args,opts) {
+      assert(file.endsWith('bin\\panel-hover.exe'));
+      assert.deepEqual(args,[String(process.ppid)]);
+      assert(opts.windowsHide);
+      const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()});
+      children.push(child);
+      return child;
+    }},
+  });
+  const watcher=new PanelTitleHover('D:\\ext',{appendLine:text=>logs.push(text)});
+  const view={visible:false,webview:{postMessage:m=>messages.push(m)}};
+  watcher.update(view);
+  view.visible=true;
+  api.env.remoteName='ssh-remote';
+  watcher.update(view);
+  assert.equal(children.length,0);
+  api.env.remoteName=undefined;
+  watcher.update(view);
+  watcher.update(view);
+  assert.equal(children.length,1);
+  assert.deepEqual(messages.shift(),{type:'resetToolbarHover'});
+  children[0].stdout.write('1\r\n1\r\n');
+  api.window.state.focused=false;
+  watcher.update(view);
+  assert(children[0].stdin.writableEnded);
+  assert.deepEqual(messages,[{type:'panelTitleHover',inside:true},{type:'panelTitleHover',inside:false}]);
+  api.window.state.focused=true;
+  watcher.update(view);
+  assert.deepEqual(messages.pop(),{type:'resetToolbarHover'});
+  children[0].stdout.write('1\n');
+  children[0].emit('exit');
+  assert.equal(messages.length,2);
+  children[1].stdout.write('1\n');
+  children[1].emit('error',Error('unavailable'));
+  assert.deepEqual(messages.map(m=>m.inside),[true,false,true,false]);
+  assert.equal(logs.length,1);
+  watcher.update(view);
+  assert.equal(children.length,2,'failed helper must not respawn for every render');
+  watcher.dispose();
+});
+
+test('native title hover bridges into docked controls, ignores quick passes, hidden and floating views',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const context={languageId:'c',lines:[{line:0,text:'int x;'}],matches:[],
+    availableViews:['definition'],activeView:'definition',startLine:0,endLine:0,targetStartLine:0,targetEndLine:0};
+  for (const mode of [undefined,'both','context']) {
+    const p=page(mode);
+    const show=enabled=>p.receive({type:'state',display:'context',state:{context,autoHideToolbar:enabled}});
+    const title=inside=>p.receive({type:'panelTitleHover',inside});
+    const open=()=>p.node('app').classList.contains('toolbar-open');
+    show(true);
+    title(true);
+    t.mock.timers.tick(80);
+    title(false);
+    t.mock.timers.tick(300);
+    assert(!open());
+    title(true);
+    t.mock.timers.tick(150);
+    assert.equal(open(),!mode);
+    if (mode) { continue; }
+    const bar=p.node('topbar');
+    bar.pointerenter({});
+    title(false);
+    t.mock.timers.tick(300);
+    assert(open(),'delayed title leave must not hide the controls');
+    bar.pointerleave();
+    t.mock.timers.tick(90);
+    title(true);
+    t.mock.timers.tick(300);
+    assert(open(),'returning to the title cancels dismissal');
+    title(false);
+    t.mock.timers.tick(200);
+    assert(!open());
+    title(true);
+    p.document.hidden=true;
+    p.document.visibilitychange();
+    t.mock.timers.tick(300);
+    assert(!open());
+    p.document.hidden=false;
+    title(true);
+    t.mock.timers.tick(150);
+    assert(open());
+    p.receive({type:'resetToolbarHover'});
+    assert(!open(),'a retained webview must reset even without visibilitychange');
+    title(true);
+    t.mock.timers.tick(150);
+    assert(open());
+    show(false);
+    title(true);
+    t.mock.timers.tick(300);
+    assert(!open());
+  }
+});
+
 test('one panel search per scope, matching shortcuts and commands in every window',async()=>{
   const title = contributes.menus['view/title'];
   assert(title.some(item=>item.command==='source-onsight.findFileSymbol' && item.when.includes('fileSymbols')));
