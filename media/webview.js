@@ -242,6 +242,8 @@
     const display = renderPanes();
     const data = display === 'context' ? Boolean(state.context)
       : display === 'relation' ? Boolean(state.relation) : hasData();
+    setToolbarAutoHide(state.autoHideToolbar === true && document.body.dataset.floating === 'false' &&
+      display !== 'none' && data);
     document.body.classList.toggle('maximized', Boolean(state.maximized && state.relation));
     const busy = Boolean(state.loading);
     els.app.classList.toggle('is-empty', !data);
@@ -1148,9 +1150,67 @@
 
   /* ------------------------------------------------------------- events */
 
+  const topbar = $('topbar');
+  const edge = $('toolbar-edge');
+  const extras = $('toolbar-extras');
+  const toolbarSelector = '.topbar, .pane-tools';
+  let autoHide = false;
+  let toolbarTimer;
+
+  function setToolbarAutoHide(enabled) {
+    if (enabled === autoHide) { return; }
+    autoHide = enabled;
+    window.clearTimeout(toolbarTimer);
+    els.app.classList.toggle('auto-hide', enabled);
+    closeToolbar();
+  }
+
+  function closeToolbar() {
+    els.app.classList.remove('toolbar-open');
+    // A mouse click leaves focus on the button. Don't let the next keystroke
+    // reopen or activate a hidden control. Keyboard focus and open menus keep
+    // the toolbar interactive via CSS.
+    const focused = document.activeElement;
+    if (focused?.closest(toolbarSelector) && window.getComputedStyle(topbar).pointerEvents === 'none') {
+      focused.blur();
+    }
+  }
+
+  // Tab into the code or graph must reveal the focused control even when
+  // the pointer hasn't left the overlaid toolbar.
+  els.app.addEventListener('focusin', ({ target }) => {
+    if (!autoHide || target.closest(toolbarSelector) || !target.matches(':focus-visible')) { return; }
+    window.clearTimeout(toolbarTimer);
+    if (extras.matches(':popover-open')) { extras.hidePopover(); }
+    closeToolbar();
+  });
+
+  // Ignore quick passes from the editor; allow crossing the splitter between
+  // the two sets of controls without closing them.
+  for (const area of [edge, topbar, $('context-tools'), $('relation-tools')]) {
+    area.addEventListener('pointerenter', event => {
+      if (!autoHide || event.buttons) { return; }
+      window.clearTimeout(toolbarTimer);
+      if (area === edge && !event.relatedTarget?.closest?.(toolbarSelector)) {
+        toolbarTimer = window.setTimeout(() => els.app.classList.add('toolbar-open'), 130);
+      }
+    });
+    // Tab can reveal the controls under a stationary pointer. Only take over
+    // from keyboard navigation when the user actually moves the pointer.
+    if (area !== edge) {
+      area.addEventListener('pointermove', () => {
+        if (autoHide && !els.app.classList.contains('toolbar-open')) { els.app.classList.add('toolbar-open'); }
+      });
+    }
+    area.addEventListener('pointerleave', () => {
+      if (!autoHide) { return; }
+      window.clearTimeout(toolbarTimer);
+      toolbarTimer = window.setTimeout(closeToolbar, 180);
+    });
+  }
+
   // Keep one set of controls (including live index status) across both layouts.
   const compactToolbar = window.matchMedia('(max-width: 740px)');
-  const extras = $('toolbar-extras');
   function layoutToolbar() {
     $('toolbar-more').hidden = !compactToolbar.matches;
     extras.popover = compactToolbar.matches ? 'auto' : null;
@@ -1296,6 +1356,10 @@
     const observer = new ResizeObserver(scheduleContextPaint);
     observer.observe(els.codeScroll);
     observer.observe(lineMeasure);
+    // On narrow panels the top bar wraps to two or three rows.
+    new ResizeObserver(() => {
+      els.app.style.setProperty('--si-toolbar-bottom', `${topbar.offsetHeight}px`);
+    }).observe(topbar);
   }
   els.codeTable.addEventListener('click', (event) => {
     const row = event.target.closest('.code-line');

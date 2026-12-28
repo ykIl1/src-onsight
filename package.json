@@ -195,6 +195,18 @@
         "icon": "$(layout-panel)"
       },
       {
+        "command": "source-onsight.enableToolbarAutoHide",
+        "title": "自动隐藏工具栏（悬停在面板上沿时显示）",
+        "category": "Source Onsight",
+        "icon": "$(pinned)"
+      },
+      {
+        "command": "source-onsight.pinToolbar",
+        "title": "固定工具栏（关闭自动隐藏）",
+        "category": "Source Onsight",
+        "icon": "$(pin)"
+      },
+      {
         "command": "source-onsight.refresh",
         "title": "刷新当前符号",
         "category": "Source Onsight",
@@ -422,6 +434,14 @@
           "command": "source-onsight.open"
         },
         {
+          "command": "source-onsight.enableToolbarAutoHide",
+          "when": "!config.source-onsight.autoHideToolbar"
+        },
+        {
+          "command": "source-onsight.pinToolbar",
+          "when": "config.source-onsight.autoHideToolbar"
+        },
+        {
           "command": "source-onsight.refresh",
           "when": "editorTextFocus"
         },
@@ -496,6 +516,16 @@
           "command": "source-onsight.collapseFileSymbols",
           "when": "view == source-onsight.fileSymbols",
           "group": "navigation@3"
+        },
+        {
+          "command": "source-onsight.enableToolbarAutoHide",
+          "when": "view == source-onsight.contextRelation && !config.source-onsight.autoHideToolbar",
+          "group": "navigation@1"
+        },
+        {
+          "command": "source-onsight.pinToolbar",
+          "when": "view == source-onsight.contextRelation && config.source-onsight.autoHideToolbar",
+          "group": "navigation@1"
         },
         {
           "command": "source-onsight.checkForUpdates",
@@ -703,6 +733,13 @@
           "type": "boolean",
           "default": false,
           "description": "光标变化时自动打开底部面板。关闭时只在面板已经可见或手动打开时更新。"
+        },
+        "source-onsight.autoHideToolbar": {
+          "order": 1,
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "description": "自动隐藏停靠面板的工具栏、Context 标题和切换栏、Relation 标签和选项。鼠标悬停在面板上沿时显示，不影响独立窗口。"
         },
         "source-onsight.contextLineNumbers": {
           "order": 1,

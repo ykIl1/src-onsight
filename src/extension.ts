@@ -37,6 +37,10 @@ export function activate(context: vscode.ExtensionContext): void {
   register('source-onsight.open', async () => {
     await controller.openPanel(undefined, true);
   });
+  const setToolbarAutoHide = (enabled: boolean) => vscode.workspace
+    .getConfiguration('source-onsight').update('autoHideToolbar', enabled, vscode.ConfigurationTarget.Global);
+  register('source-onsight.enableToolbarAutoHide', () => setToolbarAutoHide(true));
+  register('source-onsight.pinToolbar', () => setToolbarAutoHide(false));
   register('source-onsight.detach', () => controller.detach('both'));
   register('source-onsight.detachContext', () => controller.detach('context'));
   register('source-onsight.detachRelation', () => controller.detach('relation'));

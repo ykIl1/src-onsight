@@ -201,6 +201,7 @@ export interface VerificationState {
 export interface PanelState {
   verification?: VerificationState;
   performanceLogging?: boolean;
+  autoHideToolbar?: boolean;
   indexStatus?: import('./indexCoverage').IndexStatus;
   shortcuts?: import('./shortcuts').ShortcutLabels;
   revision: number;

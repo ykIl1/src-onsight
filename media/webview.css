@@ -117,13 +117,79 @@ button:disabled {
   position: relative;
   z-index: 12;
   display: flex;
-  flex: 0 0 34px;
+  flex: 0 0 var(--si-topbar-height, 34px);
   align-items: center;
   gap: 6px;
   min-width: 0;
   padding: 0 8px 0 9px;
   border-bottom: 1px solid var(--si-border);
   background: color-mix(in srgb, var(--si-bg) 92%, var(--si-fg) 2%);
+}
+
+/* Keep the same controls in the tab order. Hovering overlays the panes
+   without resizing the code viewport or moving graph nodes under the mouse. */
+.pane-tools {
+  display: contents;
+}
+
+#toolbar-edge {
+  display: none;
+}
+
+.auto-hide {
+  --si-edge-height: 7px;
+}
+
+.auto-hide #toolbar-edge {
+  display: grid;
+  flex: 0 0 var(--si-edge-height);
+  place-items: center;
+}
+
+.auto-hide #toolbar-edge::after {
+  content: "";
+  width: 40px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--si-line-strong);
+}
+
+.auto-hide #toolbar-edge:hover::after {
+  background: var(--si-accent);
+}
+
+.auto-hide .pane {
+  position: relative;
+}
+
+.auto-hide .topbar,
+.auto-hide .pane-tools {
+  position: absolute;
+  inset: 0 0 auto;
+  background: var(--si-bg);
+  box-shadow: 0 3px 8px var(--vscode-widget-shadow, #0003);
+}
+
+.auto-hide .topbar {
+  min-height: var(--si-topbar-height, 34px);
+}
+
+.auto-hide .pane-tools {
+  display: flex;
+  flex-direction: column;
+  z-index: 11;
+  top: calc(var(--si-toolbar-bottom, 34px) - var(--si-edge-height));
+  max-height: calc(100vh - var(--si-toolbar-bottom, 34px));
+  overflow-y: auto;
+}
+
+.auto-hide:not(.toolbar-open):not(:has(
+  :is(.topbar, .pane-tools) :focus-visible,
+  #toolbar-extras:popover-open,
+  select:is(:open)
+)) :is(.topbar, .pane-tools) {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .brand {
@@ -2279,8 +2345,8 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 }
 
 @media (max-height: 260px) {
-  .topbar {
-    flex-basis: 30px;
+  .app-shell {
+    --si-topbar-height: 30px;
   }
 
   .pane-head {

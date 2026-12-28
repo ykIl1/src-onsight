@@ -354,6 +354,19 @@ async function suite(){
   const nodeScope=r.state.relation.nodeScope;
   assert.equal(typeof nodeScope,'number');
   assert.equal(r.state.relation.graph.maxNameLength,64);
+  assert.equal(r.state.autoHideToolbar,false);
+  try {
+    for (const [command,enabled] of [['enableToolbarAutoHide',true],['pinToolbar',false]]) {
+      await cmd(command);
+      const updated=await until(d=>d.state.autoHideToolbar===enabled);
+      assert.equal(v.workspace.getConfiguration('source-onsight').get('autoHideToolbar'),enabled);
+      assert.equal(updated.state.relation.treeId,treeId);
+      assert(updated.state.relation.locked);
+    }
+  } finally {
+    await relationConfig.update('autoHideToolbar',undefined,v.ConfigurationTarget.Global);
+  }
+  log('Toolbar pin commands update the dock without replacing a locked tree OK');
   try {
     await relationConfig.update('relationMaxNameLength',5,v.ConfigurationTarget.Workspace);
     const locked=await until(d=>d.state.relation?.graph.maxNameLength===5);

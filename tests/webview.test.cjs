@@ -20,7 +20,11 @@ const shortcuts = shortcutLabels(contributes.keybindings,'[]');
 
 // Run the actual page script with the IDs from the extension's HTML.
 class Element {
-  classList = {toggle(){},remove(){}};
+  classList = new class extends Set {
+    contains(name) { return this.has(name); }
+    remove(name) { this.delete(name); }
+    toggle(name,on=!this.has(name)) { if(on) this.add(name); else this.delete(name); return on; }
+  }();
   style = {setProperty(){},removeProperty(){}};
   dataset = {};
   children = [];
@@ -173,11 +177,13 @@ function page(mode) {
   document.body.dataset.host = mode ?? 'both';
   document.body.dataset.floating = String(Boolean(mode));
   window.matchMedia = () => media;
+  window.setTimeout = setTimeout;
+  window.clearTimeout = clearTimeout;
   const sent = [];
   const api = {getState(){},setState(){},postMessage:m=>sent.push(m)};
   new Function('document','window','acquireVsCodeApi',script)(document,window,()=>api);
   assert.equal(sent.shift().type,'ready');
-  return {html, sent, media, node:document.getElementById, receive:data=>window.message({data}),
+  return {html, sent, media, document, window, node:document.getElementById, receive:data=>window.message({data}),
     render:context=>window.message({data:{type:'state',state:{context},display:'context'}})};
 }
 
@@ -223,9 +229,92 @@ test('bookmark shortcuts only override editor defaults in supported source files
   assert.equal(binding('showBookmarks').when,binding('addBookmark').when);
 });
 
+test('only one pin action appears beside the native panel menu, with auto-hide off by default',()=>{
+  const key='source-onsight.autoHideToolbar';
+  const setting=contributes.configuration.properties[key];
+  assert.equal(setting.default,false);
+  assert.equal(setting.scope,'application');
+  const actions=contributes.menus['view/title'].filter(item=>
+    item.when.includes('contextRelation') && item.group.startsWith('navigation'));
+  assert.deepEqual(actions.map(item=>[item.command,item.when]),[
+    ['source-onsight.enableToolbarAutoHide',`view == source-onsight.contextRelation && !config.${key}`],
+    ['source-onsight.pinToolbar',`view == source-onsight.contextRelation && config.${key}`],
+  ]);
+  for (const item of actions) {
+    assert(contributes.commands.find(c=>c.command===item.command).icon);
+    assert.equal(contributes.menus.commandPalette.find(c=>c.command===item.command).when,item.when.split(' && ')[1]);
+  }
+});
+
+test('toolbar waits for edge hover, bridges panes and cancels pending timers on pin or close',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const context={languageId:'c',lines:[{line:0,text:'int x;'}],matches:[],
+    availableViews:['definition'],activeView:'definition',startLine:0,endLine:0,targetStartLine:0,targetEndLine:0};
+  for (const mode of [undefined,'both','context']) {
+    const p=page(mode), classes=p.node('app').classList;
+    const send=(autoHideToolbar,display='both')=>p.receive({type:'state',display,state:{context,autoHideToolbar}});
+    const open=()=>classes.has('toolbar-open');
+    const edge=p.node('toolbar-edge'), left=p.node('context-tools'), right=p.node('relation-tools');
+    p.receive({type:'state',state:{autoHideToolbar:true}});
+    assert(!classes.has('auto-hide'));
+    send(false);
+    assert(!classes.has('auto-hide'));
+    send(true);
+    assert.equal(classes.has('auto-hide'),!mode);
+    edge.pointerenter({});
+    edge.pointerleave();
+    t.mock.timers.tick(300);
+    assert(!open());
+    edge.pointerenter({buttons:1});
+    t.mock.timers.tick(300);
+    assert(!open());
+    edge.pointerenter({});
+    t.mock.timers.tick(150);
+    assert.equal(open(),!mode);
+    if (mode) { continue; }
+    edge.pointerleave();
+    left.pointerenter({});
+    left.pointerleave();
+    t.mock.timers.tick(100);
+    right.pointerenter({});
+    send(true);
+    t.mock.timers.tick(300);
+    assert(open());
+    let blurred=false;
+    p.document.activeElement={closest:()=>right,blur:()=>{blurred=true;}};
+    p.window.getComputedStyle=()=>({pointerEvents:'none'});
+    right.pointerleave();
+    t.mock.timers.tick(300);
+    assert(!open());
+    assert(blurred,'a hidden mouse-focused button must not react to the next key');
+    blurred=false;
+    p.window.getComputedStyle=()=>({pointerEvents:'auto'});
+    right.pointerenter({});
+    assert(!open(),'keyboard reveal under a stationary pointer must not latch the overlay');
+    right.pointermove();
+    assert(open());
+    right.pointerleave();
+    t.mock.timers.tick(300);
+    assert(!blurred,'keyboard focus and open menus stay interactive');
+    right.pointermove();
+    const tileButton={closest:()=>null,matches:selector=>selector===':focus-visible'};
+    p.document.activeElement=tileButton;
+    p.node('toolbar-extras').matches=()=>false;
+    p.node('app').focusin({target:tileButton});
+    assert(!open(),'Tab into a split graph must reveal the focused tile button');
+    edge.pointerenter({});
+    send(false);
+    send(true,'context');
+    t.mock.timers.tick(300);
+    assert(classes.has('auto-hide') && !open());
+    send(true,'none');
+    assert(!classes.has('auto-hide'));
+    assert.equal(p.sent.length,0);
+  }
+});
+
 test('one panel search per scope, matching shortcuts and commands in every window',async()=>{
   const title = contributes.menus['view/title'];
-  assert(!title.some(item=>item.when.includes('contextRelation') && item.group.startsWith('navigation')));
   assert(title.some(item=>item.command==='source-onsight.findFileSymbol' && item.when.includes('fileSymbols')));
   const calls = [];
   const {SourceOnsightController} = load('../src/controller.ts',{commands:{executeCommand:id=>calls.push(id)}});

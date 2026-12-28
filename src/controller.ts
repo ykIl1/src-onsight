@@ -2193,7 +2193,9 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       }
     }
     this.scheduleRefresh();
-    this.state.performanceLogging = vscode.workspace.getConfiguration('source-onsight').get<boolean>('performanceLogging', false);
+    const configuration = vscode.workspace.getConfiguration('source-onsight');
+    this.state.performanceLogging = configuration.get<boolean>('performanceLogging', false);
+    this.state.autoHideToolbar = configuration.get<boolean>('autoHideToolbar', false);
     this.state.indexStatus = this.projectIndex.indexStatus;
     this.state.shortcuts = this.shortcuts.labels;
     this.state.revision = this.analysisRevision;
