@@ -1955,12 +1955,13 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     }
   }
 
-  private panelStateFields(): Pick<PanelState, 'context' | 'relation' | 'arrangement' | 'maximized' | 'otherRelations'> {
+  private panelStateFields(): Pick<PanelState, 'context' | 'relation' | 'relationLocked' | 'arrangement' | 'maximized' | 'otherRelations'> {
     const config = readConfig();
     const tabs = this.relationTabsView();
     return {
       context: this.contextState ? this.toContextView(this.contextState, config) : undefined,
       relation: this.tab.tree ? this.toRelationView(this.tab.tree, this.tab, config, tabs) : undefined,
+      relationLocked: this.tab.locked,
       arrangement: this.arrangement,
       maximized: this.maximized,
       otherRelations: this.arrangement !== 'single' && !this.maximized

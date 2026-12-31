@@ -39,7 +39,7 @@ export function getWebviewHtml(
 <body data-display="${floating ?? 'both'}" data-host="${floating ?? 'both'}" data-floating="${Boolean(floating)}">
   <div class="app-shell" id="app">
     <div class="loading-bar" id="loading-bar" aria-hidden="true"></div>
-    <div id="toolbar-edge" aria-hidden="true"></div>
+    <div class="toolbar-edge" id="toolbar-edge" aria-hidden="true"></div>
 
     <header class="topbar" id="topbar">
       <div class="brand">
@@ -158,38 +158,38 @@ export function getWebviewHtml(
               <span class="context-file" id="context-file" hidden></span>
             </div>
             <div class="pane-head-meta">
+              <div class="segmented" id="context-views" role="group" aria-label="Context 内容" hidden>
+                <button class="seg-button" id="view-definition" data-context-view="definition" type="button">定义</button>
+                <button class="seg-button" id="view-declaration" data-context-view="declaration" type="button">声明</button>
+                <button class="seg-button" id="view-type" data-context-view="type" type="button">类型</button>
+              </div>
               <span class="match-nav" id="match-nav" hidden>
                 <button class="icon-button tiny" id="match-prev" type="button" title="上一个匹配">‹</button>
                 <span id="match-label">1 / 1</span>
                 <button class="icon-button tiny" id="match-next" type="button" title="下一个匹配">›</button>
               </span>
-              <button class="tool-button" data-detach="context" type="button" title="在独立窗口打开 Context" aria-label="弹出 Context">弹出 ↗</button>
-              <button class="icon-button" id="context-back" type="button" title="Context 后退">
-                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M9.8 3.2 5 8l4.8 4.8"/></svg>
-              </button>
-              <button class="icon-button" id="context-forward" type="button" title="Context 前进">
-                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="m6.2 3.2 4.8 4.8-4.8 4.8"/></svg>
-              </button>
-              <button class="icon-button" id="context-lock" type="button" title="锁定 Context">
-                <svg class="icon-lock" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2">
-                  <rect x="3.4" y="7" width="9.2" height="6.2" rx="1.3"/><path d="M5.3 7V5.3a2.7 2.7 0 0 1 5.4 0V7"/>
-                </svg>
-              </button>
-              <button class="icon-button" id="open-context-button" type="button" title="打开当前定义">
-                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2">
-                  <path d="M6.2 3.2H3.4v9.4h9.4V9.8"/><path d="M9.2 2.9h4v4M13 3.1 7.8 8.3"/>
-                </svg>
-              </button>
+              <button class="icon-button pane-more" id="context-more" type="button" popovertarget="context-actions" title="更多 Context 操作" aria-label="更多 Context 操作" hidden>…</button>
+              <div class="pane-actions" id="context-actions" role="group" aria-label="Context 操作">
+                <button class="tool-button" data-detach="context" type="button" title="在独立窗口打开 Context" aria-label="弹出 Context">弹出 ↗</button>
+                <button class="icon-button" id="context-back" type="button" title="Context 后退">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M9.8 3.2 5 8l4.8 4.8"/></svg>
+                </button>
+                <button class="icon-button" id="context-forward" type="button" title="Context 前进">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="m6.2 3.2 4.8 4.8-4.8 4.8"/></svg>
+                </button>
+                <button class="icon-button" id="context-lock" type="button" title="锁定 Context">
+                  <svg class="icon-lock" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2">
+                    <rect x="3.4" y="7" width="9.2" height="6.2" rx="1.3"/><path d="M5.3 7V5.3a2.7 2.7 0 0 1 5.4 0V7"/>
+                  </svg>
+                </button>
+                <button class="icon-button" id="open-context-button" type="button" title="打开当前定义">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2">
+                    <path d="M6.2 3.2H3.4v9.4h9.4V9.8"/><path d="M9.2 2.9h4v4M13 3.1 7.8 8.3"/>
+                  </svg>
+                </button>
+              </div>
               <button class="icon-button pane-close" data-close-pane="context" type="button" title="关闭 Context" aria-label="关闭 Context">×</button>
             </div>
-          </div>
-          <div class="context-viewbar" id="context-viewbar">
-            <div class="segmented" role="group" aria-label="Context 内容">
-              <button class="seg-button" id="view-definition" data-context-view="definition" type="button">定义</button>
-              <button class="seg-button" id="view-declaration" data-context-view="declaration" type="button">声明</button>
-              <button class="seg-button" id="view-type" data-context-view="type" type="button">类型</button>
-            </div>
-            <span class="type-name" id="type-name" hidden></span>
           </div>
         </div>
         <div class="context-body" id="context-body">
@@ -201,6 +201,7 @@ export function getWebviewHtml(
         </div>
         <footer class="pane-footer" id="context-footer" hidden>
           <span class="footer-summary" id="context-summary"></span>
+          <span class="type-name" id="type-name" hidden></span>
           <span class="footer-spacer"></span>
           <button class="text-button" id="copy-context-button" type="button" title="复制符号名称">复制名称</button>
           <button class="text-button" id="goto-button" type="button">打开定义</button>
@@ -213,65 +214,57 @@ export function getWebviewHtml(
 
       <section class="pane relation-pane" id="relation-pane" aria-label="Relation 窗口">
         <div class="pane-tools" id="relation-tools">
-          <div class="relation-tabs" id="relation-tabs">
-            <div class="relation-tab-list" id="relation-tab-list" role="tablist" aria-label="Relation 视图"></div>
-            <button class="relation-tab-add" id="new-relation-tab" type="button" title="新建 Relation 视图">+</button>
-            <div class="segmented arrangement" role="group" aria-label="视图排列方式">
-              <button class="seg-button" data-arrange="single" type="button" title="只显示活动视图">单视图</button>
-              <button class="seg-button" data-arrange="columns" type="button" title="左右并排显示所有视图">左右</button>
-              <button class="seg-button" data-arrange="rows" type="button" title="上下排列显示所有视图">上下</button>
-            </div>
-            <button class="icon-button" id="maximize-relation" type="button" title="最大化当前视图">⛶</button>
-          </div>
           <div class="pane-head relation-head">
             <div class="pane-heading">
               <span class="pane-kicker">RELATION</span>
               <span class="pane-title" id="relation-title">关系</span>
               <span class="symbol-badge muted" id="relation-kind-badge" hidden></span>
             </div>
+            <div class="relation-options">
+              <label class="select-wrap" title="关系类型">
+                <span class="option-label">关系</span>
+                <select id="relation-mode" aria-label="关系类型"></select>
+              </label>
+              <div class="depth-control" title="自动展开层级">
+                <span class="option-label">层级</span>
+                <button class="icon-button tiny" id="depth-minus" type="button" aria-label="减少层级">−</button>
+                <span class="depth-value" id="depth-value">1</span>
+                <button class="icon-button tiny" id="depth-plus" type="button" aria-label="增加层级">+</button>
+              </div>
+              <div class="relation-counts" id="relation-counts"></div>
+              <button class="text-button compact" id="expand-all-button" type="button" title="展开当前已加载的全部节点">展开</button>
+              <button class="text-button compact" id="collapse-all-button" type="button" title="收起全部节点">收起</button>
+            </div>
             <div class="pane-head-meta">
-              <button class="tool-button" data-detach="relation" type="button" title="在独立窗口打开 Relation" aria-label="弹出 Relation">弹出 ↗</button>
-              <button class="icon-button" id="relation-back" type="button" title="Relation 后退">
-                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M9.8 3.2 5 8l4.8 4.8"/></svg>
-              </button>
-              <button class="icon-button" id="relation-forward" type="button" title="Relation 前进">
-                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="m6.2 3.2 4.8 4.8-4.8 4.8"/></svg>
-              </button>
-              <button class="icon-button" id="relation-lock" type="button" title="锁定 Relation">
-                <svg class="icon-lock" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2">
-                  <rect x="3.4" y="7" width="9.2" height="6.2" rx="1.3"/><path d="M5.3 7V5.3a2.7 2.7 0 0 1 5.4 0V7"/>
-                </svg>
-              </button>
-              <button class="tool-button relation-refresh" id="relation-refresh-button" type="button">${refreshIcon}刷新</button>
-              <div class="layout-group" role="group" aria-label="布局">
-                <button class="icon-button layout-button" id="layout-horizontal" type="button" title="横向图">
-                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="6.2" width="3.2" height="3.6" rx=".8"/><rect x="10.8" y="2.2" width="3.2" height="3.6" rx=".8"/><rect x="10.8" y="10.2" width="3.2" height="3.6" rx=".8"/><path d="M5.2 8h2.8V4h2.8M8 8v4h2.8"/></svg>
+              <button class="icon-button pane-more" id="relation-more" type="button" popovertarget="relation-actions" title="更多 Relation 操作" aria-label="更多 Relation 操作" hidden>…</button>
+              <div class="pane-actions" id="relation-actions" role="group" aria-label="Relation 操作">
+                <button class="tool-button" data-detach="relation" type="button" title="在独立窗口打开 Relation" aria-label="弹出 Relation">弹出 ↗</button>
+                <button class="icon-button" id="relation-back" type="button" title="Relation 后退">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M9.8 3.2 5 8l4.8 4.8"/></svg>
                 </button>
-                <button class="icon-button layout-button" id="layout-vertical" type="button" title="纵向图">
-                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="6.2" y="2" width="3.6" height="3.2" rx=".8"/><rect x="2.2" y="10.8" width="3.6" height="3.2" rx=".8"/><rect x="10.2" y="10.8" width="3.6" height="3.2" rx=".8"/><path d="M8 5.2v2.8H4v2.8M8 8h4v2.8"/></svg>
+                <button class="icon-button" id="relation-forward" type="button" title="Relation 前进">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="m6.2 3.2 4.8 4.8-4.8 4.8"/></svg>
                 </button>
-                <button class="icon-button layout-button" id="layout-outline" type="button" title="轮廓列表">
-                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3 4h1M6 4h7M5 8h1M8 8h5M5 12h1M8 12h5"/></svg>
+                <button class="icon-button" id="relation-lock" type="button" title="锁定 Relation">
+                  <svg class="icon-lock" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2">
+                    <rect x="3.4" y="7" width="9.2" height="6.2" rx="1.3"/><path d="M5.3 7V5.3a2.7 2.7 0 0 1 5.4 0V7"/>
+                  </svg>
                 </button>
+                <button class="tool-button relation-refresh" id="relation-refresh-button" type="button">${refreshIcon}刷新</button>
+                <div class="layout-group" role="group" aria-label="布局">
+                  <button class="icon-button layout-button" id="layout-horizontal" type="button" title="横向图">
+                    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="6.2" width="3.2" height="3.6" rx=".8"/><rect x="10.8" y="2.2" width="3.2" height="3.6" rx=".8"/><rect x="10.8" y="10.2" width="3.2" height="3.6" rx=".8"/><path d="M5.2 8h2.8V4h2.8M8 8v4h2.8"/></svg>
+                  </button>
+                  <button class="icon-button layout-button" id="layout-vertical" type="button" title="纵向图">
+                    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="6.2" y="2" width="3.6" height="3.2" rx=".8"/><rect x="2.2" y="10.8" width="3.6" height="3.2" rx=".8"/><rect x="10.2" y="10.8" width="3.6" height="3.2" rx=".8"/><path d="M8 5.2v2.8H4v2.8M8 8h4v2.8"/></svg>
+                  </button>
+                  <button class="icon-button layout-button" id="layout-outline" type="button" title="轮廓列表">
+                    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3 4h1M6 4h7M5 8h1M8 8h5M5 12h1M8 12h5"/></svg>
+                  </button>
+                </div>
               </div>
               <button class="icon-button pane-close" data-close-pane="relation" type="button" title="关闭 Relation，保留所有标签" aria-label="关闭 Relation">×</button>
             </div>
-          </div>
-          <div class="relation-options">
-            <label class="select-wrap" title="关系类型">
-              <span class="option-label">关系</span>
-              <select id="relation-mode"></select>
-            </label>
-            <div class="depth-control" title="自动展开层级">
-              <span class="option-label">层级</span>
-              <button class="icon-button tiny" id="depth-minus" type="button">−</button>
-              <span class="depth-value" id="depth-value">1</span>
-              <button class="icon-button tiny" id="depth-plus" type="button">+</button>
-            </div>
-            <div class="relation-counts" id="relation-counts"></div>
-            <span class="footer-spacer"></span>
-            <button class="text-button compact" id="expand-all-button" type="button" title="展开当前已加载的全部节点">展开</button>
-            <button class="text-button compact" id="collapse-all-button" type="button" title="收起全部节点">收起</button>
           </div>
         </div>
         <div class="relation-body" id="relation-body">
@@ -297,11 +290,20 @@ export function getWebviewHtml(
           </template>
           <div class="relation-warnings" id="relation-warnings" hidden></div>
         </div>
-        <footer class="pane-footer" id="relation-footer" hidden>
-          <span class="footer-summary" id="relation-summary"></span>
-          <span class="footer-spacer"></span>
-          <span class="footer-hint">双击跳转 · 右键关系菜单</span>
+        <footer id="relation-footer" hidden>
+          <div class="pane-tools relation-tabs" id="relation-tabs">
+            <div class="relation-tab-list" id="relation-tab-list" role="tablist" aria-label="Relation 视图"></div>
+            <button class="relation-tab-add" id="new-relation-tab" type="button" title="新建 Relation 视图" aria-label="新建 Relation 视图">+</button>
+            <span class="footer-hint">双击跳转 · 右键关系菜单</span>
+            <div class="segmented arrangement" role="group" aria-label="视图排列方式">
+              <button class="seg-button" data-arrange="single" type="button" title="只显示活动视图">单视图</button>
+              <button class="seg-button" data-arrange="columns" type="button" title="左右并排显示所有视图">左右</button>
+              <button class="seg-button" data-arrange="rows" type="button" title="上下排列显示所有视图">上下</button>
+            </div>
+            <button class="icon-button" id="maximize-relation" type="button" title="最大化当前视图">⛶</button>
+          </div>
         </footer>
+        <div class="toolbar-edge" id="relation-tabs-edge" aria-hidden="true"></div>
       </section>
     </main>
 

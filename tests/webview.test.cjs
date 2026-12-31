@@ -40,14 +40,20 @@ class Element {
   querySelectorAll() { return []; }
 }
 
+function relationTile() {
+  const elements = new Map();
+  const tile = new Element();
+  tile.querySelector = selector => {
+    if (!elements.has(selector)) elements.set(selector, new Element());
+    return elements.get(selector);
+  };
+  return tile;
+}
+
 function relationGraph() {
   const window = {requestAnimationFrame(){},cancelAnimationFrame(){}};
   const create = new Function('window', graphScript+'\nreturn createRelationGraph;')(window);
-  const elements = new Map();
-  const tile = {querySelector(selector) {
-    if (!elements.has(selector)) elements.set(selector, new Element());
-    return elements.get(selector);
-  }};
+  const tile = relationTile();
   const escape = text => text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
   const graph = create(tile,'tab',{escapeHtml:escape,escapeAttr:escape,closeNodeMenu(){}});
   return {graph,tree:tile.querySelector('.tree')};
@@ -176,16 +182,77 @@ function page(mode) {
   document.body = new Element();
   document.body.dataset.host = mode ?? 'both';
   document.body.dataset.floating = String(Boolean(mode));
+  nodes.get('relation-tile').content = {firstElementChild:{cloneNode:relationTile}};
+  window.requestAnimationFrame = window.cancelAnimationFrame = ()=>{};
   window.matchMedia = () => media;
   window.setTimeout = setTimeout;
   window.clearTimeout = clearTimeout;
   const sent = [];
   const api = {getState(){},setState(){},postMessage:m=>sent.push(m)};
-  new Function('document','window','acquireVsCodeApi',script)(document,window,()=>api);
+  new Function('document','window','acquireVsCodeApi',graphScript+'\n'+script)(document,window,()=>api);
   assert.equal(sent.shift().type,'ready');
   return {html, sent, media, document, window, node:document.getElementById, receive:data=>window.message({data}),
     render:context=>window.message({data:{type:'state',state:{context},display:'context'}})};
 }
+
+test('pane headers contain the view controls and Relation tabs follow the graph',()=>{
+  const {html}=page();
+  function position(attribute) {
+    const i=html.indexOf(attribute);
+    assert(i>=0,attribute);
+    return i;
+  }
+  const id=name=>position(`id="${name}"`);
+  for (const [pane,controls] of [
+    ['context',['context-views','view-definition','view-declaration','view-type']],
+    ['relation',['relation-mode','depth-minus','depth-plus','relation-counts','expand-all-button','collapse-all-button']],
+  ]) {
+    const title=id(pane+'-title'), close=position(`data-close-pane="${pane}"`);
+    for (const control of controls) assert(title<id(control) && id(control)<close,control);
+    assert(close<id(pane+'-body'));
+  }
+  const footer=id('relation-footer'), end=html.indexOf('</footer>',footer);
+  assert(id('relation-grid')<footer && footer<id('relation-tabs'));
+  assert(!html.includes('id="relation-summary"'));
+  for (const control of ['relation-tab-list','new-relation-tab','maximize-relation']) {
+    assert(id('relation-tabs')<id(control) && id(control)<end,control);
+  }
+  const hint=position('class="footer-hint"');
+  assert(id('relation-tabs')<hint && hint<end);
+  for (const layout of ['single','columns','rows']) {
+    assert(id('relation-tabs')<position(`data-arrange="${layout}"`));
+  }
+});
+
+test('Context hides the single view and updates selection as available views change',()=>{
+  const p=page(), group=p.node('context-views'), type=p.node('type-name');
+  const context={languageId:'c',lines:[{line:0,text:'T x;'}],matches:[],kindLabel:'变量',
+    availableViews:['definition'],activeView:'definition',startLine:0,endLine:0,targetStartLine:0,targetEndLine:0};
+  p.render(context);
+  assert.equal(group.hidden,true);
+  const views=['definition','declaration','type'];
+  for (const [index,activeView] of views.entries()) {
+    p.render({...context,activeView,availableViews:views,typeName:'T'});
+    assert.equal(group.hidden,false);
+    assert.equal(type.hidden,false);
+    assert.match(type.textContent,/T/);
+    for (const view of views) {
+      const button=p.node('view-'+view);
+      assert.equal(button.hidden,false);
+      assert.equal(button.classList.has('is-active'),view===activeView);
+      assert.equal(button['aria-pressed'],String(view===activeView));
+    }
+    const next=views[(index+1)%views.length];
+    p.node('view-'+next).click();
+    assert.deepEqual(p.sent.shift(),{fromTab:undefined,type:'setContextView',view:next});
+  }
+  p.render({...context,availableViews:['definition','declaration']});
+  assert.equal(group.hidden,false);
+  assert.equal(p.node('view-type').hidden,true);
+  assert.equal(type.hidden,true);
+  p.render(context);
+  assert.equal(group.hidden,true);
+});
 
 test('database activity preserves coverage in every panel and yields to real rebuild progress',()=>{
   for(const mode of [undefined,'both','context','relation']) {
@@ -310,6 +377,85 @@ test('toolbar waits for edge hover, bridges panes and cancels pending timers on 
     send(true,'none');
     assert(!classes.has('auto-hide'));
     assert.equal(p.sent.length,0);
+  }
+});
+
+function sampleRelation() {
+  return {activeTabId:'a',tabs:[{id:'a',name:'x',modeLabel:'引用',active:true}],
+    rootName:'x',root:{id:'root',name:'x',kindLabel:'变量'},treeId:1,layout:'horizontal',graph:{},
+    mode:'references',availableModes:[{value:'references',label:'引用'}],depth:1,maxDepth:3,
+    counts:{references:0},totalNodes:1,left:[],right:[]};
+}
+
+test('the bottom bar waits for Relation even when Context has already arrived',()=>{
+  const p=page(), pane=p.node('relation-pane');
+  const context={languageId:'c',lines:[{line:0,text:'int x;'}],matches:[],kindLabel:'变量',
+    availableViews:['definition'],activeView:'definition',startLine:0,endLine:0,targetStartLine:0,targetEndLine:0};
+  for (const relation of [undefined,sampleRelation(),undefined]) {
+    p.receive({type:'state',display:'both',state:{context,relation,loading:!relation}});
+    assert.equal(pane.classList.has('is-pending'),!relation);
+    assert.equal(p.node('relation-footer').hidden,!relation);
+    p.node('maximize-relation').click();
+    assert.deepEqual(p.sent.splice(0),relation?[{type:'maximize',fromTab:'a',tabId:'a'}]:[]);
+  }
+});
+
+test('an empty locked tab can still be unlocked while Context is visible',()=>{
+  const {SourceOnsightController}=load('../src/controller.ts',{},{
+    './symbolService':{readConfig:()=>({})},
+  });
+  const controller=Object.create(SourceOnsightController.prototype);
+  controller.tab={id:'a',locked:true};
+  controller.relationTabs=[controller.tab];
+  const context={languageId:'c',lines:[{line:0,text:'int x;'}],matches:[],kindLabel:'变量',
+    availableViews:['definition'],activeView:'definition',startLine:0,endLine:0,targetStartLine:0,targetEndLine:0};
+  const p=page();
+  p.receive({type:'state',display:'both',state:{...controller.panelStateFields(),context}});
+  assert.equal(p.node('relation-lock').hidden,false);
+  assert.equal(p.node('relation-lock')['aria-pressed'],'true');
+  p.node('relation-lock').click();
+  assert.deepEqual(p.sent.shift(),{fromTab:undefined,type:'toggleLock',pane:'relation'});
+});
+
+test('keyboard traversal to the bottom bar does not select another tile',()=>{
+  const p=page(), relation=sampleRelation();
+  relation.tabs.push({id:'b',name:'y',modeLabel:'引用',active:false});
+  const other={...relation,activeTabId:'b',treeId:2};
+  p.receive({type:'state',state:{relation,arrangement:'columns',otherRelations:[other]}});
+  const tile=p.node('relation-grid').children[1];
+  const keydown=(key,shiftKey=false)=>tile.keydown({type:'keydown',key,shiftKey,target:{closest:()=>null}});
+  keydown('Tab');
+  keydown('Shift');
+  keydown('Tab',true);
+  p.node('maximize-relation').click();
+  assert.deepEqual(p.sent.splice(0),[{type:'maximize',fromTab:'a',tabId:'a'}]);
+  keydown('Enter');
+  assert.deepEqual(p.sent.shift(),{type:'selectRelationTab',fromTab:'a',tabId:'b'});
+});
+
+test('the bottom edge reveals Relation tabs in the dock and holds them open while hovered',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const relation=sampleRelation();
+  for (const mode of [undefined,'both','relation']) {
+    const p=page(mode), edge=p.node('relation-tabs-edge'), tabs=p.node('relation-tabs');
+    const classes=p.node('app').classList;
+    p.receive({type:'state',display:mode??'relation',state:{relation,autoHideToolbar:true}});
+    assert.equal(classes.has('auto-hide'),!mode);
+    assert.equal(p.node('relation-counts').textContent,'引用 0 · 节点 1');
+    assert.match(p.node('relation-mode').title,/引用 0 · 节点 1/);
+    assert.match(p.node('relation-tab-list').innerHTML,/data-tab-id="a"/);
+    edge.pointerenter({});
+    t.mock.timers.tick(150);
+    assert.equal(classes.has('toolbar-open'),!mode);
+    edge.pointerleave();
+    tabs.pointerenter({});
+    t.mock.timers.tick(300);
+    assert.equal(classes.has('toolbar-open'),!mode);
+    p.node('maximize-relation').click();
+    assert.deepEqual(p.sent.shift(),{type:'maximize',fromTab:'a',tabId:'a'});
+    tabs.pointerleave();
+    t.mock.timers.tick(300);
+    assert(!classes.has('toolbar-open'));
   }
 });
 

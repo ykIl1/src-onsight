@@ -739,7 +739,7 @@
           "type": "boolean",
           "scope": "application",
           "default": false,
-          "description": "自动隐藏停靠面板的工具栏、Context 标题和切换栏、Relation 标签和选项。悬停在面板上沿或 Windows 本地窗口中标签栏的空白处时显示，不影响独立窗口。"
+          "description": "自动隐藏停靠面板的工具栏、两个窗格的标题栏和 Relation 底部标签栏。悬停在面板上沿、Relation 下沿或 Windows 本地窗口中标签栏的空白处时显示，不影响独立窗口。"
         },
         "source-onsight.contextLineNumbers": {
           "order": 1,

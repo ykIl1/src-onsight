@@ -33,7 +33,7 @@
     contextForward: $('context-forward'),
     contextLock: $('context-lock'),
     openContextButton: $('open-context-button'),
-    contextViewbar: $('context-viewbar'),
+    contextViews: $('context-views'),
     viewDefinition: $('view-definition'),
     viewDeclaration: $('view-declaration'),
     viewType: $('view-type'),
@@ -69,7 +69,6 @@
     relationPlaceholder: $('relation-placeholder'),
     relationWarnings: $('relation-warnings'),
     relationFooter: $('relation-footer'),
-    relationSummary: $('relation-summary'),
     emptyState: $('empty-state'),
     emptyTitle: $('empty-title'),
     emptyCopy: $('empty-copy'),
@@ -256,16 +255,35 @@
     renderEmptyState(data, busy);
     renderProviderState(data, busy);
 
+    // Context can arrive before the first tree, or outlive the previous one.
+    const pending = !state.relation;
+    if (pending && !els.relationPane.classList.contains('is-pending')) {
+      const actions = $('relation-actions');
+      if (actions.popover && actions.matches(':popover-open')) { actions.hidePopover(); }
+      closeNodeMenu();
+    }
+    els.relationPane.classList.toggle('is-pending', pending);
+    els.relationFooter.hidden = pending;
+    const locked = Boolean(state.relation?.locked ?? state.relationLocked);
+    els.relationLock.classList.toggle('is-active', locked);
+    els.relationLock.title = locked ? '解锁 Relation' : '锁定 Relation';
+    els.relationLock.setAttribute('aria-pressed', String(locked));
+    if (pending) {
+      els.relationLock.hidden = false;
+      els.relationPlaceholder.textContent = locked ? 'Relation 已锁定，解锁后可跟随光标' : busy ? '正在分析关系…' : '暂无关系图';
+    } else {
+      els.relationPlaceholder.textContent = '';
+    }
     if (!state.context && contextWindow) {
       contextWindow = undefined;
       els.codeTable.replaceChildren();
       els.codeScroll.hidden = true;
       els.contextFooter.hidden = true;
+      els.contextViews.hidden = true;
     }
     if (!hasData()) {
       for (const graph of graphs.values()) { graph.dispose(); }
       graphs.clear();
-      closeNodeMenu();
       return;
     }
     const contextVisible = display === 'context' || (display === 'both' && !document.body.classList.contains('maximized'));
@@ -356,17 +374,19 @@
     els.matchNext.disabled = context.activeMatch >= matchCount - 1;
 
     const available = new Set(context.availableViews);
+    els.contextViews.hidden = available.size <= 1;
     for (const [view, button] of [
       ['definition', els.viewDefinition],
       ['declaration', els.viewDeclaration],
       ['type', els.viewType],
     ]) {
-      button.disabled = !available.has(view);
+      button.hidden = !available.has(view);
       button.classList.toggle('is-active', context.activeView === view);
-      button.hidden = view !== 'definition' && !available.has(view);
+      button.setAttribute('aria-pressed', String(context.activeView === view));
     }
     els.typeName.hidden = !context.typeName;
     els.typeName.textContent = context.typeName ? `类型: ${context.typeName}` : '';
+    els.viewType.title = els.typeName.title = els.typeName.textContent;
 
     const notice = [context.notice, truncationNotice(context)].filter(Boolean).join(' · ');
     els.contextNotice.hidden = !notice;
@@ -541,6 +561,9 @@
     const tile = $('relation-tile').content.firstElementChild.cloneNode(true);
     tile.dataset.tabId = tabId;
     const activate = (event) => {
+      // Tabbing through tiles to reach the bottom bar must keep the active graph.
+      if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== 'ContextMenu' &&
+          !(event.shiftKey && event.key === 'F10')) { return; }
       // Toolbar actions target this tile without switching the editor follower.
       if (event.target.closest('.tile-lock, .relation-refresh')) { return; }
       if (state.relation?.activeTabId !== tabId) {
@@ -636,6 +659,10 @@
     return renderedNodes;
   }
 
+  function revealActiveTab() {
+    els.relationTabList.querySelector('.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
   function renderRelationTabs(relation) {
     const tabs = relation.tabs || [];
     const html = tabs.map((tab, index) => (
@@ -650,7 +677,7 @@
     if (els.relationTabList.dataset.html !== html) {
       els.relationTabList.innerHTML = html;
       els.relationTabList.dataset.html = html;
-      els.relationTabList.querySelector('.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      revealActiveTab();
     }
     els.newRelationTab.disabled = tabs.length >= 6;
   }
@@ -661,16 +688,14 @@
     els.relationTitle.title = relation.rootName;
     els.relationKindBadge.hidden = false;
     els.relationKindBadge.textContent = relation.rootKindLabel;
-    els.relationLock.classList.toggle('is-active', relation.locked);
-    els.relationLock.title = relation.locked ? 'Relation 已锁定' : '锁定 Relation';
-    els.relationLock.setAttribute('aria-pressed', String(relation.locked));
     els.relationBack.disabled = !relation.canGoBack;
     els.relationForward.disabled = !relation.canGoForward;
     els.depthValue.textContent = String(relation.depth);
     els.depthMinus.disabled = relation.depth <= 1;
     els.depthPlus.disabled = relation.depth >= relation.maxDepth;
-    els.relationCounts.textContent = countSummary(relation);
-    els.relationSummary.textContent = countSummary(relation);
+    const counts = countSummary(relation);
+    els.relationCounts.textContent = counts;
+    els.relationMode.title = `关系类型 · ${counts}`;
 
     for (const [value, button] of [
       ['horizontal', els.layoutHorizontal],
@@ -691,7 +716,6 @@
     els.relationMode.disabled = relation.availableModes.length <= 1;
 
     renderWarnings(relation.warnings);
-    els.relationFooter.hidden = false;
     return renderGrid(relation);
   }
 
@@ -1147,7 +1171,7 @@
   /* ------------------------------------------------------------- events */
 
   const topbar = $('topbar');
-  const edge = $('toolbar-edge');
+  const edges = [$('toolbar-edge'), $('relation-tabs-edge')];
   const extras = $('toolbar-extras');
   const toolbarSelector = '.topbar, .pane-tools';
   let autoHide = false;
@@ -1205,24 +1229,25 @@
   els.app.addEventListener('focusin', ({ target }) => {
     if (!autoHide || target.closest(toolbarSelector) || !target.matches(':focus-visible')) { return; }
     window.clearTimeout(toolbarTimer);
-    if (extras.matches(':popover-open')) { extras.hidePopover(); }
+    for (const menu of els.app.querySelectorAll(':popover-open')) { menu.hidePopover(); }
     closeToolbar();
   });
 
   // Ignore quick passes from the editor; allow crossing the splitter between
   // the two sets of controls without closing them.
-  for (const area of [edge, topbar, $('context-tools'), $('relation-tools')]) {
+  for (const area of [...edges, topbar, $('context-tools'), $('relation-tools'), $('relation-tabs')]) {
+    const isEdge = edges.includes(area);
     area.addEventListener('pointerenter', event => {
       if (!autoHide || event.buttons) { return; }
       overTools = true;
       window.clearTimeout(toolbarTimer);
-      if (area === edge && !event.relatedTarget?.closest?.(toolbarSelector)) {
+      if (isEdge && !event.relatedTarget?.closest?.(toolbarSelector)) {
         scheduleToolbar(true);
       }
     });
     // Tab can reveal the controls under a stationary pointer. Only take over
     // from keyboard navigation when the user actually moves the pointer.
-    if (area !== edge) {
+    if (!isEdge) {
       area.addEventListener('pointermove', () => {
         if (autoHide && !els.app.classList.contains('toolbar-open')) { els.app.classList.add('toolbar-open'); }
       });
@@ -1242,9 +1267,31 @@
   }
   layoutToolbar();
   compactToolbar.addEventListener('change', layoutToolbar);
-  extras.addEventListener('click', (event) => {
-    if (event.target.closest('button') && extras.matches(':popover-open')) { extras.hidePopover(); }
-  });
+  for (const menu of [extras, $('context-actions'), $('relation-actions')]) {
+    menu.addEventListener('click', (event) => {
+      if (event.target.closest('button') && menu.matches(':popover-open')) { menu.hidePopover(); }
+    });
+  }
+
+  // The splitter can resize either pane without resizing the webview.
+  function observePaneActions(pane, breakpoint) {
+    const more = $(pane + '-more');
+    const actions = $(pane + '-actions');
+    const placeMenu = () => {
+      const { bottom, right } = more.getBoundingClientRect();
+      actions.style.setProperty('--menu-top', `${bottom + 2}px`);
+      actions.style.right = `${Math.max(4, window.innerWidth - right)}px`;
+    };
+    actions.addEventListener('beforetoggle', event => {
+      if (event.newState === 'open') { placeMenu(); }
+    });
+    new ResizeObserver(([{ contentRect }]) => {
+      const compact = contentRect.width > 0 && contentRect.width < breakpoint;
+      more.hidden = !compact;
+      actions.popover = compact ? 'auto' : null;
+      if (actions.matches(':popover-open')) { placeMenu(); }
+    }).observe($(pane + '-pane'));
+  }
 
   for (const button of document.querySelectorAll('[data-toggle-pane]')) {
     button.addEventListener('click', () => post({
@@ -1362,7 +1409,7 @@
     button.addEventListener('click', () => post({ type: 'arrange', arrangement: button.dataset.arrange }));
   }
   $('maximize-relation').addEventListener('click', () => {
-    post({ type: 'maximize', tabId: state.relation.activeTabId });
+    if (state.relation) { post({ type: 'maximize', tabId: state.relation.activeTabId }); }
   });
   els.layoutHorizontal.addEventListener('click', () => post({ type: 'setLayout', layout: 'horizontal' }));
   els.layoutVertical.addEventListener('click', () => post({ type: 'setLayout', layout: 'vertical' }));
@@ -1387,6 +1434,9 @@
   els.codeScroll.addEventListener('scroll', scheduleContextPaint, { passive: true });
   window.addEventListener('resize', scheduleContextPaint);
   if (typeof ResizeObserver === 'function') {
+    observePaneActions('context', 470);
+    observePaneActions('relation', 600);
+    new ResizeObserver(revealActiveTab).observe(els.relationTabList);
     const observer = new ResizeObserver(scheduleContextPaint);
     observer.observe(els.codeScroll);
     observer.observe(lineMeasure);

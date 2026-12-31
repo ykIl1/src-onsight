@@ -213,6 +213,8 @@ export interface PanelState {
   autoReveal: boolean;
   context?: ContextView;
   relation?: RelationView;
+  /** A tab may be locked before it has a tree. */
+  relationLocked?: boolean;
   arrangement: Arrangement;
   maximized: boolean;
   otherRelations?: RelationView[];
