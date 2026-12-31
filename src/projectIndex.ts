@@ -213,14 +213,13 @@ class Engine {
         }
       }),
       vscode.workspace.onDidChangeConfiguration(e=>{
-        if (e.affectsConfiguration('source-onsight',folder.uri) || e.affectsConfiguration('clangd',folder.uri)) {
-          this.semantic.reset();
-        }
         if (e.affectsConfiguration('source-onsight.index',folder.uri) || e.affectsConfiguration('source-onsight.maxIndexFileSize',folder.uri) ||
             e.affectsConfiguration('clangd.arguments',folder.uri)) {
           this.exclusions = readExclusions(folder);
           this.watchDatabase();
           this.scheduleSettings();
+        } else {
+          this.semantic.resetForConfiguration(e,folder.uri);
         }
       }),
       vscode.workspace.onDidChangeTextDocument(e=>{

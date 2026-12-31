@@ -481,6 +481,7 @@ export function readConfig(): WorkspaceAnalyzerConfig {
     excludeMacros: config.get<boolean>('excludeMacros') ?? false,
     excludedSymbols: config.get<string[]>('excludedSymbols') ?? [],
     showLocations: config.get<boolean>('showLocations') ?? false,
+    showReadWriteCounts: config.get<boolean>('showReadWriteCounts') ?? false,
     expandDuplicateBranches: config.get<boolean>('expandDuplicateBranches') ?? false,
     contextLineNumbers: config.get<boolean>('contextLineNumbers') ?? true,
     relationMaxNameLength: clampNumber(config.get<number>('relationMaxNameLength'), 64, 1, Number.MAX_SAFE_INTEGER),

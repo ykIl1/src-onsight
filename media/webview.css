@@ -533,7 +533,7 @@ body:not([data-display="none"]) #detached-note {
 }
 
 .relation-pane.is-pending :is(
-  .pane-title, .symbol-badge, .relation-options, .layout-group,
+  .relation-options, .layout-group,
   #relation-back, #relation-forward, #relation-refresh-button,
   #relation-grid, .relation-warnings, .toolbar-edge
 ) {
@@ -755,6 +755,7 @@ body:not([data-display="none"]) #detached-note {
   align-items: baseline;
   gap: 7px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .relation-head {
@@ -764,27 +765,10 @@ body:not([data-display="none"]) #detached-note {
   scroll-padding-right: 33px;
 }
 
-.relation-head .pane-kicker,
-.relation-head .symbol-badge {
-  flex: none;
-}
-
-.relation-head .pane-heading {
-  min-width: 66px;
-  overflow: hidden;
-}
-
 .relation-head .pane-head-meta {
   max-width: none;
   margin-left: auto;
   overflow: visible;
-}
-
-.pane-kicker {
-  color: var(--si-accent);
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.12em;
 }
 
 .pane-title {
@@ -859,12 +843,6 @@ body:not([data-display="none"]) #detached-note {
   white-space: nowrap;
 }
 
-.symbol-badge.muted {
-  color: var(--si-muted);
-  border-color: var(--si-line);
-  background: color-mix(in srgb, var(--si-fg) 5%, transparent);
-}
-
 .context-file {
   overflow: hidden;
   max-width: 280px;
@@ -907,10 +885,6 @@ body:not([data-display="none"]) #detached-note {
   background: var(--si-accent-soft);
 }
 
-.context-pane .pane-heading {
-  overflow: hidden;
-}
-
 .context-pane .pane-head-meta {
   scroll-padding-right: 33px;
 }
@@ -920,15 +894,14 @@ body:not([data-display="none"]) #detached-note {
   white-space: nowrap;
 }
 
-@container (max-width: 670px) {
+@container (max-width: 610px) {
   .context-file {
     display: none;
   }
 }
 
-@container (max-width: 580px) {
-  .context-pane .symbol-badge,
-  .context-pane .pane-kicker {
+@container (max-width: 520px) {
+  .symbol-badge {
     display: none;
   }
 }
@@ -1007,28 +980,19 @@ body:not([data-display="none"]) #detached-note {
   flex: none;
   align-items: center;
   gap: 6px;
-  padding-left: 10px;
-  border-left: 1px solid var(--si-line);
 }
 
 #relation-mode:focus-visible {
   outline: 1px solid var(--si-accent);
 }
 
-@container (max-width: 1030px) {
-  .relation-head .pane-title,
-  .relation-head .symbol-badge {
-    display: none;
-  }
-}
-
-@container (max-width: 970px) {
+@container (max-width: 890px) {
   .relation-counts {
     display: none;
   }
 }
 
-@container (max-width: 810px) {
+@container (max-width: 730px) {
   .relation-head .option-label {
     display: none;
   }
@@ -1049,17 +1013,6 @@ body:not([data-display="none"]) #detached-note {
 
   #relation-mode {
     padding-inline: 4px;
-  }
-}
-
-@container (600px <= width <= 675px) or (width <= 420px) {
-  .relation-head .pane-heading {
-    display: none;
-  }
-
-  .relation-options {
-    padding-left: 0;
-    border: 0;
   }
 }
 
@@ -1783,12 +1736,14 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 }
 
 .node-location {
+  display: block;
   max-width: 40ch;
   overflow: hidden;
-  margin-top: 1px;
-  color: var(--si-muted);
+  margin-top: 3px;
+  color: color-mix(in srgb, var(--si-fg) 30%, var(--si-muted));
   font-family: var(--si-font-code);
-  font-size: 10px;
+  font-size: 11px;
+  line-height: 1.25;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -1833,23 +1788,20 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   font-weight: 600;
 }
 
-.node-site-label,
-.node-site-role {
+.node-site-label {
+  max-width: 32ch;
+  overflow: hidden;
   color: var(--si-muted);
   font-size: 10px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .node-site-role {
   margin-left: auto;
-}
-
-.outline-sites {
-  padding-left: calc(18px + var(--outline-depth, 0) * 14px);
-  margin: -1px 0 3px;
-}
-
-.outline-sites .node-sites {
-  overflow: visible;
+  color: var(--si-fg);
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .node-badges {
@@ -1875,13 +1827,17 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   white-space: nowrap;
 }
 
+.count-badge {
+  color: var(--si-fg);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
 .count-badge.read {
-  color: var(--vscode-charts-green, #89d185);
   background: color-mix(in srgb, var(--vscode-charts-green, #89d185) 11%, transparent);
 }
 
 .count-badge.write {
-  color: var(--vscode-charts-orange, #d18616);
   background: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 11%, transparent);
 }
 
@@ -2085,12 +2041,23 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   cursor: pointer;
 }
 
-.outline-row {
+.outline-heading {
   display: flex;
   align-items: center;
   gap: 5px;
+  min-height: 18px;
+}
+
+.outline-layout .node-main {
+  flex: none;
+}
+
+.outline-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
   min-height: 23px;
-  padding: 1px 6px 1px calc(6px + (var(--outline-depth) * 18px));
+  padding: 3px 6px 3px calc(6px + (var(--outline-depth) * 18px));
   border-radius: 4px;
   cursor: default;
 }
@@ -2138,6 +2105,7 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 .outline-glyph {
   display: inline-flex;
   flex: 0 0 17px;
+  line-height: 18px;
   justify-content: center;
   color: var(--si-link);
   font-family: var(--si-font-code);
@@ -2380,7 +2348,10 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 .node-menu {
   position: fixed;
   z-index: 100;
-  min-width: 188px;
+  min-width: min(188px, 100vw - 16px);
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
   padding: 4px;
   border: 1px solid var(--vscode-menu-border, var(--si-border));
   border-radius: 5px;
@@ -2397,6 +2368,18 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   font-size: 11.5px;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.node-menu-title + .menu-item {
+  margin-top: 3px;
+}
+
+.menu-item[role="menuitemcheckbox"] .menu-icon::before {
+  content: "☐";
+}
+
+.menu-item[aria-checked="true"] .menu-icon::before {
+  content: "☑";
 }
 
 .node-menu-items {
@@ -2585,6 +2568,13 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 
   .topbar .symbol-nav .tool-button {
     width: 25px;
+  }
+}
+
+/* A narrow split can add a horizontal scrollbar under the view buttons. */
+@media (max-width: 510px) {
+  body[data-display="both"]:not(.maximized) .pane-head {
+    min-height: 41px;
   }
 }
 

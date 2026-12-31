@@ -354,6 +354,10 @@ async function suite(){
   const nodeScope=r.state.relation.nodeScope;
   assert.equal(typeof nodeScope,'number');
   assert.equal(r.state.relation.graph.maxNameLength,64);
+  assert.equal(r.state.relation.graph.showReadWriteCounts,false);
+  assert.equal(r.state.relation.root.locationLabel,'boot.s');
+  assert.equal(r.state.relation.right[0].locationLabel,'scope.c');
+  assert.equal(r.state.relation.right[0].sites[0].fileName,'boot.s');
   assert.equal(r.state.autoHideToolbar,false);
   try {
     for (const [command,enabled] of [['enableToolbarAutoHide',true],['pinToolbar',false]]) {
@@ -373,6 +377,10 @@ async function suite(){
     assert.equal(locked.state.relation.treeId,treeId);
     assert.equal(locked.state.relation.right[0].name,'uart_dma_init');
     assert(locked.state.relation.locked);
+    await relationConfig.update('showReadWriteCounts',true,v.ConfigurationTarget.Global);
+    const counts=await until(d=>d.state.relation?.graph.showReadWriteCounts);
+    assert.equal(counts.state.relation.treeId,treeId);
+    assert(counts.state.relation.locked);
     await relationConfig.update('showLocations',true,v.ConfigurationTarget.Workspace);
     const locations=await until(d=>d.state.relation?.showLocations);
     assert.notEqual(locations.state.relation.treeId,treeId);
@@ -381,6 +389,7 @@ async function suite(){
     assert.equal(locations.state.relation.graph.maxNameLength,5);
     assert(locations.state.relation.locked);
   } finally {
+    await relationConfig.update('showReadWriteCounts',undefined,v.ConfigurationTarget.Global);
     await relationConfig.update('showLocations',undefined,v.ConfigurationTarget.Workspace);
     await relationConfig.update('relationMaxNameLength',undefined,v.ConfigurationTarget.Workspace);
   }

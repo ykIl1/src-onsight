@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { officialExtension, runningClient } from './clangd';
-import { asSymbolLocation, normalizeUriForComparison } from './core';
+import { asSymbolLocation, normalizeUriForComparison, RELATION_QUERY_SETTINGS } from './core';
 import type { Location } from './projectIndex';
 
 type Point = Location['range']['start'];
@@ -50,6 +50,15 @@ export class SemanticQueue {
   private scope?:Promise<Scope>;
   constructor(private enabled:()=>boolean, private belongs:(uri:vscode.Uri)=>boolean,
               private readScope:()=>Promise<Scope>) {}
+
+  // Index resyncs already reset the queue. A display preference must not
+  // cancel the pending clangd supplement for a tree that stays on screen.
+  resetForConfiguration(event:vscode.ConfigurationChangeEvent,folder:vscode.Uri) {
+    if (event.affectsConfiguration('clangd',folder) || event.affectsConfiguration('source-onsight.clangd',folder) ||
+        RELATION_QUERY_SETTINGS.some(key=>event.affectsConfiguration(`source-onsight.${key}`,folder))) {
+      this.reset();
+    }
+  }
 
   reset() {
     this.generation++;

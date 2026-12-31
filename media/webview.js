@@ -49,8 +49,6 @@
     gotoButton: $('goto-button'),
     relationTabList: $('relation-tab-list'),
     newRelationTab: $('new-relation-tab'),
-    relationTitle: $('relation-title'),
-    relationKindBadge: $('relation-kind-badge'),
     relationBack: $('relation-back'),
     relationForward: $('relation-forward'),
     relationLock: $('relation-lock'),
@@ -104,6 +102,7 @@
   let menuNodeId = '';
   let menuTabId = '';
   let menuTreeId;
+  let menuFocusSelector;
   const graphs = new Map();
   let toastTimer = 0;
   const ROLE_LABEL = {
@@ -584,9 +583,10 @@
     $('relation-grid').appendChild(tile);
     return createRelationGraph(tile, tabId, {
       escapeAttr, escapeHtml, send: post, closeNodeMenu,
-      openNodeMenu(node, x, y, treeId) {
+      openNodeMenu(node, x, y, treeId, focusSelector) {
         menuTabId = tabId;
         menuTreeId = treeId;
+        menuFocusSelector = focusSelector;
         openNodeMenu(node, x, y);
       },
     });
@@ -684,10 +684,7 @@
 
   function renderRelation(relation) {
     renderRelationTabs(relation);
-    els.relationTitle.textContent = relationName(relation.rootName, relation.graph.maxNameLength);
-    els.relationTitle.title = relation.rootName;
-    els.relationKindBadge.hidden = false;
-    els.relationKindBadge.textContent = relation.rootKindLabel;
+    $('toggle-read-write-counts').setAttribute('aria-checked', String(relation.graph.showReadWriteCounts === true));
     els.relationBack.disabled = !relation.canGoBack;
     els.relationForward.disabled = !relation.canGoForward;
     els.depthValue.textContent = String(relation.depth);
@@ -774,6 +771,7 @@
     const kind = node.kindLabel || '';
     const hasSymbol = node.hasSymbol !== false;
     if (hasSymbol) {
+      items.push('<div class="menu-separator"></div>');
       if (node.isFunction) {
         add('showCallers', '查看调用者', '←');
         add('showCallees', '查看被调用', '→');
@@ -826,6 +824,7 @@
 
     els.nodeMenuItems.innerHTML = items.join('');
     els.nodeMenu.hidden = false;
+    els.nodeMenu.scrollTop = 0;
     const rect = els.nodeMenu.getBoundingClientRect();
     const x = Math.min(clientX, window.innerWidth - rect.width - 8);
     const y = Math.min(clientY, window.innerHeight - rect.height - 8);
@@ -838,6 +837,7 @@
     menuNodeId = '';
     menuTabId = '';
     menuTreeId = undefined;
+    menuFocusSelector = undefined;
   }
 
   /* ------------------------------------------------------------- syntax */
@@ -1453,14 +1453,16 @@
     post({ type: 'openContext', line: Number(row.dataset.line) });
   });
 
+  $('toggle-read-write-counts').addEventListener('click', () => {
+    if (!menuNodeId || !state.relation) { return; }
+    const trigger = graphs.get(menuTabId)?.tile.querySelector(menuFocusSelector);
+    post({ type: 'setReadWriteCounts', enabled: !state.relation.graph.showReadWriteCounts });
+    closeNodeMenu();
+    trigger?.focus({ preventScroll: true });
+  });
   els.nodeMenu.addEventListener('click', (event) => {
     const button = event.target.closest('[data-menu-action], [data-menu-expand]');
-    if (!button) {
-      return;
-    }
-    if (!menuNodeId) {
-      return;
-    }
+    if (!button || !menuNodeId) { return; }
     graphs.get(menuTabId)?.menuAction(button, menuNodeId);
     closeNodeMenu();
   });

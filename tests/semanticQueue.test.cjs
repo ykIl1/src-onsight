@@ -203,6 +203,23 @@ test('a saturated queue bounds backlog but still shares a pending lookup and ign
   await Promise.all(jobs);
 });
 
+test('toggling read/write totals preserves a pending supplement unless query settings also change',async()=>{
+  for (const change of [undefined,'source-onsight.maxReferences','source-onsight.excludedSymbols','source-onsight.clangd.enabled','clangd.enable']) {
+    const {ask,state,queue,requests}=setup();
+    const blocked=deferred(),folder=parse('file:///root');
+    state.reply=()=>blocked.promise;
+    const work=ask('relations:references',{run:q=>q.request('textDocument/references',{textDocument:{uri:q.uri},position:q.position})});
+    await turn();
+    assert.equal(requests.length,1);
+    const settings=['source-onsight.showReadWriteCounts',change].filter(Boolean);
+    queue.resetForConfiguration({affectsConfiguration:(key,scope)=>
+      scope===folder && settings.some(setting=>setting===key || setting.startsWith(key+'.'))},folder);
+    assert.equal(requests[0].token.isCancellationRequested,Boolean(change));
+    blocked.resolve([loc(4)]);
+    assert.deepEqual(await work,change?undefined:[loc(4)]);
+  }
+});
+
 test('timeout and reset free the serial queue even when the official client ignores cancellation',async()=>{
   for (const stop of ['timeout','reset']) {
     const {ask,state,timers,queue,requests}=setup();

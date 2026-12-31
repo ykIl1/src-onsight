@@ -796,7 +796,14 @@
           "order": 1,
           "type": "boolean",
           "default": false,
-          "description": "在关系节点中显示文件名/行号列。默认关闭，只显示函数或变量名称。"
+          "description": "在关系节点底部的文件名后追加行号。"
+        },
+        "source-onsight.showReadWriteCounts": {
+          "order": 1,
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "description": "在关系节点上显示读写次数（如“读10 写1”）。也可右键单击节点切换。"
         },
         "source-onsight.relationMaxNameLength": {
           "order": 1,

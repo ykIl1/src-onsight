@@ -152,7 +152,6 @@ export function getWebviewHtml(
         <div class="pane-tools" id="context-tools">
           <div class="pane-head">
             <div class="pane-heading">
-              <span class="pane-kicker">CONTEXT</span>
               <span class="pane-title" id="context-title">上下文</span>
               <span class="symbol-badge" id="kind-badge" hidden></span>
               <span class="context-file" id="context-file" hidden></span>
@@ -215,11 +214,6 @@ export function getWebviewHtml(
       <section class="pane relation-pane" id="relation-pane" aria-label="Relation 窗口">
         <div class="pane-tools" id="relation-tools">
           <div class="pane-head relation-head">
-            <div class="pane-heading">
-              <span class="pane-kicker">RELATION</span>
-              <span class="pane-title" id="relation-title">关系</span>
-              <span class="symbol-badge muted" id="relation-kind-badge" hidden></span>
-            </div>
             <div class="relation-options">
               <label class="select-wrap" title="关系类型">
                 <span class="option-label">关系</span>
@@ -339,6 +333,9 @@ export function getWebviewHtml(
 
   <div class="node-menu" id="node-menu" hidden role="menu">
     <div class="node-menu-title" id="node-menu-title"></div>
+    <button class="menu-item" id="toggle-read-write-counts" type="button" role="menuitemcheckbox" aria-checked="false">
+      <span class="menu-icon" aria-hidden="true"></span><span>显示读写次数</span>
+    </button>
     <div class="node-menu-items" id="node-menu-items"></div>
   </div>
 

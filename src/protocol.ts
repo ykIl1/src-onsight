@@ -58,6 +58,7 @@ export interface ContextView {
 }
 
 export interface RelationGraphOptions {
+  showReadWriteCounts: boolean;
   maxNameLength: number;
   lineStyle: 'elbow' | 'curve' | 'direct';
   spacing: number;
@@ -110,6 +111,8 @@ export type RelationRole =
 export type ReferenceSiteRole = 'call' | 'read' | 'write' | 'address' | 'reference';
 
 export interface RelationNodeSiteView {
+  /** Shown for use sites in a different file from the node's location label. */
+  fileName?: string;
   /** One-based line number at the use/call site. */
   line: number;
   role: ReferenceSiteRole;
@@ -121,8 +124,6 @@ export interface RelationNodeView {
   name: string;
   role: RelationRole;
   kindLabel: string;
-  /** Number of grouped reference/call sites; omitted when 1. */
-  count?: number;
   readCount?: number;
   writeCount?: number;
   /** Distinct use/call sites within this grouped node. */
@@ -137,8 +138,8 @@ export interface RelationNodeView {
   tags?: string[];
   /** False for synthetic nodes (for example project search results). */
   hasSymbol?: boolean;
-  /** Optional location column; hidden by default per Source Onsight-style clean view. */
-  locationLabel?: string;
+  /** Node file (e.g. a callee's definition), optionally suffixed with the line number. */
+  locationLabel: string;
   children: RelationNodeView[];
 }
 
@@ -361,6 +362,7 @@ export interface ReadyMessage {
 
 export type WebviewMessage =
   | { type: 'setVerification'; enabled: boolean; root?: string }
+  | { type: 'setReadWriteCounts'; enabled: boolean }
   | { type: 'renderTiming'; stage: 'context' | 'relation'; ms: number; rows: number }
   | { type: 'setPaneVisible'; pane: Pane; visible: boolean }
   | { type: 'arrange'; arrangement: Arrangement }

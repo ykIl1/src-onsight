@@ -44,7 +44,7 @@ import { getWebviewHtml } from './webview';
 import { FloatingViews } from './floatingViews';
 import { PanelTitleHover } from './panelTitleHover';
 import { ToolbarShortcuts } from './shortcuts';
-import { fileNameFromUri } from './core';
+import { fileNameFromUri, RELATION_QUERY_SETTINGS } from './core';
 import { ProjectIndex, type IndexDelta } from './projectIndex';
 import type { ConfirmEnable } from './clangdMode';
 
@@ -252,8 +252,8 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
           return;
         }
         const affects = (key: string) => event.affectsConfiguration(`source-onsight.${key}`);
-        const rebuild = ['maxReferences', 'maxRelationNodes', 'excludeMacros', 'excludedSymbols',
-          'expandDuplicateBranches', 'sortReferencesByFile'].some(affects);
+        const rebuild = RELATION_QUERY_SETTINGS.some(affects) ||
+          affects('expandDuplicateBranches') || affects('sortReferencesByFile');
         if (rebuild) {
           this.invalidateViews();
         }
@@ -1515,6 +1515,13 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       this.postState();
       return;
     }
+    if (message.type === 'setReadWriteCounts') {
+      if (typeof message.enabled === 'boolean') {
+        await vscode.workspace.getConfiguration('source-onsight')
+          .update('showReadWriteCounts', message.enabled, vscode.ConfigurationTarget.Global);
+      }
+      return;
+    }
     if (message.type === 'setPaneVisible') {
       this.setPaneVisible(message.pane, message.visible);
       return;
@@ -2062,6 +2069,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       canGoBack: tab.historyIndex > 0,
       canGoForward: tab.historyIndex >= 0 && tab.historyIndex < tab.history.length - 1,
       graph: {
+        showReadWriteCounts: config.showReadWriteCounts,
         maxNameLength: config.relationMaxNameLength,
         lineStyle: config.relationLineStyle,
         spacing: config.relationSpacing,
@@ -2074,16 +2082,18 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
   }
 
   private toNodeView(node: HostNode, showLocations: boolean): RelationNodeView {
+    const { uri, startLine } = node.openLocation;
+    const fileName = fileNameFromUri(uri);
     return {
       id: node.id,
       name: node.name,
       role: node.role,
       kindLabel: node.kindLabel,
-      count: node.count > 1 ? node.count : undefined,
       readCount: node.readCount || undefined,
       writeCount: node.writeCount || undefined,
       sites: node.sites.length > 0
         ? node.sites.map((site) => ({
+            fileName: site.location.uri !== uri ? fileNameFromUri(site.location.uri) : undefined,
             line: site.location.startLine + 1,
             role: site.role,
             alternative:site.alternative,
@@ -2096,9 +2106,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       isVariable: node.symbol?.isVariable,
       tags: node.tags && node.tags.length > 0 ? node.tags : undefined,
       hasSymbol: Boolean(node.symbol),
-      locationLabel: showLocations
-        ? `${fileNameFromUri(node.openLocation.uri)}:${node.openLocation.startLine + 1}`
-        : undefined,
+      locationLabel: showLocations ? `${fileName}:${startLine + 1}` : fileName,
       children: node.children.map(child => this.toNodeView(child, showLocations)),
     };
   }

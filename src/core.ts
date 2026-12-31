@@ -3,6 +3,9 @@ import type { SourceLocation } from './protocol';
 import type { Location } from './projectIndex';
 import type { LocationLink } from 'vscode-languageclient/node';
 
+/** Settings used to filter or bound both Norn and clangd relation queries. */
+export const RELATION_QUERY_SETTINGS = ['maxReferences', 'maxRelationNodes', 'excludeMacros', 'excludedSymbols'] as const;
+
 // Normalize both LSP definition shapes before a location can enter a
 // transient overlay or be returned to VS Code as a navigation result.
 export function asSymbolLocation(value:unknown): Location | undefined {
