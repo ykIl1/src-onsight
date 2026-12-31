@@ -481,7 +481,7 @@ test('an implementation found for a lone prototype retains its native references
   let info={name:'foo',declarationRange:loc(2),definitionRange:loc(0,target)};
   doc.getWordRangeAtPosition=()=>span(5,17);
   doc.getText=()=> 'foo';
-  const deps={vscode,'./core':core,'./contextSnapshots':{ContextSnapshots:class {}},
+  const deps={vscode,'./core':core,'./referenceRole':load('referenceRole'),'./contextSnapshots':{ContextSnapshots:class {}},
     './semanticDefinition':definitions,'./semanticRelations':load('semanticRelations',{vscode,'./core':core})};
   const {SymbolService}=load('symbolService',deps);
   const lookups=[];

@@ -1,6 +1,7 @@
 // Source Onsight adapter. Context display and configuration adapted from prvlI (MIT).
 import * as vscode from 'vscode';
 import { fileNameFromUri, locationKey } from './core';
+import { roleAt } from './referenceRole';
 import { ContextSnapshots } from './contextSnapshots';
 import { mergeDefinitions, semanticDefinitions } from './semanticDefinition';
 import { mergeRelations, queryRelations, retryInSource } from './semanticRelations';
@@ -53,11 +54,6 @@ export type RelationRow = {
   ranking?:Map<Location,'confirmed'|'supplement'|'alternative'>;
   peerOrder?:Map<Location,number>;
 };
-function roleAt(text:string, at:number, end:number):HostNodeSite['role'] {
-  if (/^\s*(?:\+\+|--|(?:>>|<<|[-+*/%&|^])?=(?!=))/.test(text.slice(end)) || /(?:\+\+|--)\s*$/.test(text.slice(0,at))) { return 'write'; }
-  if (/(?:^|[^&])&\s*$/.test(text.slice(0,at))) { return 'address'; }
-  return 'read';
-}
 
 export class SymbolService {
   private snapshots = new ContextSnapshots();
