@@ -341,6 +341,8 @@ async function suite(){
   assert.equal(r.state.context.targetStartLine,2);
   assert.equal(r.state.relation.right[0].name,'nested');
   assert.deepEqual(r.state.relation.right[0].sites.map(s=>s.line),[4,9]);
+  assert.deepEqual(r.state.relation.right[0].sites.map(s=>s.role),['read','read']);
+  assert.equal(r.state.relation.right[0].readCount,2);
   log('scope + context + reference sites OK');
   await show('boot.s',1,3);
   await cmd('refresh');

@@ -10,6 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::num::NonZeroU16;
 use tree_sitter::{Language, Node, Parser, Point, Range};
 
+mod access;
 mod hot;
 pub(crate) use hot::HotFiles;
 
@@ -35,6 +36,15 @@ struct Ids {
     initializer_list: u16,
     init_declarator: u16,
     assignment_expression: u16,
+    update_expression: u16,
+    binary_expression: u16,
+    sizeof_expression: u16,
+    alignof_expression: u16,
+    decltype: u16,
+    noexcept: u16,
+    requires_expression: u16,
+    field_initializer: u16,
+    comma_expression: u16,
     parenthesized_expression: u16,
     pointer_expression: u16,
     cast_expression: u16,
@@ -101,6 +111,15 @@ impl Ids {
             initializer_list: k("initializer_list"),
             init_declarator: k("init_declarator"),
             assignment_expression: k("assignment_expression"),
+            update_expression: k("update_expression"),
+            binary_expression: k("binary_expression"),
+            sizeof_expression: k("sizeof_expression"),
+            alignof_expression: k("alignof_expression"),
+            decltype: k("decltype"),
+            noexcept: k("noexcept"),
+            requires_expression: k("requires_expression"),
+            field_initializer: k("field_initializer"),
+            comma_expression: k("comma_expression"),
             parenthesized_expression: k("parenthesized_expression"),
             pointer_expression: k("pointer_expression"),
             cast_expression: k("cast_expression"),
@@ -361,6 +380,9 @@ struct Walk<'a> {
     names: FxHashMap<&'a [u8], u32>,
     tracing: bool,
     trace: Vec<u32>,
+    /// This body used declarations outside the function to resolve an
+    /// ambiguous expression. An edit to those declarations can change it.
+    uses_file_binding: bool,
     /// Start bytes of identifier nodes already consumed as a def name or call target.
     skip: FxHashSet<usize>,
     locals: FxHashSet<&'a [u8]>,
@@ -398,6 +420,8 @@ struct Walk<'a> {
     /// Hints worked out at a member access, for the reference its member
     /// name is about to become (by the name's position).
     pending_hints: FxHashMap<usize, u32>,
+    pending_access: FxHashMap<usize, access::Role>,
+    unevaluated_end: usize,
     /// Struct bodies being read: (end, index in `out.records`).
     open_records: Vec<(usize, usize)>,
     /// C++.
@@ -528,6 +552,7 @@ impl Extractor {
             names: FxHashMap::default(),
             tracing: false,
             trace: Vec::new(),
+            uses_file_binding: false,
             skip: FxHashSet::default(),
             locals: FxHashSet::default(),
             strings: FxHashSet::default(),
@@ -552,6 +577,8 @@ impl Extractor {
             local_elems: FxHashMap::default(),
             local_keys: FxHashMap::default(),
             pending_hints: FxHashMap::default(),
+            pending_access: FxHashMap::default(),
+            unevaluated_end: 0,
             open_records: Vec::new(),
             cpp,
             classes: Vec::new(),
@@ -620,6 +647,7 @@ impl Extractor {
             let (alias, target) = (w.intern_str(&alias), w.intern_str(&target));
             w.out.cxx_mut().namespace_aliases.push((alias, target));
         }
+        w.masked_accesses(parser, &lexed);
         w.out.walk_ns = (t.elapsed().as_nanos() as u64).saturating_sub(w.out.parse_ns);
         let mut out = w.out;
         out.discards_asked.sort_unstable();
@@ -634,6 +662,10 @@ impl Extractor {
         // Macro arguments and call operands need not be visited in byte order.
         out.local_uses.sort_unstable_by_key(|&(id, line, column)| (line, column, id));
         out.local_uses.dedup();
+        // A chained access visits the outer field before its receiver.
+        if let Some(a) = out.accesses.unique_mut() {
+            a.members.sort_unstable_by_key(|m| m.0);
+        }
         out.shrink();
         (out, false)
     }
@@ -657,9 +689,13 @@ struct Displaced {
 
 impl<'a, 't> Walk<'a> {
     fn subtree(&mut self, root: Node<'t>) {
+        Self::preorder(root, |n| self.visit(n));
+    }
+
+    fn preorder(root: Node<'t>, mut visit: impl FnMut(Node<'t>) -> bool) {
         let mut cursor = root.walk();
         loop {
-            if self.visit(cursor.node()) && cursor.goto_first_child() {
+            if visit(cursor.node()) && cursor.goto_first_child() {
                 continue;
             }
             while !cursor.goto_next_sibling() {
@@ -2635,6 +2671,7 @@ impl<'a, 't> Walk<'a> {
         self.leave_scope(node.start_byte());
         let k = node.kind_id();
         let ids = self.ids;
+        self.note_access(node);
 
         if self.cpp {
             if node.kind() == "template_declaration" || k == ids.function_definition && {
@@ -2770,6 +2807,10 @@ impl<'a, 't> Walk<'a> {
                             }
                         }
                     }
+                }
+                Some(f) if self.cpp && f.kind_id() == ids.template_function
+                    && node.parent().is_some_and(|p| p.kind_id() == ids.update_expression) && self.comparison_operand(node).is_some() => {
+                    // Visit the identifier as the left operand of '<'.
                 }
                 Some(f) if self.cpp && (f.kind_id() == ids.qualified_identifier || f.kind_id() == ids.template_function) => {
                     // `X::f (...)`, `f<T> (...)`: the name, and what it is
@@ -3271,7 +3312,7 @@ impl<'a, 't> Walk<'a> {
             }
             return true;
         }
-        if self.cpp && node.kind() == "field_initializer" {
+        if self.cpp && k == ids.field_initializer {
             // `: Base (a)`, `: member_ (a)`: a base, or a member of the
             // class, made (which, the link tells).
             if let Some(first) = node.named_child(0) {

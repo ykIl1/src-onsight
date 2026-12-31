@@ -64,6 +64,9 @@ export class FloatingViews implements vscode.Disposable {
     };
     const payload = {
       ...state,
+      // Maximization hides Context in every combined window. A standalone
+      // Context can still receive previews, including one left in the dock.
+      contextAvailable: panes.context && (!maximized || this.panels.has('context') || this.dockLayout === 'context'),
       // Context and toolbar actions still target the current tab when its tree is elsewhere.
       activeTabId: relation ? undefined : state.relation?.activeTabId,
       context: context && previous?.contentId === context.contentId ? { ...context, lines: undefined } : context,

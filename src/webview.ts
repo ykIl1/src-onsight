@@ -246,10 +246,10 @@ export function getWebviewHtml(
                 </button>
                 <button class="tool-button relation-refresh" id="relation-refresh-button" type="button">${refreshIcon}刷新</button>
                 <div class="layout-group" role="group" aria-label="布局">
-                  <button class="icon-button layout-button" id="layout-horizontal" type="button" title="横向图">
+                  <button class="icon-button layout-button" id="layout-horizontal" type="button" title="同级竖排（左右展开）">
                     <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="6.2" width="3.2" height="3.6" rx=".8"/><rect x="10.8" y="2.2" width="3.2" height="3.6" rx=".8"/><rect x="10.8" y="10.2" width="3.2" height="3.6" rx=".8"/><path d="M5.2 8h2.8V4h2.8M8 8v4h2.8"/></svg>
                   </button>
-                  <button class="icon-button layout-button" id="layout-vertical" type="button" title="纵向图">
+                  <button class="icon-button layout-button" id="layout-vertical" type="button" title="同级横排（上下展开）">
                     <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="6.2" y="2" width="3.6" height="3.2" rx=".8"/><rect x="2.2" y="10.8" width="3.6" height="3.2" rx=".8"/><rect x="10.2" y="10.8" width="3.6" height="3.2" rx=".8"/><path d="M8 5.2v2.8H4v2.8M8 8h4v2.8"/></svg>
                   </button>
                   <button class="icon-button layout-button" id="layout-outline" type="button" title="轮廓列表">
@@ -288,7 +288,7 @@ export function getWebviewHtml(
           <div class="pane-tools relation-tabs" id="relation-tabs">
             <div class="relation-tab-list" id="relation-tab-list" role="tablist" aria-label="Relation 视图"></div>
             <button class="relation-tab-add" id="new-relation-tab" type="button" title="新建 Relation 视图" aria-label="新建 Relation 视图">+</button>
-            <span class="footer-hint">双击跳转 · 右键关系菜单</span>
+            <span class="footer-hint" id="relation-hint"></span>
             <div class="segmented arrangement" role="group" aria-label="视图排列方式">
               <button class="seg-button" data-arrange="single" type="button" title="只显示活动视图">单视图</button>
               <button class="seg-button" data-arrange="columns" type="button" title="左右并排显示所有视图">左右</button>

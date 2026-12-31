@@ -93,6 +93,7 @@ impl Lexed {
         cpp.hash(&mut h);
         self.masked.hash(&mut h);
         self.events.hash(&mut h);
+        self.expressions.hash(&mut h);
         self.includes.hash(&mut h);
         self.blocks.hash(&mut h);
         self.skipped.hash(&mut h);
@@ -112,9 +113,20 @@ impl Event {
     }
 }
 
+/// Original source range blanked from the main tree but with references
+/// that still need a syntax context. An erased argument cannot update a
+/// variable, even if it contains ++ or an assignment.
+#[derive(Clone, Copy, Hash)]
+pub(crate) struct MaskedExpression {
+    pub start: u32,
+    pub end: u32,
+    pub erased: bool,
+}
+
 #[derive(Default)]
 pub struct Lexed {
     pub masked: Vec<u8>,
+    pub(crate) expressions: Vec<MaskedExpression>,
     /// In source order.
     pub events: Vec<Event>,
     /// `#include` operands, quotes or angle brackets stripped, and whether
@@ -2298,6 +2310,7 @@ impl<'a> Lexer<'a> {
             let save = (self.c.i, self.c.line);
             self.c.skip_space(true);
             let open = self.c.i;
+            let arg_line = self.c.line;
             if self.c.peek(0) == b'(' && self.c.skip_parens() {
                 // A header can provide a no-op macro in one #if branch and
                 // declare a function in the other. Keep the actual function
@@ -2315,7 +2328,7 @@ impl<'a> Lexer<'a> {
                 end = self.c.i;
                 self.out.events.push(Event::Ref(tok));
                 let mut args = Vec::new();
-                scan_refs(s, open + 1, end - 1, line, &[], &mut args);
+                scan_refs(s, open + 1, end - 1, arg_line, &[], &mut args);
                 // What is written where no definition uses it is not
                 // compiled: a name there is mentioned, not called.
                 let discards = sets.discards(&s[a..e]);
@@ -2342,6 +2355,9 @@ impl<'a> Lexer<'a> {
                         }
                         !first
                     });
+                }
+                if !args.is_empty() {
+                    self.out.expressions.push(MaskedExpression { start: open as u32, end: end as u32, erased: true });
                 }
                 self.out.events.extend(args.into_iter().map(Event::Ref));
                 blank(&mut self.out.masked, a, end);
@@ -2757,10 +2773,14 @@ impl<'a> Lexer<'a> {
             }
         }
         let body = self.c.i;
+        let body_line = self.c.line;
         self.c.skip_directive();
         let (end, end_line) = (self.c.i, self.c.line);
         let mut refs = Vec::new();
-        scan_refs(s, body, end, line, &params, &mut refs);
+        scan_refs(s, body, end, body_line, &params, &mut refs);
+        if !refs.is_empty() {
+            self.out.expressions.push(MaskedExpression { start: body as u32, end: end as u32, erased: false });
+        }
         let name = Tok { start: a as u32, end: e as u32, line, call: function_like, member: false };
         // `#ifndef FOO_H` / `#define FOO_H` with nothing or `1` after it,
         // around the whole file; or, named as a header's and with nothing

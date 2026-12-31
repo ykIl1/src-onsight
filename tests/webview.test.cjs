@@ -51,13 +51,161 @@ function relationTile() {
 }
 
 function relationGraph() {
-  const window = {requestAnimationFrame(){},cancelAnimationFrame(){}};
+  let scheduled;
+  const window = {requestAnimationFrame(draw){scheduled=draw;},cancelAnimationFrame(){}};
   const create = new Function('window', graphScript+'\nreturn createRelationGraph;')(window);
   const tile = relationTile();
   const escape = text => text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
   const graph = create(tile,'tab',{escapeHtml:escape,escapeAttr:escape,closeNodeMenu(){}});
-  return {graph,tree:tile.querySelector('.tree'),alternatives:tile.querySelector('.relation-alternatives')};
+  return {graph,tree:tile.querySelector('.tree'),alternatives:tile.querySelector('.relation-alternatives'),draw:()=>scheduled()};
 }
+
+test('call graphs transpose the same branches, preserving site links without role labels',()=>{
+  const fn=(id,role,...children)=>({id,name:id,role,kindLabel:'函数',isFunction:true,children,
+    sites:[{line:18,role:role==='reference'?'reference':'call'}]});
+  const base={isFunction:true,root:fn('root','definition'),left:[],graph:{},treeId:1};
+  for (const mode of ['both','callers','callees','references']) {
+    const {graph,tree}=relationGraph();
+    const caller=mode==='references'?'reference':'caller';
+    const incoming=[fn('B',caller,fn('A',caller))];
+    const outgoing=[fn('D','callee',fn('E','callee'))];
+    const view={...base,mode,left:mode==='both'?incoming:[],
+      right:mode==='callers'||mode==='references'?incoming:outgoing};
+    graph.update({...view,layout:'horizontal'});
+    const html=tree.innerHTML;
+    assert.match(html,/data-site-index="0".*?>18</);
+    assert.doesNotMatch(html,/node-site-role|>调用者?<|>被调用<|>引用</);
+    if (mode!=='callees') {
+      assert.match(html,/data-parent-id="root" data-side="before".*?data-parent-id="B" data-side="before".*?data-node-id="A".*?data-node-id="root"/);
+    }
+    if (mode==='both'||mode==='callees') {
+      assert.match(html,/data-node-id="root".*?data-parent-id="root" data-side="after".*?data-parent-id="D" data-side="after".*?data-node-id="E"/);
+    }
+    graph.update({...view,layout:'vertical'});
+    assert.equal(tree.innerHTML,html);
+    assert.equal(tree.className,'tree vertical-layout');
+    graph.collapseAll();
+    graph.update({...view,layout:'horizontal'});
+    assert.doesNotMatch(tree.innerHTML,/data-node-id="[AE]"/);
+  }
+});
+
+test('redrawing a card reveals its focused site within the scrollable list',()=>{
+  const {graph,tree}=relationGraph();
+  const root={id:'root',name:'main',role:'definition',kindLabel:'函数',children:[]};
+  const fn={...root,id:'r0',name:'write',role:'callee',sites:Array.from({length:20},(_,i)=>({line:i+1,role:'call'}))};
+  const view={root,left:[],right:[fn],treeId:1,layout:'vertical',graph:{}};
+  graph.update(view);
+  const card=new Element(), oldButton=new Element(), newButton=new Element(), list=new Element();
+  card.dataset.nodeId='r0';
+  oldButton.dataset.siteIndex='19';
+  oldButton.closest=selector=>selector==='button'?oldButton:card;
+  list.scrollHeight=400;
+  list.clientHeight=50;
+  list.getBoundingClientRect=()=>({top:80,bottom:130});
+  newButton.getBoundingClientRect=()=>({top:460,bottom:480});
+  newButton.closest=selector=>selector==='.node-card .node-sites'?list:null;
+  let focused;
+  newButton.focus=options=>{focused=options;};
+  tree.querySelector=selector=>selector===':focus'?oldButton:
+    selector==='[data-node-id="r0"] [data-site-index="19"]'?newButton:null;
+  graph.update({...view,graph:{showNodeFileNames:false}});
+  assert.deepEqual(focused,{preventScroll:true});
+  assert.equal(list.scrollTop,350);
+});
+
+test('resizing a tile follows a visible root or focus, but not a node scrolled out of view',()=>{
+  const {graph,tree,draw}=relationGraph(), tile=graph.tile;
+  const scroll=tile.querySelector('.graph-scroll');
+  tile.getClientRects=()=>[{}];
+  scroll.clientWidth=900;
+  scroll.clientHeight=360;
+  scroll.scrollTo=(x,y)=>{
+    scroll.scrollLeft=Math.max(0,Math.min(800-scroll.clientWidth,x));
+    scroll.scrollTop=Math.max(0,y);
+  };
+  scroll.getBoundingClientRect=()=>({left:0,top:0,right:scroll.clientWidth,bottom:scroll.clientHeight});
+  tile.querySelector('.graph-stage').getBoundingClientRect=()=>
+    ({left:-scroll.scrollLeft,top:-scroll.scrollTop,width:800,height:6000});
+  const card=(nodeId,x,y)=>{
+    const el=new Element();
+    el.dataset.nodeId=nodeId;
+    el.closest=selector=>selector==='[data-node-id]'?el:null;
+    el.focus=()=>{};
+    el.getBoundingClientRect=()=>{
+      const left=x-scroll.scrollLeft,top=y-scroll.scrollTop;
+      return {left,top,width:160,height:60,right:left+160,bottom:top+60};
+    };
+    return el;
+  };
+  let root=card('root',600,3000), focused;
+  tree.querySelector=selector=>selector==='.root-card'?root:
+    selector===':focus'||selector==='[data-node-id="branch"]'?focused:null;
+  graph.update(sampleRelation());
+  draw();
+  scroll.clientWidth=450; // Reopen Context without requesting another tree.
+  draw();
+  assert(root.getBoundingClientRect().right<=450);
+  root=card('root',600,2600); // Shorter lists move the center of the graph.
+  scroll.clientHeight=220;
+  draw();
+  assert.equal(root.getBoundingClientRect().top,80);
+  focused=card('branch',0,2600);
+  scroll.scrollLeft=0;
+  tree.focusin();
+  focused=card('branch',0,3800);
+  scroll.clientHeight=360;
+  draw();
+  assert.equal(focused.getBoundingClientRect().top,150);
+  scroll.scrollTo(0,0);
+  scroll.scroll();
+  scroll.clientHeight=220;
+  draw();
+  assert.equal(scroll.scrollTop,0);
+  assert.equal(scroll.scrollLeft,0);
+});
+
+test('all line styles point from caller to callee in both graph layouts',()=>{
+  const {graph,tree,draw}=relationGraph(), tile=graph.tile;
+  const svg=tile.querySelector('.connectors'), scroll=tile.querySelector('.graph-scroll');
+  const card=(left,top)=>{
+    const el=new Element();
+    el.getBoundingClientRect=()=>({left,top,width:20,height:20,right:left+20,bottom:top+20});
+    return el;
+  };
+  const branch=(side,child)=>({dataset:{parentId:'root',side},children:[child]});
+  tile.getClientRects=()=>[{}];
+  tile.querySelector('.graph-stage').getBoundingClientRect=()=>({left:20,top:40,width:300,height:300});
+  scroll.clientWidth=scroll.clientHeight=80;
+  tree.querySelector=selector=>selector==='.root-card'?card(120,140):null;
+  for (const layout of ['horizontal','vertical']) {
+    const vertical=layout==='vertical';
+    const before=vertical?card(120,90):card(70,140);
+    const after=vertical?card(120,190):card(170,140);
+    const decl=card(170,190);
+    decl.classList.add('declaration-card');
+    tree.querySelectorAll=()=>[branch('before',before),branch('after',after),branch('after',decl)];
+    const view={...sampleRelation(),mode:'both',layout};
+    for (const lineStyle of ['direct','curve','elbow']) {
+      graph.update({...view,graph:{lineStyle}});
+      draw();
+      const paths=[...svg.innerHTML.matchAll(/<path d="([^"]+)" marker-end=/g)].map(m=>m[1]);
+      assert.equal(paths.length,2);
+      assert.match(svg.innerHTML,/stroke-dasharray=/);
+      const endpoints=path=>{
+        const coordinates=path.match(/[\d.]+/g).map(Number);
+        const end=path.includes(' C ')&&!vertical?-2:-1;
+        return [coordinates[vertical?1:0],coordinates.at(end)];
+      };
+      assert.deepEqual(paths.map(endpoints),[[70,100],[120,150]]);
+      assert.equal(scroll.scrollTop,70);
+    }
+    graph.update({...view,graph:{arrows:false}});
+    draw();
+    assert.doesNotMatch(svg.innerHTML,/marker-end/);
+    assert.equal(svg.innerHTML.match(/<circle /g).length,2);
+  }
+});
 
 test('Relation labels node files separately from cross-file navigation in all three layouts',async()=>{
   const {SourceOnsightController}=load('../src/controller.ts',{}, {'./core':load('../src/core.ts',{})});
@@ -465,6 +613,79 @@ function sampleRelation() {
     mode:'references',availableModes:[{value:'references',label:'引用'}],depth:1,maxDepth:3,
     counts:{references:0},totalNodes:1,left:[],right:[]};
 }
+
+test('a single click opens roots, nodes and exact sites only while Context is closed',()=>{
+  for (const layout of ['horizontal','vertical','outline']) {
+    const p=page('relation');
+    const relation={...sampleRelation(),layout,right:[
+      {id:'r0',name:'foo',role:'reference',kindLabel:'函数',expandable:true,children:[],
+        sites:[{line:7,role:'read'},{line:9,role:'write'}]},
+    ]};
+    const show=context=>p.receive({type:'state',display:'relation',state:{relation,panes:{context,relation:true}}});
+    show(false);
+    assert.match(p.node('relation-hint').textContent,/单击跳转/);
+    const tree=p.node('relation-grid').children[0].querySelector('.tree');
+    const card=new Element();
+    const click=(id,part,detail=1)=>{
+      card.dataset.nodeId=id;
+      const target={dataset:{siteNodeId:id,siteIndex:'1',chevronId:id},closest:selector=>
+        selector==='[data-node-id]'?card:selector===part?target:null};
+      tree[detail===3?'dblclick':'click']({target,detail,preventDefault(){},stopPropagation(){}});
+    };
+    const site='[data-site-node-id]', toggle='[data-chevron-id]';
+    const action=(nodeId,type='openNode')=>({nodeId,type,fromTab:'a',fromTree:relation.treeId});
+    click('root');
+    click('r0');
+    for (const detail of [1,2,3]) click('r0',site,detail);
+    click('r0',toggle);
+    assert.deepEqual(p.sent.splice(0),[action('root'),action('r0'),{...action('r0'),siteIndex:1},
+      {...action('r0','requestExpand'),levels:1}]);
+    // Same graph ID. A detached Context still receives previews.
+    show(true);
+    assert.match(p.node('relation-hint').textContent,/双击跳转/);
+    click('root');
+    click('r0');
+    click('r0',site);
+    click('r0',site,3);
+    click('r0',toggle,3);
+    assert.deepEqual(p.sent.splice(0),[action('r0','previewNode'),
+      {...action('r0','previewNode'),siteIndex:1},{...action('r0'),siteIndex:1}]);
+    show(false);
+    click('r0');
+    assert.deepEqual(p.sent.splice(0),[action('r0')]);
+  }
+});
+
+test('all Relation copies follow Context availability when maximizing and detaching panes',()=>{
+  const {FloatingViews}=load('../src/floatingViews.ts',{});
+  for (const panels of [[],['both'],['relation'],['context'],['both','context'],['both','relation'],['context','relation']]) {
+    const windows=new FloatingViews('',()=>{},()=>{},async()=>{});
+    const pages=[];
+    const webview=display=>{
+      const p=page(display);
+      if (display==='both'||display==='relation') { pages.push(p); }
+      return {postMessage:async message=>{p.receive(message);return true;}};
+    };
+    for (const display of panels) { windows.panels.set(display,{visible:true,webview:webview(display)}); }
+    const dock=webview(windows.dockLayout);
+    for (const maximized of [true,false,true]) {
+      const state={panes:{context:true,relation:true},maximized,arrangement:'single',relation:sampleRelation()};
+      windows.showState(state);
+      windows.sendState(dock,state,windows.dockLayout);
+      const separate=panels.includes('context')||panels.join()==='relation';
+      const jump=maximized && !separate;
+      for (const p of pages) {
+        assert.match(p.node('relation-hint').textContent,jump?/单击跳转/:/双击跳转/);
+        const tree=p.node('relation-grid').children[0].querySelector('.tree');
+        const card=new Element();
+        card.dataset.nodeId='root';
+        const target={closest:selector=>selector==='[data-node-id]'?card:null};
+        tree.click({target,detail:1,preventDefault(){},stopPropagation(){}});
+        assert.deepEqual(p.sent.splice(0).map(m=>m.type),jump?['openNode']:[]);
+      }
+    }
+  }
+});
 
 for (const [id,label,key,type,initial] of [
   ['toggle-node-file-names','显示文件名','showNodeFileNames','setNodeFileNames',true],

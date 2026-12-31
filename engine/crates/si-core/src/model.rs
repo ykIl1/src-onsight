@@ -445,6 +445,32 @@ impl<'de> Deserialize<'de> for Refs {
     }
 }
 
+/// Identifier byte offsets from the C/C++ tree. Keep reads explicit so an
+/// inferred edge, a skipped macro token or an unparsed range has no role.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Accesses {
+    pub(crate) reads: Vec<u32>,
+    pub(crate) writes: Vec<u32>,
+    pub(crate) addresses: Vec<u32>,
+    /// (receiver, direct member, arrow). Both are identifier offsets.
+    pub(crate) members: Vec<(u32, u32, bool)>,
+}
+
+impl Accesses {
+    pub fn role(&self, offset: u32) -> Option<&'static str> {
+        if self.writes.binary_search(&offset).is_ok() { Some("write") }
+        else if self.addresses.binary_search(&offset).is_ok() { Some("address") }
+        else if self.reads.binary_search(&offset).is_ok() { Some("read") }
+        else { None }
+    }
+
+    pub fn member(&self, receiver: u32) -> Option<(u32, &'static str)> {
+        let i = self.members.binary_search_by_key(&receiver, |m| m.0).ok()?;
+        let (_, field, arrow) = self.members[i];
+        Some((field, if arrow { "->" } else { "." }))
+    }
+}
+
 /// Everything extracted from a single file. Depends only on that file's
 /// content and the transparent-macro set, so it can be produced in parallel
 /// and cached by (content hash, set digest).
@@ -517,6 +543,7 @@ pub struct FileFacts {
     locals_sorted: std::sync::OnceLock<bool>,
     /// Each use stores the declaration ID, line and byte column.
     pub local_uses: Vec<(u32, u32, u32)>, // declaration ID, 1-based line, byte column
+    pub accesses: Shared<Accesses>,
     /// What a C++ file says that C has no words for (`None`: a C file).
     pub cxx: Option<Box<Cxx>>,
 }
@@ -962,6 +989,12 @@ impl FileFacts {
         exact(&mut self.defined_names);
         exact(&mut self.locals);
         exact(&mut self.local_uses);
+        if let Some(a) = self.accesses.unique_mut() {
+            exact(&mut a.reads);
+            exact(&mut a.writes);
+            exact(&mut a.addresses);
+            exact(&mut a.members);
+        }
     }
 
     /// What the names (and the texts kept as names) take.
@@ -977,7 +1010,8 @@ impl FileFacts {
         let records = of(&self.records) + self.records.iter().map(|r| of(&r.fields) + of(&r.types) + of(&r.defs)).sum::<usize>();
         [
             ("names", self.names_bytes()),
-            ("refs", self.refs.heap_bytes()),
+            ("refs", self.refs.heap_bytes() + of(&self.accesses.reads) + of(&self.accesses.writes)
+                + of(&self.accesses.addresses) + of(&self.accesses.members)),
             ("defs", of(&self.defs)),
             ("sites", of(&self.sites) + of(&self.inits)),
             ("macros", of(&self.macros) + of(&self.defined_names)),

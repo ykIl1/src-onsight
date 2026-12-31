@@ -1,6 +1,7 @@
 //! Native graph queries for the Source Onsight panes. Requests carry source coordinates
 //! or Norn's persistent symbol identity, never a graph ID across rebuilds.
 use super::*;
+use si_core::model::{Accesses, Shared, NONE};
 
 // Filter in the engine, before the extra row used to signal truncation.
 pub(super) fn excluded(g: &Graph, id: u32, p: &Value) -> bool {
@@ -13,18 +14,65 @@ pub(super) fn excluded(g: &Graph, id: u32, p: &Value) -> bool {
     names.iter().any(|n| n.as_str() == Some(&name))
 }
 
-fn member_site(text: &str, location: &Value) -> bool {
-    let end = location["range"]["end"]["character"].as_u64().unwrap_or(0) as usize;
-    let mut n = 0;
-    let rest = text.trim_start_matches(|c: char| {
-        n += c.len_utf16();
-        n <= end
-    }).trim_start();
-    rest.strip_prefix("->").or_else(|| rest.strip_prefix('.'))
-        .is_some_and(|r| r.trim_start().starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()))
+fn identifier(text: &str) -> &str {
+    text.split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '$').next().unwrap_or("")
 }
 
 impl Server {
+    // Never combine positions from the index with a newer editor buffer.
+    // Both the source hash and the line index are cached per text version.
+    fn accesses(&mut self, file: &str) -> Option<(&SourceText, Shared<Accesses>)> {
+        let facts = self.session.facts_of(file)?;
+        let (hash, accesses) = (facts.hash, facts.accesses.clone());
+        let source = self.source(file);
+        (source.hash() == hash).then_some((source, accesses))
+    }
+
+    // clangd can resolve a use that is not linked in this configuration.
+    // Only accept an exact UTF-16 range of a parsed identifier.
+    pub(super) fn reference_role(&mut self, site: &Value) -> Option<&'static str> {
+        let file = self.relative(&uri_to_path(site["uri"].as_str()?))?;
+        let range = &site["range"];
+        let (start, end) = (&range["start"], &range["end"]);
+        if start["line"] != end["line"] { return None; }
+        let line = usize::try_from(start["line"].as_u64()?).ok()?;
+        let col = usize::try_from(start["character"].as_u64()?).ok()?;
+        let (source, accesses) = self.accesses(&file)?;
+        let base = *source.starts().get(line)?;
+        let text = source.line(line);
+        let byte = source.byte_column(line, col);
+        let role = accesses.role(u32::try_from(base + byte).ok()?)?;
+        let word = identifier(text.get(byte..)?);
+        if word.is_empty() || source.utf16_column(line, byte) != col
+            || col + word.encode_utf16().count() != end["character"].as_u64()? as usize { return None; }
+        Some(role)
+    }
+
+    pub(super) fn reference_row(&mut self, file: &str, line: u32, col: u32, name: &str, members: bool) -> Option<Value> {
+        let access = if col == NONE || line == 0 { None } else {
+            self.accesses(file).and_then(|(source, accesses)| {
+                let base = *source.starts().get(line as usize - 1)?;
+                let pos = u32::try_from(base + col as usize).ok()?;
+                if identifier(source.line(line as usize - 1).get(col as usize..)?) != name { return None; }
+                Some((pos, accesses))
+            })
+        };
+        let member = if members {
+            let (pos, accesses) = access.as_ref()?;
+            let (field, operator) = accesses.member(*pos)?;
+            let source = self.source(file);
+            let word = identifier(source.text.get(field as usize..)?).to_owned();
+            if word.is_empty() { return None; }
+            let (l, c) = source.token_position(field, &word)?;
+            Some(json!({"name":word,"operator":operator,"site":self.exact_location(file,l,c,&word),
+                        "role":accesses.role(field)}))
+        } else { None };
+        let mut row = json!({"site":self.site_location(file,line,col,name),"text":self.line_text(file,line)});
+        if let Some(role) = access.and_then(|(pos, a)| a.role(pos)) { row["role"] = json!(role); }
+        if let Some(member) = member { row["member"] = member; }
+        Some(row)
+    }
+
     pub(super) fn resolve_all(&mut self, p: &Value) -> Value {
         if p["enclosing"] == true {
             let path = uri_to_path(p["textDocument"]["uri"].as_str().unwrap_or(""));
@@ -115,10 +163,9 @@ impl Server {
                 let owner = id.map(|i| self.entry(i));
                 let mut sites = Vec::new();
                 for &(l, c) in &h.uses {
-                    let site = self.exact_location(&h.file, l, c, &h.name);
-                    let text = self.line_text(&h.file, l);
-                    if p["membersOnly"] == true && !member_site(&text, &site) { continue; }
-                    sites.push(json!({"owner":owner,"site":site,"text":text}));
+                    let Some(mut row) = self.reference_row(&h.file, l, c, &h.name, p["membersOnly"] == true) else { continue };
+                    row["owner"] = json!(owner);
+                    sites.push(row);
                     if sites.len() == limit { break; }
                 }
                 return Value::Array(sites);
@@ -149,15 +196,14 @@ impl Server {
                     let active = index.as_ref().is_some_and(|idx| idx.preferred(self.g(), id, e.other, e.ambiguous()));
                     if (extra && !active) || excluded(self.g(), e.other, p) || !seen.insert((e.other, e.line(), column)) { continue; }
                     let file = self.g().file_path(y.file).to_owned();
-                    let mut site = self.site_location(&file, e.line(), column, &name);
+                    let Some(mut row) = self.reference_row(&file, e.line(), column, &name, p["membersOnly"] == true) else { continue };
                     if active {
                         preferred += 1;
-                        site["compileContext"] = json!(if extra { "extra" } else { "listed" });
+                        row["site"]["compileContext"] = json!(if extra { "extra" } else { "listed" });
                     }
-                    let text = self.line_text(&file, e.line());
-                    if p["membersOnly"] == true && !member_site(&text, &site) { continue; }
-                    let owner = (y.kind != kind::FILE).then(|| self.entry(e.other));
-                    refs.push(json!({"owner":owner,"site":site,"text":text,"call":e.kind()==refkind::CALL}));
+                    row["owner"] = if y.kind != kind::FILE { self.entry(e.other) } else { Value::Null };
+                    row["call"] = json!(e.kind()==refkind::CALL);
+                    refs.push(row);
                     if refs.len() == limit && index.is_none() { break; }
                 }
                 return Value::Array(refs);

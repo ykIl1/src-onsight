@@ -2358,6 +2358,7 @@ fn expand_file(
     // (Locals are looked up in the file's own facts, never in this copy.)
     out.locals = Vec::new();
     out.local_uses = Vec::new();
+    out.accesses = Default::default();
     out.shrink();
     let added = ((out.defs.len() - n_defs) as u64, (out.refs.len() - n_refs) as u64);
     Some((out, added.0, added.1))

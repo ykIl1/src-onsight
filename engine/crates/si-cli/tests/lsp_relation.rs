@@ -91,6 +91,36 @@ fn names(rows: &Value) -> Vec<String> {
 }
 
 #[test]
+fn access_lookup_requires_exact_parsed_tokens_and_observes_dirty_buffers() {
+    let dir = std::env::temp_dir().join(format!("norn-lsp-roles-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.c");
+    let src = "int value;\nvoid f(void) { /*😀*/ value = 0; }\n#if 0\nvalue++;\n#endif\n";
+    std::fs::write(&file, src).unwrap();
+    let mut s = Server::start(&dir);
+    ready(&mut s);
+    let pos = "void f(void) { /*😀*/ ".encode_utf16().count();
+    let site = |line: usize, col: usize, len: usize| json!({"uri":uri(&file), "range":{
+        "start":{"line":line,"character":col}, "end":{"line":line,"character":col+len}}});
+    let exact = site(1, pos, 5);
+    let mut unknown = exact.clone();
+    unknown["uri"] = json!(uri(&dir.join("missing.c")));
+    let input = json!({"sites":[exact, site(1, pos+1, 4), site(1, pos, 3),
+        site(0, 4, 5), site(3, 0, 5), unknown, null, exact]});
+    let roles = |s: &mut Server, id| s.ask(id, "source-onsight/referenceRoles", input.clone()).unwrap();
+    assert_eq!(roles(&mut s, 2), json!(["write",null,null,null,null,null,null,"write"]));
+    s.send(json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+        "textDocument":{"uri":uri(&file),"text":src,"version":1}}}));
+    s.send(json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+        "textDocument":{"uri":uri(&file),"version":2},"contentChanges":[{"text":src.replace(" = 0"," == 0")}]}}));
+    s.send(json!({"jsonrpc":"2.0","method":"source-onsight/buffers","params":{
+        "changes":[{"uri":uri(&file),"dirty":true,"version":2}]}}));
+    assert_eq!(roles(&mut s, 3), json!(["read",null,null,null,null,null,null,"read"]));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_static_function_s_callees_are_its_own_and_not_another_file_s() {
     let dir = std::env::temp_dir().join(format!("norn-lsp-static-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("src")).unwrap();

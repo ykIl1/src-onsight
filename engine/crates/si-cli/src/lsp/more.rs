@@ -10,6 +10,7 @@ use super::*;
 pub(super) struct Text {
     pub s: String,
     starts: Vec<usize>,
+    disk_bom: bool,
     pub mask: Vec<u8>,
 }
 
@@ -17,8 +18,15 @@ pub(super) const CODE: u8 = 0;
 const COMMENT: u8 = 1;
 const STRING: u8 = 2;
 
+// VS Code strips exactly one file signature. Keep all other bytes,
+// including line endings, in the saved-buffer check before a rename.
+fn saved_text(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 impl Text {
-    pub fn new(s: String) -> Text {
+    fn new(s: String, from_disk: bool) -> Text {
+        let disk_bom = from_disk && s.starts_with('\u{feff}');
         let b = s.as_bytes();
         let mut starts = vec![0];
         starts.extend(b.iter().enumerate().filter(|(_, &c)| c == b'\n').map(|(i, _)| i + 1));
@@ -52,7 +60,7 @@ impl Text {
                 _ => i += 1,
             }
         }
-        Text { s, starts, mask }
+        Text { s, starts, disk_bom, mask }
     }
 
     pub fn lines(&self) -> usize {
@@ -72,7 +80,8 @@ impl Text {
     /// An offset as an LSP position: line from 0, UTF-16 column.
     pub fn pos(&self, at: usize) -> (usize, usize) {
         let l = self.starts.partition_point(|&s| s <= at) - 1;
-        (l, self.s[self.starts[l]..at].encode_utf16().count())
+        let units = self.s[self.starts[l]..at].encode_utf16().count();
+        (l, units.saturating_sub(usize::from(l == 0 && self.disk_bom)))
     }
 
     pub fn range(&self, from: usize, to: usize) -> Value {
@@ -201,10 +210,10 @@ impl Server {
     /// The text of a file under the root: as open in the editor, else as saved.
     pub(super) fn text_of(&self, file: &str) -> Text {
         let path = self.root.join(file);
-        Text::new(match self.open.get(&path) {
-            Some(t) => t.text.clone(),
-            None => String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned(),
-        })
+        match self.open.get(&path) {
+            Some(t) => Text::new(t.text.clone(), false),
+            None => Text::new(String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned(), true),
+        }
     }
 
     fn file_of(&self, params: &Value) -> Option<String> {
@@ -501,10 +510,16 @@ impl Server {
         let facts = self.session.facts_of(file)?;
         let path = self.root.join(file);
         let text = std::fs::read_to_string(&path).ok()?;
-        if !facts.matches_source(text.as_bytes()) || self.open.get(&path).is_some_and(|s| s.text != text) {
-            return None;
+        if let Some(open) = self.open.get(&path) {
+            // Use editor offsets only when the saved text (apart from a file
+            // signature) and indexed bytes both agree with this buffer.
+            if saved_text(&text) != open.text || !facts.matches_source(open.text.as_bytes()) {
+                return None;
+            }
+            return Some(Text::new(open.text.clone(), false));
         }
-        Some(Text::new(text))
+        if !facts.matches_source(text.as_bytes()) { return None; }
+        Some(Text::new(text, true))
     }
 
     pub(super) fn rename_ready(&self, params: &Value) -> bool {
@@ -538,7 +553,7 @@ impl Server {
             let f = self.session.facts_of(&rel);
             if (source.text.contains(name) || f.is_some_and(|f| f.shared_names().any(|n| n == key))) &&
                 (!f.is_some_and(|f| f.matches_source(source.text.as_bytes()))
-                 || !std::fs::read(path).is_ok_and(|bytes| bytes == source.text.as_bytes())) {
+                 || !std::fs::read_to_string(path).is_ok_and(|text| saved_text(&text) == source.text)) {
                 return false;
             }
         }

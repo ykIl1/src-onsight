@@ -118,6 +118,7 @@ def compilation_context(root, send, spot):
 
 def extended(root):
     from bindings import check_bindings
+    from reference_roles import check_reference_roles
     source = ('int g;\n'
               'int read(int x) { /* 中文😀 */ { int x=1; x++; } return x+x; }\n'
               'int after(void) { {int g=3; g++;} return g; }\n'
@@ -344,6 +345,7 @@ def extended(root):
         print('Startup, live replacement, includes, watcher, empty lists and default restoration passed.')
         compilation_context(root, send, spot)
         check_bindings(root, send, spot)
+        check_reference_roles(root, send, spot)
         force=send('source-onsight/rebuild')
         assert force['parsed']==force['files'] and force['parsed']>0,force
         print('Unsaved buffer, discard and forced native rebuild passed.')

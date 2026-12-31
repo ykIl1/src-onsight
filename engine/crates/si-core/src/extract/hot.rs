@@ -180,6 +180,7 @@ impl<'a> Edit<'a> {
                     let start = Mark::at(&w.out, next.names.len());
                     let extras = unsupported(&w.out);
                     w.tracing = true;
+                    w.uses_file_binding = false;
                     let reused = old.as_ref().zip(changes).filter(|_| can_reuse).is_some_and(|(d, change)| {
                         let Some(pos) = change.before(n, &changed) else { return false };
                         let index = &d.bodies.functions;
@@ -198,7 +199,7 @@ impl<'a> Edit<'a> {
                         w.leave_scope(n.end_byte());
                     }
                     w.tracing = false;
-                    if w.scope.is_none() && unsupported(&w.out) == extras && w.out.defs.len() == start.def + 1
+                    if !w.uses_file_binding && w.scope.is_none() && unsupported(&w.out) == extras && w.out.defs.len() == start.def + 1
                         && w.out.defs[start.def].kind == kind::FUNCTION && w.out.defs[start.def].offset != NONE
                         && !w.out.cxx().dependent_body {
                         next.names.append(&mut w.trace);
@@ -323,6 +324,23 @@ impl Function {
             name: name(p.name), scope: def, type_name: name(p.type_name), line: line(p.line), end_line: line(p.end_line), ..*p
         }));
         w.out.local_uses.extend(bodies.uses[a.uses..b.uses].iter().map(|&(id, l, col)| (local + (id - a.locals as u32), line(l), col)));
+        // Accesses are keyed by byte offset in the original source. A reused
+        // function has identical bytes but may have moved across the file.
+        let from = self.pos as u32;
+        let to = (self.pos + self.len) as u32;
+        let shift = |pos: u32| n.start_byte() as u32 + (pos - from);
+        let append = |src: &[u32], out: &mut Vec<u32>| {
+            let start = src.partition_point(|&pos| pos < from);
+            out.extend(src[start..].iter().copied().take_while(|&pos| pos < to).map(shift));
+        };
+        let accesses = &mut *w.out.accesses;
+        append(&old.accesses.reads, &mut accesses.reads);
+        append(&old.accesses.writes, &mut accesses.writes);
+        append(&old.accesses.addresses, &mut accesses.addresses);
+        let members = &old.accesses.members;
+        let i = members.partition_point(|m| m.0 < from);
+        accesses.members.extend(members[i..].iter().take_while(|m| m.0 < to)
+            .map(|&(receiver, field, arrow)| (shift(receiver), shift(field), arrow)));
         for r in &bodies.refs[a.refs..b.refs] {
             w.out.refs.push(Ref { name: name(r.name), line: line(r.line), scope: def, ..*r });
         }
@@ -372,6 +390,24 @@ mod tests {
         let a = bincode::serialize(&incremental).unwrap();
         let b = bincode::serialize(&full).unwrap();
         assert!(a == b, "first different byte {:?} of {} and {}", a.iter().zip(&b).position(|(a, b)| a != b), a.len(), b.len());
+    }
+
+    #[test]
+    fn comparisons_follow_edits_to_file_scope_bindings() {
+        let mut ex = Extractor::new();
+        let mut hot = HotFiles::default();
+        let sets = MacroSets::default();
+        let src = "int i, j, x, y;\nvoid f(){ if(i<j && x>(y)++){} if(i < j && x > (y)++){} }";
+        let mut prev = ex.extract("compare.cpp", src.as_bytes(), &sets);
+        for text in [src.to_string(), src.replace("int i,", "int k,"), src.to_string()] {
+            let got = hot.extract(text.as_bytes(), &sets, &prev);
+            let expected = if text == src { "write" } else { "read" };
+            for (pos, _) in text.match_indices("y)") {
+                assert_eq!(got.accesses.role(pos as u32), Some(expected));
+            }
+            same(got.clone(), ex.extract("compare.cpp", text.as_bytes(), &sets));
+            prev = got;
+        }
     }
 
     #[test]

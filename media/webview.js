@@ -109,17 +109,6 @@
   ];
   const graphs = new Map();
   let toastTimer = 0;
-  const ROLE_LABEL = {
-    definition: '定义',
-    declaration: '声明',
-    caller: '调用者',
-    callee: '被调用',
-    reference: '引用',
-    member: '成员',
-    type: '类型',
-    derived: '派生',
-    global: '全局',
-  };
 
   const VIEW_LABEL = {
     definition: '定义',
@@ -612,6 +601,8 @@
 
   function renderGrid(relation) {
     const grid = $('relation-grid');
+    const openOnClick = (state.contextAvailable ?? state.panes?.context) === false;
+    $('relation-hint').textContent = (openOnClick ? '单击跳转' : '双击跳转') + ' · 右键关系菜单';
     let renderedNodes = 0;
     const mode = state.maximized || relation.tabs.length === 1 ? 'single' : state.arrangement;
     grid.dataset.arrange = mode;
@@ -657,7 +648,7 @@
       // Count only views whose tree was actually rendered.
       const tree = state.performanceLogging && tile.querySelector('.tree');
       const before = tree && tree.firstElementChild;
-      graph.update(view);
+      graph.update(view, openOnClick);
       if (tree && before !== tree.firstElementChild) { renderedNodes += view.totalNodes; }
     });
     return renderedNodes;

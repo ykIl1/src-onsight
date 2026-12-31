@@ -1,7 +1,6 @@
 // Source Onsight adapter. Context display and configuration adapted from prvlI (MIT).
 import * as vscode from 'vscode';
 import { fileNameFromUri, locationKey } from './core';
-import { roleAt } from './referenceRole';
 import { ContextSnapshots } from './contextSnapshots';
 import { mergeDefinitions, semanticDefinitions } from './semanticDefinition';
 import { mergeRelations, queryRelations, retryInSource } from './semanticRelations';
@@ -47,7 +46,16 @@ function toSymbol(e: Entry): HostSymbol {
 }
 type QueryGuard = (()=>boolean) & {token?:vscode.CancellationToken};
 function check(stale:()=>boolean) { if (stale()) { throw new AnalysisCancelledError(); } }
-interface Use { owner?: Entry; site:Location; text:string; call?:boolean; clangd?:'supplement' }
+type AccessRole = 'read' | 'write' | 'address';
+interface Use {
+  owner?: Entry;
+  site: Location;
+  text: string;
+  call?: boolean;
+  clangd?: 'supplement';
+  role?: AccessRole;
+  member?: { name:string; operator:'.'|'->'; site:Location; role?:AccessRole };
+}
 export type RelationRow = {
   entries?:Entry[];
   uses?:Use[];
@@ -149,7 +157,22 @@ export class SymbolService {
       : {entries:await this.relation(s,direction,stale)};
     if (stale()) { return; }
     const merged=mergeRelations(native,peer,direction,config.maxReferences,s);
-    if (merged!==native) { return merged; }
+    if (merged===native) { return; }
+    // clangd returns bare Locations. Look up only the surviving additions in
+    // Norn, without modifying either provider's cached rows or opening files.
+    if (s.isVariable && merged.uses) {
+      const sites=merged.uses.filter(u=>u.clangd==='supplement').map(u=>u.site);
+      if (sites.length) {
+        const roles=await this.index.ask<(AccessRole|null)[]>('source-onsight/referenceRoles',
+          {sites},s.definition.uri,stale.token).catch(()=>undefined);
+        if (stale()) { return; }
+        if (roles?.length===sites.length) {
+          let i=0;
+          return {...merged,uses:merged.uses.map(u=>u.clangd==='supplement' ? {...u,role:roles[i++] ?? undefined} : u)};
+        }
+      }
+    }
+    return merged;
   }
   async refreshRoot(s:HostSymbol) {
     const current=await this.resolve(s.definition);
@@ -241,7 +264,7 @@ export class SymbolService {
       for (const u of uses) {
         const caller=u.owner?toSymbol(u.owner):undefined;
         const l=location(u.site);
-        const role=u.call?'call':s.isVariable && (!u.clangd || u.text)?roleAt(u.text,l.startCharacter,l.endCharacter):'reference';
+        const role=u.call?'call':s.isVariable ? u.role ?? 'reference' : 'reference';
         push({location:l,role,lineText:u.text,caller,clangd:u.clangd,callerName:caller?.name??fileNameFromUri(l.uri)},u.site);
       }
     }
@@ -359,21 +382,18 @@ export class SymbolService {
     const fields=await this.getMembers(s,()=>false);
     const byName=new Map<string,HostSymbol>();
     for (const field of fields) {
-      if (!byName.has(field.name)) { byName.set(field.name,field); }
+      const name=field.entry.data.name;
+      if (!byName.has(name)) { byName.set(name,field); }
     }
     const refs=await this.related<Use>(s,'references',readConfig().maxReferences+1,true);
     const groups=new Map<string,{member:string;field?:HostSymbol;operator:string;sites:HostNodeSite[]}>();
     const max=readConfig().maxReferences;
     for (const ref of refs.slice(0,max)) {
-      const l=location(ref.site);
-      const m=/^\s*(->|\.)\s*([a-zA-Z_]\w*)/.exec(ref.text.slice(l.endCharacter));
-      if (!m) { continue; }
-      const [,operator,member]=m;
+      if (!ref.member) { continue; }
+      const {name:member,operator,site,role}=ref.member;
       const key=operator+member;
-      const end=l.endCharacter+m[0].length;
-      const start=end-member.length;
       if (!groups.has(key)) { groups.set(key,{member,operator,field:byName.get(member),sites:[]}); }
-      groups.get(key)!.sites.push({location:{...l,startCharacter:start,endCharacter:end},role:roleAt(ref.text,start,end)});
+      groups.get(key)!.sites.push({location:location(site),role:role ?? 'reference'});
     }
     return {items:[...groups.values()],truncated:refs.length>max};
   }

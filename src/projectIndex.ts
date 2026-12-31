@@ -146,7 +146,7 @@ class Engine {
           sendRequest: async (type, params, token, next) => {
             const method=typeof type==='string'?type:type.method;
             const uri=(params as {textDocument?:{uri?:string}})?.textDocument?.uri;
-            if (/^source-onsight\/(resolve|related|relatedBatch|relationBatch|localUses|fileSymbols|contextSites)$/.test(method)
+            if (/^source-onsight\/(resolve|related|relatedBatch|referenceRoles|relationBatch|localUses|fileSymbols|contextSites)$/.test(method)
                 || /^si\/(context|relation|references|assignments|locals|symbols|search)$/.test(method)
                 || (uri && /^textDocument\/(definition|declaration|typeDefinition|implementation|references|rename|prepareRename)$/.test(method))) {
               if (method==='textDocument/prepareRename' || method==='textDocument/rename') {

@@ -192,7 +192,7 @@ impl Server {
             && !matches!(method, "textDocument/rename" | "textDocument/prepareRename");
         let barrier = document_read || matches!(method, "source-onsight/resolve" | "source-onsight/fileSymbols"
             | "source-onsight/related" | "source-onsight/relatedBatch" | "source-onsight/relationBatch" | "source-onsight/contextSites"
-            | "source-onsight/localUses" | "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls"
+            | "source-onsight/localUses" | "source-onsight/referenceRoles" | "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls"
             | "si/locals" | "si/context" | "si/relation" | "si/references" | "si/assignments"
             | "si/search" | "si/symbols" | "si/place" | "si/inactive" | "si/counterpart" | "workspace/symbol");
         if !barrier { return false; }

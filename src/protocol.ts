@@ -402,7 +402,7 @@ export interface HostFocusPaneMessage {
 
 export interface HostStateMessage {
   type: 'state';
-  state: PanelState;
+  state: PanelState & { contextAvailable: boolean };
   display: PaneLayout | 'none';
   dockAll?: boolean;
 }

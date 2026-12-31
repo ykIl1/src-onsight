@@ -28,17 +28,21 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
   let showAlternatives = false;
   let alternativeCount = 0;
   let selectedNodeId = '';
+  let openOnClick = false;
   let lastRelationIdentity = '';
+  let revealId = '';
+  let viewport;
   let layout;
   let current;
   const nodeMap = new Map();
   let connectorFrame = 0;
   let resizeObserver = null;
 
-  function update(relation) {
+  function update(relation, singleClick = false) {
+    openOnClick = singleClick;
     const previous = current;
     const newTree = relation.treeId == null || relation.treeId !== previous?.treeId;
-    const wasLoading = deferredLoading.size > 0;
+    const expanded = deferredLoading.values().next().value;
     deferredLoading.clear();
     current = relation;
     layout = relation.layout;
@@ -49,14 +53,18 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     }
 
     // Rebuilding the same root can assign an old ID to a different branch.
-    if (identity !== lastRelationIdentity || relation.nodeScope !== previous?.nodeScope) {
+    const reset = identity !== lastRelationIdentity || relation.nodeScope !== previous?.nodeScope;
+    if (reset) {
       collapsedNodes.clear();
       showAlternatives = false;
       selectedNodeId = '';
     }
-    if (identity !== lastRelationIdentity) {
+    if (reset || layout !== previous?.layout) {
       lastRelationIdentity = identity;
       els.graphScroll.scrollTo(0, 0);
+      revealId = 'root';
+    } else if (expanded) {
+      revealId = expanded;
     }
 
     // Each tree ID covers all node data, including badges and declarations.
@@ -74,13 +82,15 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
         indexNodes(node);
       }
     }
-    if (newTree || wasLoading || layout !== previous.layout || relation.showLocations !== previous.showLocations ||
+    if (newTree || expanded || layout !== previous.layout || relation.showLocations !== previous.showLocations ||
         graph.maxNameLength !== previous.graph?.maxNameLength ||
         graph.showNodeFileNames !== previous.graph?.showNodeFileNames ||
         graph.showReadWriteCounts !== previous.graph?.showReadWriteCounts) {
-      const focus = !newTree && focusSelector(els.tree.querySelector(':focus'));
+      const focused = reset ? null : els.tree.querySelector(':focus');
+      const focus = focusSelector(focused);
+      if (!revealId && layout !== 'outline') { revealId = visibleAnchor(focused); }
       renderRelationTree(relation);
-      if (focus) { els.tree.querySelector(focus)?.focus({ preventScroll: true }); }
+      restoreFocus(focus);
     } else {
       if (graph.shadow !== previous.graph?.shadow) {
         els.tree.classList.toggle('no-shadow', graph.shadow === false);
@@ -112,6 +122,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
 
   els.alternatives.addEventListener('click', () => {
     showAlternatives = !showAlternatives;
+    revealId = 'root';
     renderRelationTree(current);
   });
 
@@ -126,59 +137,46 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     if (layout === 'outline') {
       els.tree.className = 'tree outline-layout';
       els.tree.innerHTML = renderOutline(relation);
-    } else if (layout === 'vertical') {
-      els.tree.className = 'tree vertical-layout';
-      els.tree.innerHTML = renderVertical(relation);
     } else {
-      els.tree.className = 'tree horizontal-layout' + (relation.mode === 'both' ? ' is-both' : '');
-      els.tree.innerHTML = renderHorizontal(relation);
+      els.tree.className = layout === 'vertical' ? 'tree vertical-layout' : 'tree horizontal-layout';
+      els.tree.classList.toggle('call-graph', Boolean(relation.isFunction || ['callers', 'callees', 'both'].includes(relation.mode)));
+      els.tree.innerHTML = renderGraph(relation);
     }
-    els.connectors.hidden = layout === 'outline';
+    // SVGElement has no HTML hidden property. Keep the previous graph's
+    // absolute SVG out of the scrollable area of a smaller outline.
+    els.connectors.style.display = layout === 'outline' ? 'none' : '';
     const graph = current && current.graph;
     els.tree.classList.toggle('no-shadow', Boolean(graph && graph.shadow === false));
     restoreSelection();
     scheduleConnectors();
   }
 
-  function renderHorizontal(relation) {
-    const left = relation.mode === 'both'
-      ? `<div class="forest-col is-left" data-parent-id="root" data-side="left">${renderForest(relation.left, 'left')}</div>`
-      : '';
+  // Single-direction queries put all results in "right", even callers.
+  // Lay out incoming calls before the root on either axis, including all
+  // their descendants. Both layouts use the same branch and connector DOM.
+  function renderGraph(relation) {
+    const incoming = relation.mode === 'callers' || (relation.mode === 'references' && relation.isFunction);
     const declaration = relation.declaration ? declarationCard(relation.declaration) : '';
-    const right = `<div class="forest-col is-right" data-parent-id="root" data-side="right">${declaration}${renderForest(relation.right, 'right')}</div>`;
-    return `${left}<div class="root-col">${rootCard(relation.root)}</div>${right}`;
+    const before = renderForest(incoming ? relation.right : relation.left, 'before');
+    const after = declaration + (incoming ? '' : renderForest(relation.right, 'after'));
+    const branch = (side, html) => html
+      ? `<div class="forest-col" data-parent-id="root" data-side="${side}">${html}</div>` : '';
+    return branch('before', before) + rootCard(relation.root) + branch('after', after);
   }
 
   // A graph branch has a single wrapper. Outline descendants are sibling rows.
   function renderBranch(node) {
     const wrapper = layout !== 'outline' && els.tree.querySelector(`[data-wrap-id="${cssEscape(node.id)}"]`);
+    const focus = focusSelector(els.tree.querySelector(':focus'));
+    revealId = node.id;
     if (!wrapper) {
       renderRelationTree(current);
-      return;
+    } else {
+      wrapper.outerHTML = renderTreeNode(node, wrapper.parentElement.dataset.side);
+      restoreSelection();
+      scheduleConnectors();
     }
-    wrapper.outerHTML = renderTreeNode(node, wrapper.parentElement.dataset.side || 'right');
-    restoreSelection();
-    scheduleConnectors();
-  }
-
-  function renderVertical(relation) {
-    const root = `<div class="root-col">${rootCard(relation.root)}</div>`;
-    if (relation.mode === 'both') {
-      return (
-        root +
-        '<div class="vertical-sections">' +
-          `<section class="vertical-section"><div class="section-heading">调用者 <span>${relation.counts.callers}</span></div>${renderForest(relation.left, 'left')}</section>` +
-          `<section class="vertical-section"><div class="section-heading">被调用 <span>${relation.counts.callees}</span></div>${relation.declaration ? declarationCard(relation.declaration) : ''}${renderForest(relation.right, 'right')}</section>` +
-        '</div>'
-      );
-    }
-    const declaration = relation.declaration ? declarationCard(relation.declaration) : '';
-    return (
-      root +
-      '<div class="vertical-sections single">' +
-        `<section class="vertical-section">${declaration}${renderForest(relation.right, 'right')}${relation.left.length ? renderForest(relation.left, 'left') : ''}</section>` +
-      '</div>'
-    );
+    restoreFocus(focus);
   }
 
   function renderOutline(relation) {
@@ -249,11 +247,14 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
         .map((tag) => `<span class="tag-badge">${escapeHtml(tag)}</span>`)
         .join('')
       : '';
+    const compact = root.isFunction && root.kindLabel === '函数';
+    const details = (compact ? '' : escapeHtml(root.kindLabel)) +
+      (tags ? `<span class="root-tags">${tags}</span>` : '');
     return (
       `<div class="root-card" data-node-id="${escapeAttr(root.id)}" tabindex="0" role="button" title="${escapeAttr(root.name)}">` +
-        '<div class="root-eyebrow"><span class="root-role">定义</span></div>' +
+        (compact ? '' : '<div class="root-eyebrow"><span class="root-role">定义</span></div>') +
         `<div class="root-name">${nodeGlyph(root)}<span>${nameHtml(root)}</span></div>` +
-        `<div class="root-kind">${escapeHtml(root.kindLabel)}${tags ? `<span class="root-tags">${tags}</span>` : ''}</div>` +
+        (details ? `<div class="root-kind">${details}</div>` : '') +
         locationHtml(root) +
       '</div>'
     );
@@ -283,8 +284,9 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       const glyph = loading ? '…' : collapsed ? '▸' : hasChildren ? '▾' : '+';
       chevron = `<button class="chevron${collapsed ? ' is-collapsed' : ''}${loading ? ' is-loading' : ''}" data-chevron-id="${escapeAttr(node.id)}" type="button" title="${collapsed ? '展开' : hasChildren ? '收起' : '展开'}">${glyph}</button>`;
     }
-    const children = hasChildren && !collapsed
-      ? `<div class="node-children" data-parent-id="${escapeAttr(node.id)}" data-side="${escapeAttr(side)}">${renderForest(node.children, side)}</div>`
+    const forest = hasChildren && !collapsed ? renderForest(node.children, side) : '';
+    const children = forest
+      ? `<div class="node-children" data-parent-id="${escapeAttr(node.id)}" data-side="${escapeAttr(side)}">${forest}</div>`
       : '';
     return (
       `<div class="tree-node${collapsed ? ' is-collapsed' : ''}" data-wrap-id="${escapeAttr(node.id)}">` +
@@ -309,19 +311,17 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     }
     const rows = node.sites.map((site, index) => {
       if (site.alternative && !showAlternatives) { return ''; }
-      const role = site.alternative ? 'Norn 候选' : site.role === 'call'
-        ? '调用'
-        : site.role === 'read'
-          ? '读'
-          : site.role === 'write'
-            ? '写'
-            : site.role === 'address'
-              ? '取址'
-              : '引用';
+      // Keep the clickable positions, but let the edges convey call direction.
+      const role = site.alternative ? 'Norn 候选'
+        : site.role === 'read' ? '读'
+        : site.role === 'write' ? '写'
+        : site.role === 'address' ? '取址'
+        : site.role === 'reference' && !current.isFunction && !node.isFunction ? '引用' : '';
       const label = site.fileName || 'Line';
       const target = site.fileName ? `${site.fileName}:${site.line}` : `第 ${site.line} 行`;
-      return `<button class="node-site role-${escapeAttr(site.role)}" type="button" data-site-node-id="${escapeAttr(node.id)}" data-site-index="${index}" title="在 Context 中查看${escapeAttr(target)}">` +
-        `<span class="node-site-label">${escapeHtml(label)}</span><span class="node-site-line">${site.line}</span><span class="node-site-role">${role}</span>` +
+      return `<button class="node-site role-${escapeAttr(site.role)}" type="button" data-site-node-id="${escapeAttr(node.id)}" data-site-index="${index}" title="${escapeAttr(target)}">` +
+        `<span class="node-site-label">${escapeHtml(label)}</span><span class="node-site-line">${site.line}</span>` +
+        (role ? `<span class="node-site-role">${role}</span>` : '') +
         '</button>';
     });
     return `<span class="node-sites">${rows.join('')}</span>`;
@@ -441,7 +441,43 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       ? ` [data-site-index="${cssEscape(button.dataset.siteIndex)}"]` : ' [data-chevron-id]');
   }
 
+  function restoreFocus(selector) {
+    const target = selector && els.tree.querySelector(selector);
+    if (!target) { return; }
+    target.focus({ preventScroll: true });
+    // A rebuilt card starts at the first site. Reveal its focused row
+    // without moving the graph or any of the other tiles.
+    const list = target.closest('.node-card .node-sites');
+    if (list && list.scrollHeight > list.clientHeight) {
+      const row = target.getBoundingClientRect();
+      const bounds = list.getBoundingClientRect();
+      if (row.bottom > bounds.bottom) { list.scrollTop += row.bottom - bounds.bottom; }
+      else if (row.top < bounds.top) { list.scrollTop -= bounds.top - row.top; }
+    }
+  }
+
   /* ------------------------------------------------------------- connectors */
+
+  function visibleAnchor(focused) {
+    const bounds = els.graphScroll.getBoundingClientRect();
+    const active = focused?.closest('[data-node-id]') || (selectedNodeId && els.tree.querySelector('.is-selected'));
+    for (const card of [active, els.tree.querySelector('.root-card')]) {
+      if (!card) { continue; }
+      const rect = card.getBoundingClientRect();
+      if (rect.left < bounds.right && rect.right > bounds.left && rect.top < bounds.bottom && rect.bottom > bounds.top) {
+        return card.dataset.nodeId;
+      }
+    }
+    return '';
+  }
+
+  // ResizeObserver runs after layout, when a formerly visible card may be
+  // hundreds of rows away. Track visibility while panning the old viewport.
+  function rememberAnchor() {
+    if (viewport && viewport.width === els.graphScroll.clientWidth && viewport.height === els.graphScroll.clientHeight) {
+      viewport.anchor = visibleAnchor(els.tree.querySelector(':focus'));
+    }
+  }
 
   function scheduleConnectors() {
     window.cancelAnimationFrame(connectorFrame);
@@ -467,7 +503,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     const parts = [];
     if (arrows) {
       parts.push(
-        `<defs><marker id="si-arrow-${tabId}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">` +
+        `<defs><marker id="si-arrow-${tabId}" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto">` +
           '<path d="M 0 0 L 8 4 L 0 8 Z" fill="currentColor" stroke="none"/>' +
         '</marker></defs>',
       );
@@ -477,58 +513,57 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     // Nested wrappers immediately follow their parent card. Avoid searching
     // the whole tree once per branch when drawing a large graph.
     const root = els.tree.querySelector('.root-card');
-    const wrappers = els.tree.querySelectorAll('[data-parent-id]');
-    for (const wrapper of wrappers) {
+    const vertical = layout === 'vertical';
+    const x = value => (value - stageRect.left).toFixed(1);
+    const y = value => (value - stageRect.top).toFixed(1);
+    for (const wrapper of els.tree.querySelectorAll('[data-parent-id]')) {
       const parent = wrapper.dataset.parentId === 'root' ? root : wrapper.previousElementSibling;
-      if (!parent) {
-        continue;
-      }
-      const side = wrapper.dataset.side || 'right';
+      if (!parent) { continue; }
+      const before = wrapper.dataset.side === 'before';
       const parentRect = parent.getBoundingClientRect();
       for (const child of wrapper.children) {
         const card = child.classList.contains('tree-node') ? child.firstElementChild : child;
         if (!card) { continue; }
         const childRect = card.getBoundingClientRect();
-        if (childRect.width === 0 || childRect.height === 0) {
-          continue;
-        }
-        if (layout === 'horizontal') {
-          const isLeft = side === 'left';
-          const x1 = (isLeft ? parentRect.left : parentRect.right) - stageRect.left;
-          const y1 = parentRect.top + parentRect.height / 2 - stageRect.top;
-          const x2 = (isLeft ? childRect.right : childRect.left) - stageRect.left;
-          const y2 = childRect.top + childRect.height / 2 - stageRect.top;
-          const midX = x1 + (isLeft ? -1 : 1) * Math.max(18, Math.min(52, Math.abs(x2 - x1) * 0.45));
-          let path;
-          if (lineStyle === 'direct') {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-          } else if (lineStyle === 'curve') {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${midX.toFixed(1)} ${y1.toFixed(1)}, ${midX.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+        if (!childRect.width || !childRect.height) { continue; }
+        const first = before ? childRect : parentRect;
+        const last = before ? parentRect : childRect;
+        const declaration = card.classList.contains('declaration-card');
+        // Reference trees for data symbols retain the symbol first. Nested
+        // callers there still point at the function they use.
+        const reverse = !before && current.mode === 'references' && !declaration;
+        const start = vertical
+          ? [first.left + first.width / 2, first.bottom] : [first.right, first.top + first.height / 2];
+        const end = vertical
+          ? [last.left + last.width / 2, last.top] : [last.left, last.top + last.height / 2];
+        const [x1, y1] = reverse ? end : start;
+        const [x2, y2] = reverse ? start : end;
+        const midX = x((x1 + x2) / 2);
+        const midY = y((y1 + y2) / 2);
+        let path = `M ${x(x1)} ${y(y1)} `;
+        if (lineStyle === 'direct') {
+          // Aim at the base of the arrowhead so that several straight lines
+          // meeting one callee share a single, legible direction marker.
+          if (arrows && !declaration) {
+            const tip = reverse ? -8 : 8;
+            path += vertical
+              ? `L ${x(x2)} ${y(y2 - tip)} V ${y(y2)}`
+              : `L ${x(x2 - tip)} ${y(y2)} H ${x(x2)}`;
           } else {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} H ${midX.toFixed(1)} V ${y2.toFixed(1)} H ${x2.toFixed(1)}`;
+            path += `L ${x(x2)} ${y(y2)}`;
           }
-          parts.push(`<path d="${path}"${marker}/>`);
-          if (!arrows) {
-            parts.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.2"/>`);
-          }
+        } else if (lineStyle === 'curve') {
+          path += vertical
+            ? `C ${x(x1)} ${midY}, ${x(x2)} ${midY}, ${x(x2)} ${y(y2)}`
+            : `C ${midX} ${y(y1)}, ${midX} ${y(y2)}, ${x(x2)} ${y(y2)}`;
         } else {
-          const x1 = parentRect.left + parentRect.width / 2 - stageRect.left;
-          const y1 = parentRect.bottom - stageRect.top;
-          const x2 = childRect.left - stageRect.left;
-          const y2 = childRect.top + childRect.height / 2 - stageRect.top;
-          const midY = y1 + Math.max(12, Math.min(34, (y2 - y1) * 0.45));
-          let path;
-          if (lineStyle === 'direct') {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-          } else if (lineStyle === 'curve') {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-          } else {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} V ${midY.toFixed(1)} H ${x2.toFixed(1)} V ${y2.toFixed(1)}`;
-          }
-          parts.push(`<path d="${path}"${marker}/>`);
-          if (!arrows) {
-            parts.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.2"/>`);
-          }
+          path += vertical
+            ? `V ${midY} H ${x(x2)} V ${y(y2)}`
+            : `H ${midX} V ${y(y2)} H ${x(x2)}`;
+        }
+        parts.push(`<path d="${path}"${declaration ? ' stroke-dasharray="3 3"' : marker}/>`);
+        if (!arrows && !declaration) {
+          parts.push(`<circle cx="${x(x2)}" cy="${y(y2)}" r="2.2"/>`);
         }
       }
     }
@@ -537,9 +572,28 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     els.connectors.setAttribute('width', String(width));
     els.connectors.setAttribute('height', String(height));
     els.connectors.innerHTML = parts.join('');
+    const { clientWidth, clientHeight } = els.graphScroll;
+    const resized = viewport && (viewport.width !== clientWidth || viewport.height !== clientHeight);
+    if (!revealId && resized) { revealId = viewport.anchor; }
+    if (revealId && root) {
+      const anchor = revealId === 'root' ? root : els.tree.querySelector(`[data-node-id="${cssEscape(revealId)}"]`);
+      // Shrinking the SVG can clamp scrollTop/Left. Measure both rectangles
+      // after that adjustment, in the same frame of reference.
+      const stage = els.graphStage.getBoundingClientRect();
+      const rect = (anchor || root).getBoundingClientRect();
+      els.graphScroll.scrollTo(
+        rect.left - stage.left - Math.max(0, (clientWidth - rect.width) / 2),
+        rect.top - stage.top - Math.max(0, (clientHeight - rect.height) / 2),
+      );
+      if (resized) { restoreFocus(focusSelector(els.tree.querySelector(':focus'))); }
+      revealId = '';
+    }
+    viewport = { width: clientWidth, height: clientHeight };
+    rememberAnchor();
   }
 
   els.tree.addEventListener('click', (event) => {
+    if (openOnClick && event.detail > 1) { return; }
     const site = event.target.closest('[data-site-node-id]');
     if (site) {
       event.preventDefault();
@@ -554,7 +608,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
         card.classList.add('is-selected');
       }
       post({
-        type: 'previewNode',
+        type: openOnClick ? 'openNode' : 'previewNode',
         nodeId,
         siteIndex: Number(site.dataset.siteIndex || '0'),
       });
@@ -593,12 +647,13 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       selected.classList.remove('is-selected');
     }
     card.classList.add('is-selected');
-    if (selectedNodeId !== 'root') {
-      post({ type: 'previewNode', nodeId: selectedNodeId });
+    if (openOnClick || selectedNodeId !== 'root') {
+      post({ type: openOnClick ? 'openNode' : 'previewNode', nodeId: selectedNodeId });
     }
   });
 
   els.tree.addEventListener('dblclick', (event) => {
+    if (openOnClick || event.target.closest('[data-chevron-id]')) { return; }
     const site = event.target.closest('[data-site-node-id]');
     if (site) {
       event.preventDefault();
@@ -681,7 +736,8 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     }
   }
 
-  els.graphScroll.addEventListener('scroll', closeNodeMenu, { passive: true });
+  els.tree.addEventListener('focusin', rememberAnchor);
+  els.graphScroll.addEventListener('scroll', () => { closeNodeMenu(); rememberAnchor(); }, { passive: true });
   return {
     tile,
     menuAction,
@@ -690,6 +746,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       for (const node of nodeMap.values()) {
         if (node.children.length) { collapsedNodes.add(node.id); }
       }
+      revealId = 'root';
       renderRelationTree(current);
     },
     expandAll() {

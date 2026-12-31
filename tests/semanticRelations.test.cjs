@@ -21,7 +21,6 @@ const symbol=(target=hub)=>({isFunction:true,entry:{name:target.name,uri:target.
   data:{name:target.name,file:'main.cpp',line:target.selectionRange.start.line+1}}});
 const config={maxReferences:300,maxRelationNodes:500,excludedSymbols:[],excludeMacros:false};
 const core=load('core');
-const referenceRole=load('referenceRole');
 function setup(lines=[],disk={}) {
   const uri=s=>({toString:()=>s});
   const reads=[], requests=[];
@@ -218,7 +217,7 @@ test('semantic pages retain every displaced native site as a selectable alternat
     Uri:{parse:u=>({toString:()=>u})},
     workspace:{getConfiguration:()=>({get:key=>key==='maxReferences'?20:undefined})},
   };
-  const {SymbolService}=load('symbolService',{vscode,'./core':core,'./referenceRole':referenceRole,'./semanticDefinition':{},
+  const {SymbolService}=load('symbolService',{vscode,'./core':core,'./semanticDefinition':{},
     './semanticRelations':{mergeRelations},'./contextSnapshots':{ContextSnapshots:class{}},'./projectIndex':{}});
   const service=new SymbolService({});
   const nativeSites=Array.from({length:19},(_,i)=>loc(10+i,1));
@@ -397,7 +396,7 @@ function relationService(maxReferences=20,sortReferencesByFile=true,index={}) {
   const vscode={Uri:{parse:u=>({toString:()=>u})},workspace:{
     getConfiguration:()=>({get:k=>({maxReferences,sortReferencesByFile})[k]}),
   }};
-  const {SymbolService}=load('symbolService',{vscode,'./core':core,'./referenceRole':referenceRole,'./semanticDefinition':{},
+  const {SymbolService}=load('symbolService',{vscode,'./core':core,'./semanticDefinition':{},
     './semanticRelations':{mergeRelations},'./contextSnapshots':{ContextSnapshots:class{}},'./projectIndex':{}});
   return {mergeRelations,service:new SymbolService(index)};
 }
@@ -419,7 +418,7 @@ test('field references distinguish the destination, sizeof and logging sites on 
     ...variableUses(`memset(${field}, 0xFF, sizeof(${field}));`,name,1090),
     ...variableUses(`${field}[k] = p->b[k]-'0';`,name,1093),
     ...variableUses(`TTI_BIN(${field}, sizeof(${field}));`,name,1097),
-  ].map(u=>({...u,owner}));
+  ].map((u,i)=>({...u,owner,role:i===0||i===2?'write':'read'}));
   const {service}=relationService(20,true,{ask:async()=>uses});
   const root={key:name,name,isVariable:true,kindLabel:'字段',definition:{uri:file,startLine:0,startCharacter:0},
     entry:{kind:'field',data:{name}}};
@@ -435,54 +434,55 @@ test('field references distinguish the destination, sizeof and logging sites on 
 
 test('member access uses the field as the target and preserves UTF-16 columns',async()=>{
   const text='/* 😀 */ memset(&p->buf[i], 0, n); p->buf[j] += p->buf[k];';
+  const fields=variableUses(text,'buf',3);
+  const receivers=variableUses(text,'p',2).map((u,i)=>({...u,text:'p',role:'read',
+    member:{name:'buf',operator:'->',site:fields[i].site,role:i===2?'read':'write'}}));
   const {service}=relationService(20,true,{ask:async(_method,params)=>
-    params.membersOnly ? variableUses(text,'p') : []});
+    params.membersOnly ? receivers : []});
+  const field={name:'Pkt::buf',entry:{data:{name:'buf'}}};
+  service.getMembers=async()=>[field];
   const {items}=await service.getMemberUses({isVariable:true,definition:{uri:file},entry:{kind:'parameter'}});
   assert.equal(items[0].member,'buf');
+  assert.equal(items[0].field,field);
+  assert.equal(items[0].operator,'->');
+  assert(items[0].sites.every(s=>s.location.startLine===3));
   assert.deepEqual(items[0].sites.map(s=>s.role),['write','write','read']);
-  assert.deepEqual(items[0].sites.map(s=>s.location.startCharacter),variableUses(text,'buf').map(u=>u.site.range.start.character));
+  assert.deepEqual(items[0].sites.map(s=>s.location.startCharacter),fields.map(u=>u.site.range.start.character));
 });
 
-test('indexed writes keep selectors, comparisons, siblings and right-hand operands separate',()=>{
-  for (const [text,name,roles] of [
-    ['m[index[i]][j] /* ] */ <<= m[k][l];','m',['write','read']],
-    ['m[index[i]][j] = other[i];','i',['read','read']],
-    ["(p->buf[select(']', i)])[j]++; --rows[k].buf[i];",'buf',['write','write']],
-    ['++rows[k].buf[i]; rows[k].buf[j] = 1;', 'rows',['read','read']],
-    ['if (a[i] == a[j] && a[k] >= 0) a[k] -= a[i];','a',['read','read','read','write','read']],
-    ['sizeof(a[i]++); sizeof(memset(a, 0, n));','a',['read','read']],
-    ['sizeof ++a[i]; sizeof memset(a, 0, n); noexcept(std::memset(a,0,n));','a',['read','read','read']],
-    ['return (mask & flags[i]) || check(&flags[i]);','flags',['read','address']],
-    ['(uintptr_t)&flags; (unsigned long)&flags[i]; (mask) & flags;', 'flags',['address','address','read']],
-    ['(u64)&buf[i]; (uint32)&buf; (DWORD_PTR)&buf;','buf',['address','address','address']],
-    ['(const uintptr_t)&buf; (std::uintptr_t)&buf; sizeof(uint64_t) & buf[i];','buf',['address','address','read']],
-    ['if (ready) (a[i])++; (a[i]) = n; sizeof a[j]++;','a',['write','write','read']],
-    ['get(a[i]) = 1; use(a[i]); // a[i] = 2','a',['read','read','read']],
-    ['slot<int>(p->id) = 1; slot<pair<int, long>>(p->id)++;','id',['read','read']],
-    ['if (x > (y)++ || i < j && x > (y)++) {}','y',['write','write']],
-    ['x++; --x; x |= 3; y = x; take(&x);','x',['write','write','write','read','address']],
-  ]) {
-    const actual=variableUses(text,name).map(({site:{range:r}})=>referenceRole.roleAt(text,r.start.character,r.end.character));
-    assert.deepEqual(actual,roles,text);
-  }
+test('reference roles come from the engine even when text is absent or misleading',async()=>{
+  const {service}=relationService();
+  const uses=[
+    {site:loc(0,0),text:'buf = 1',role:'read'},
+    {site:loc(1,0),text:'',role:'write'},
+    {site:loc(2,0),text:'buf',role:'address'},
+    {site:loc(3,0),text:'buf++'},
+    {site:loc(4,0),text:'buf()',call:true,role:'read'},
+  ];
+  const roles=async isVariable=>(await service.getReferences({isVariable},()=>false,'references',{uses})).items.map(i=>i.role);
+  assert.deepEqual(await roles(true),['read','write','address','reference','call']);
+  assert.deepEqual(await roles(false),['reference','reference','reference','reference','call']);
 });
 
-test('only direct buffer destinations of recognized library calls count as writes',()=>{
-  for (const [text,name,roles] of [
-    ['std::memcpy((void *) &rows[i].buf[j], p->buf, sizeof(p->buf));','buf',['write','read','read']],
-    ['::memmove(buf + 2, buf, n);','buf',['write','read']],
-    ['memset((buf + 2), 0, n); memset(((char *)buf + off), 0, n);','buf',['write','write']],
-    ['memset((void *)(&buf[i]), 0, n); if (ok) ::memset(buf, 0, n);','buf',['write','write']],
-    ['memset(off + buf, 0, n); memset(off + 1 < n ? buf : other, 0, n);','off',['read','read']],
-    ['memset(&rows[i].buf[i], i, i);','i',['read','read','read','read']],
-    ['memset(rows[i].buf, 0, n);','rows',['read']],
-    ['memset(/* dest */ (buf), 0, n); strcpy(buf, src);','buf',['write','write']],
-    ['memset(pick(buf), 0, n); memset(other, buf[0], sizeof(buf));','buf',['read','read','read']],
-    ['obj.memset(buf, 0, n); custom::memset(buf, 0, n); log_memset(buf);','buf',['read','read','read']],
-  ]) {
-    const actual=variableUses(text,name).map(({site:{range:r}})=>referenceRole.roleAt(text,r.start.character,r.end.character));
-    assert.deepEqual(actual,roles,text);
-  }
+test('clangd-only variable sites use one Norn lookup after deduplication, without mutating cached rows',async()=>{
+  const s={...symbol(),isFunction:false,isVariable:true,key:'hub',definition:{uri:file,startLine:0,startCharacter:4}};
+  const native={site:loc(1,0),text:'hub',role:'write'};
+  const extra=[loc(2,0),loc(3,0,other)];
+  const peer={uses:[native.site,...extra].map(site=>({site,clangd:'supplement',text:'hub++'}))};
+  const calls=[];
+  const {service}=relationService(20,true,{
+    semantic:async()=>peer,
+    async ask(method,params){
+      if(method==='source-onsight/related') return [native];
+      calls.push([method,params]);
+      return ['address',null];
+    },
+  });
+  const row=await service.supplementRelations(s,'references',()=>false);
+  assert.deepEqual(calls,[['source-onsight/referenceRoles',{sites:extra}]]);
+  const result=await service.getReferences(s,()=>false,'references',row);
+  assert.deepEqual(result.items.map(r=>r.role),['write','address','reference']);
+  assert(peer.uses.every(use=>use.role===undefined));
 });
 
 test('Norn and the semantic overlay share the selected build page without losing any original sites',async()=>{

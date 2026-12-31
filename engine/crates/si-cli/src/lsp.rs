@@ -253,6 +253,7 @@ fn display_name(g: &Graph, sym: u32) -> String {
 /// are superseded before a lookup, so only index on the first request.
 struct SourceText {
     text: String,
+    disk_bom: bool,
     starts: std::cell::OnceCell<Vec<usize>>,
     hash: std::cell::OnceCell<u64>,
     directives: std::cell::OnceCell<u64>,
@@ -260,13 +261,37 @@ struct SourceText {
 
 impl SourceText {
     fn new(text: String) -> Self {
-        Self { text, starts: Default::default(), hash: Default::default(), directives: Default::default() }
+        Self { text, disk_bom: false, starts: Default::default(), hash: Default::default(), directives: Default::default() }
+    }
+
+    fn from_disk(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(text) => Self { disk_bom: text.starts_with('\u{feff}'), ..Self::new(text) },
+            Err(err) => {
+                // Tree-sitter indexed the original bytes. A replacement
+                // character can occupy more bytes than the invalid sequence,
+                // shifting every subsequent token, even on unrelated lines.
+                let raw = err.as_bytes();
+                let mut text = String::with_capacity(raw.len());
+                for chunk in raw.utf8_chunks() {
+                    text.push_str(chunk.valid());
+                    text.extend(std::iter::repeat_n('?', chunk.invalid().len()));
+                }
+                let source = Self::new(text);
+                source.hash.set(si_core::model::FileFacts::source_hash(raw)).unwrap();
+                source
+            }
+        }
     }
 
     // Publishing a generation visits every open document. Only hash a
     // particular version once, even during edits in a different document.
     fn matches(&self, facts: &si_core::model::FileFacts) -> bool {
-        facts.hash == *self.hash.get_or_init(|| si_core::model::FileFacts::source_hash(self.text.as_bytes()))
+        facts.hash == self.hash()
+    }
+
+    fn hash(&self) -> u64 {
+        *self.hash.get_or_init(|| si_core::model::FileFacts::source_hash(self.text.as_bytes()))
     }
 
     fn directive_shape(&self) -> u64 {
@@ -287,6 +312,18 @@ impl SourceText {
         if !self.text.get(offset..)?.starts_with(name) { return None; }
         let n = self.starts().partition_point(|&s| s <= offset);
         Some((n as u32, (offset - self.starts()[n - 1]) as u32))
+    }
+
+    // The index includes the UTF-8 BOM in byte offsets. Editors omit it
+    // from UTF-16 positions, and supply already decoded buffers on open.
+    fn byte_column(&self, index: usize, character: usize) -> usize {
+        let bom = usize::from(index == 0 && self.disk_bom);
+        byte_at(self.line(index), character.saturating_add(bom))
+    }
+
+    fn utf16_column(&self, index: usize, byte: usize) -> usize {
+        let bom = usize::from(index == 0 && self.disk_bom);
+        utf16_at(self.line(index), byte).saturating_sub(bom)
     }
 
     fn line(&self, index: usize) -> &str {
@@ -368,7 +405,7 @@ impl Server {
             Some(source) => source,
             None => self.lines.entry(file.to_owned()).or_insert_with(|| {
                 let bytes = std::fs::read(&path).unwrap_or_default();
-                SourceText::new(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+                SourceText::from_disk(bytes)
             }),
         }
     }
@@ -393,7 +430,7 @@ impl Server {
         let base = *source.starts().get(line as usize - 1)?;
         let text = source.line(line as usize - 1);
         let b = text.as_bytes();
-        let at = byte_at(text, character);
+        let at = source.byte_column(line as usize - 1, character);
         let asm = si_core::assembly::supports(&file);
         let word = |c| is_ident(c) || (asm && (c == b'.' || c == b'$'));
         let start = (0..at).rev().take_while(|&i| word(b[i])).last().unwrap_or(at);
@@ -417,7 +454,7 @@ impl Server {
                 .filter(|&i| (i == 0 || !is_ident(b[i - 1])) && b.get(i + name.len()).is_none_or(|&c| !is_ident(c)))
                 .find(|&i| !self.session.facts_of(file).is_some_and(|f| f.bound_token(l,i as u32)));
             if let Some(c) = col {
-                found = Some((l, utf16_at(&text, c)));
+                found = Some((l, self.source(file).utf16_column(l.saturating_sub(1) as usize, c)));
                 break;
             }
         }
@@ -534,7 +571,7 @@ impl Server {
     }
 
     fn exact_location(&mut self, file: &str, line: u32, byte: u32, name: &str) -> Value {
-        let col = utf16_at(&self.line_text(file, line), byte as usize);
+        let col = self.source(file).utf16_column(line as usize - 1, byte as usize);
         json!({ "uri": path_to_uri(&self.root.join(file)),
             "range": { "start": { "line": line-1, "character": col },
                        "end": { "line": line-1, "character": col + name.encode_utf16().count() } } })
@@ -2262,6 +2299,11 @@ impl Server {
             "source-onsight/resolve" => self.resolve_all(params),
             "source-onsight/contextSites" => self.context_sites(params),
             "source-onsight/related" => self.related(params),
+            "source-onsight/referenceRoles" => {
+                let sites = params["sites"].as_array()?;
+                if sites.len() > LIMIT + 1 { return None; }
+                Value::Array(sites.iter().map(|site| json!(self.reference_role(site))).collect())
+            }
             "source-onsight/relatedBatch" | "source-onsight/relationBatch" => {
                 let one = if method == "source-onsight/relatedBatch" { "source-onsight/related" } else { "si/relation" };
                 let rows = params["requests"].as_array()?;
@@ -2287,8 +2329,9 @@ impl Server {
                 let mut uses = Vec::new();
                 if let Some(h) = self.local_hit(params, true) {
                     for (l, c) in h.uses {
-                        let site = self.exact_location(&h.file, l, c, &h.name);
-                        uses.push(json!({"site":site,"text":self.line_text(&h.file,l)}));
+                        if let Some(row) = self.reference_row(&h.file, l, c, &h.name, false) {
+                            uses.push(row);
+                        }
                     }
                 }
                 Value::Array(uses)
@@ -2415,7 +2458,10 @@ impl Server {
             }
             "textDocument/didSave" => {
                 if let Some(path) = doc() {
-                    self.schedule.pending.remove(&path);
+                    // On disk a BOM or another encoding can change the byte
+                    // offsets of a saved buffer. Recheck the editor version
+                    // against the new facts at the next read barrier.
+                    if self.open.contains_key(&path) { self.schedule.pending.insert(path.clone()); }
                     self.schedule.dirty.remove(&path);
                     self.session.buffer(path.clone(), None);
                     self.update(vec![path]);
@@ -2434,7 +2480,10 @@ impl Server {
                     } else { None };
                     self.schedule.pending.remove(&path);
                     if text.is_some() { self.schedule.dirty.insert(path.clone()); }
-                    else { self.schedule.dirty.remove(&path); }
+                    else {
+                        self.schedule.dirty.remove(&path);
+                        if self.open.contains_key(&path) { self.schedule.pending.insert(path.clone()); }
+                    }
                     if self.session.buffer(path.clone(), text) { paths.push(path); }
                     else if self.open.get(&path).is_some_and(|doc| self.session.facts_of(&rel).is_some_and(|f| doc.matches(f))) {
                         self.schedule.record(&path);

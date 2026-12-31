@@ -1433,7 +1433,7 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   left: 0;
   z-index: 0;
   overflow: visible;
-  color: var(--si-line-strong);
+  color: color-mix(in srgb, var(--si-fg) 56%, transparent);
   pointer-events: none;
 }
 
@@ -1476,18 +1476,55 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   z-index: 1;
 }
 
-/* ---------------------------------------------------------------- horizontal tree */
-
+/* Opposite sides of the same tree meet at the root. The first layout stacks
+   siblings vertically, the second puts siblings in a horizontal row. */
 .tree.horizontal-layout {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--si-tree-gap, 40px);
-  min-width: max-content;
+  --level-direction: row;
+  --incoming-direction: row-reverse;
+  --sibling-direction: column;
 }
 
-.root-col {
-  flex: 0 0 auto;
-  padding-top: 2px;
+.tree.vertical-layout {
+  --level-direction: column;
+  --incoming-direction: column-reverse;
+  --sibling-direction: row;
+}
+
+.tree.horizontal-layout,
+.tree.vertical-layout,
+.tree-node {
+  display: flex;
+  flex-direction: var(--level-direction);
+  align-items: center;
+  gap: var(--si-tree-gap, 40px);
+  width: max-content;
+  flex: none;
+}
+
+.forest-col,
+.node-children {
+  display: flex;
+  flex-direction: var(--sibling-direction);
+  flex: none;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+[data-side="before"] {
+  align-items: flex-end;
+}
+
+[data-side="before"] > .tree-node {
+  flex-direction: var(--incoming-direction);
+}
+
+.call-graph .root-card {
+  min-width: 170px;
+  padding-block: 7px;
+}
+
+.call-graph .node-card {
+  min-width: 152px;
 }
 
 .root-card {
@@ -1571,25 +1608,6 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   flex-wrap: wrap;
   gap: 3px;
   margin-left: 3px;
-}
-
-.forest-col {
-  display: flex;
-  flex: 0 0 auto;
-  flex-direction: column;
-  gap: 7px;
-  min-width: 0;
-}
-
-.forest-col.is-left {
-  align-items: flex-end;
-}
-
-.tree-node {
-  display: flex;
-  align-items: flex-start;
-  gap: 0;
-  min-width: 0;
 }
 
 .node-card {
@@ -1756,6 +1774,14 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   overflow: visible;
 }
 
+/* A long list of sites should not push the caller's name off the graph.
+   Keep every site focusable and allow the outline to show the full list. */
+.node-card .node-sites {
+  max-height: clamp(40px, 14vh, 103px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
 .node-site {
   display: inline-flex;
   align-items: center;
@@ -1851,38 +1877,19 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
   background: var(--si-accent-soft);
 }
 
-.node-children {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding-left: var(--si-tree-gap, 42px);
-  margin-left: 2px;
-}
-
-.forest-col.is-left .tree-node {
-  flex-direction: row-reverse;
-}
-
-.forest-col.is-left .node-children {
-  align-items: flex-end;
-  padding-right: var(--si-tree-gap, 42px);
-  padding-left: 0;
-  margin-right: 2px;
-}
-
-.forest-col.is-left .node-card {
-  border-right: 2px solid var(--si-line-strong);
+.horizontal-layout [data-side="before"] .node-card {
+  border-right-width: 2px;
+  border-right-color: var(--si-line-strong);
   border-left-width: 1px;
+  border-left-color: var(--si-border);
 }
 
-.forest-col.is-left .node-card.role-caller {
+.horizontal-layout [data-side="before"] .node-card.role-caller {
   border-right-color: var(--vscode-charts-blue, #75beff);
-  border-left-color: var(--si-border);
 }
 
-.forest-col.is-left .node-card.role-reference {
+.horizontal-layout [data-side="before"] .node-card.role-reference {
   border-right-color: var(--vscode-charts-green, #89d185);
-  border-left-color: var(--si-border);
 }
 
 .declaration-card {
@@ -1919,89 +1926,6 @@ body:is(.vscode-light, .vscode-high-contrast-light) .code-text .tok-field {
 
 .declaration-card .mini-badge {
   margin-left: auto;
-}
-
-/* ---------------------------------------------------------------- vertical */
-
-.tree.vertical-layout {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  min-width: 280px;
-}
-
-.tree.vertical-layout .root-col {
-  display: flex;
-  justify-content: flex-start;
-}
-
-.vertical-sections {
-  display: flex;
-  align-items: flex-start;
-  gap: 26px;
-}
-
-.vertical-sections.single {
-  display: block;
-}
-
-.vertical-section {
-  min-width: 220px;
-  flex: none;
-}
-
-.section-heading {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 8px;
-  color: var(--si-muted);
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.section-heading span {
-  font-weight: 500;
-  letter-spacing: 0;
-}
-
-.tree.vertical-layout .tree-node {
-  display: block;
-}
-
-.tree.vertical-layout .node-children {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding-left: 14px;
-  margin-left: 12px;
-  border-left: 1px solid var(--si-line);
-}
-
-.tree.vertical-layout .forest-col {
-  align-items: stretch;
-}
-
-.tree.vertical-layout .forest-col.is-left .tree-node {
-  flex-direction: column;
-}
-
-.tree.vertical-layout .forest-col.is-left .node-children {
-  padding-right: 0;
-  padding-left: 14px;
-  margin-left: 12px;
-  margin-right: 0;
-  align-items: stretch;
-  border-right: 0;
-  border-left: 1px solid var(--si-line);
-}
-
-.tree.vertical-layout .declaration-card {
-  margin-bottom: 7px;
-  width: max-content;
-  min-width: 220px;
 }
 
 /* ---------------------------------------------------------------- outline */
