@@ -333,6 +333,9 @@ export function getWebviewHtml(
 
   <div class="node-menu" id="node-menu" hidden role="menu">
     <div class="node-menu-title" id="node-menu-title"></div>
+    <button class="menu-item" id="toggle-node-file-names" type="button" role="menuitemcheckbox" aria-checked="true">
+      <span class="menu-icon" aria-hidden="true"></span><span>显示文件名</span>
+    </button>
     <button class="menu-item" id="toggle-read-write-counts" type="button" role="menuitemcheckbox" aria-checked="false">
       <span class="menu-icon" aria-hidden="true"></span><span>显示读写次数</span>
     </button>

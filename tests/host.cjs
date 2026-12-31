@@ -355,6 +355,7 @@ async function suite(){
   assert.equal(typeof nodeScope,'number');
   assert.equal(r.state.relation.graph.maxNameLength,64);
   assert.equal(r.state.relation.graph.showReadWriteCounts,false);
+  assert.equal(r.state.relation.graph.showNodeFileNames,true);
   assert.equal(r.state.relation.root.locationLabel,'boot.s');
   assert.equal(r.state.relation.right[0].locationLabel,'scope.c');
   assert.equal(r.state.relation.right[0].sites[0].fileName,'boot.s');
@@ -381,15 +382,21 @@ async function suite(){
     const counts=await until(d=>d.state.relation?.graph.showReadWriteCounts);
     assert.equal(counts.state.relation.treeId,treeId);
     assert(counts.state.relation.locked);
+    await relationConfig.update('showNodeFileNames',false,v.ConfigurationTarget.Global);
+    const hidden=await until(d=>d.state.relation?.graph.showNodeFileNames===false);
+    assert.equal(hidden.state.relation.treeId,treeId);
+    assert(hidden.state.relation.graph.showReadWriteCounts && hidden.state.relation.locked);
     await relationConfig.update('showLocations',true,v.ConfigurationTarget.Workspace);
     const locations=await until(d=>d.state.relation?.showLocations);
     assert.notEqual(locations.state.relation.treeId,treeId);
     assert.equal(locations.state.relation.nodeScope,nodeScope);
     assert.match(locations.state.relation.right[0].locationLabel,/scope\.c:27$/);
+    assert.equal(locations.state.relation.graph.showNodeFileNames,false);
     assert.equal(locations.state.relation.graph.maxNameLength,5);
     assert(locations.state.relation.locked);
   } finally {
     await relationConfig.update('showReadWriteCounts',undefined,v.ConfigurationTarget.Global);
+    await relationConfig.update('showNodeFileNames',undefined,v.ConfigurationTarget.Global);
     await relationConfig.update('showLocations',undefined,v.ConfigurationTarget.Workspace);
     await relationConfig.update('relationMaxNameLength',undefined,v.ConfigurationTarget.Workspace);
   }

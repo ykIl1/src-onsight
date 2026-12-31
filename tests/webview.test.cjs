@@ -79,14 +79,35 @@ test('Relation labels node files separately from cross-file navigation in all th
   assert.deepEqual(opened,target.sites.map(site=>site.location));
   const {graph,tree}=relationGraph();
   for (const layout of ['horizontal','vertical','outline']) {
-    graph.update({layout,treeId:1,mode:'both',counts:{callers:1,callees:1},graph:{},showLocations:false,
+    const view={layout,treeId:1,mode:'both',counts:{callers:1,callees:1},graph:{},showLocations:false,
       root:project(host('root','main.c')),declaration:project(host('decl','main.h')),
-      left:[project(host('caller','other.c'))],right:[child]});
+      left:[project(host('caller','other.c'))],right:[child]};
+    graph.update(view);
     const html=tree.innerHTML;
     assert.equal(html.match(/class="node-location"/g).length,4);
     for (const file of ['main.c','main.h','other.c','scope.c']) assert(html.includes('>'+file+'</span>'));
     assert.match(html,/data-site-index="0".*?>boot&lt;&amp;&quot;\.s<.*?>2<.*?data-site-index="1".*?>Line<.*?>31<.*?>scope\.c</);
     assert.doesNotMatch(html,/×2|count-badge/);
+    graph.update({...view,graph:{showNodeFileNames:false}});
+    assert.doesNotMatch(tree.innerHTML,/node-location|scope\.c|main\.[ch]|other\.c/);
+    assert.match(tree.innerHTML,/data-site-index="0".*?>boot&lt;&amp;&quot;\.s<.*?>2</);
+    graph.update({...view,graph:{showNodeFileNames:true}});
+    assert.equal(tree.innerHTML,html);
+  }
+});
+
+test('file name visibility preserves line numbers, read/write totals and collapsed branches',()=>{
+  const {graph,tree}=relationGraph();
+  const node=id=>({id,name:id,kindLabel:'函数',role:'reference',locationLabel:id+'.c:27',children:[]});
+  const view={treeId:1,layout:'horizontal',mode:'references',showLocations:true,root:node('root'),left:[],
+    right:[{...node('fn'),readCount:1,sites:[{line:27,role:'read'}],children:[node('nested')]}]};
+  graph.update({...view,graph:{showReadWriteCounts:true}});
+  graph.collapseAll();
+  for (const showNodeFileNames of [false,true]) {
+    graph.update({...view,graph:{showReadWriteCounts:true,showNodeFileNames}});
+    assert.equal(tree.innerHTML.includes('fn.c:27'),showNodeFileNames);
+    assert.match(tree.innerHTML,/>读1</);
+    assert.doesNotMatch(tree.innerHTML,/nested/);
   }
 });
 
@@ -445,50 +466,55 @@ function sampleRelation() {
     counts:{references:0},totalNodes:1,left:[],right:[]};
 }
 
-test('the node menu persists the read/write preference in both directions, off by default',async()=>{
-  const setting=contributes.configuration.properties['source-onsight.showReadWriteCounts'];
-  assert.equal(setting.default,false);
-  assert.equal(setting.scope,'application');
-  const updates=[];
-  const vscode={ConfigurationTarget:{Global:1},workspace:{
-    getConfiguration(section){return {update(...args){updates.push([section,...args]);}};},
-  }};
-  const {SourceOnsightController}=load('../src/controller.ts',vscode);
-  const controller=Object.create(SourceOnsightController.prototype);
-  const p=page();
-  const toggle=p.node('toggle-read-write-counts');
-  assert.match(p.html,/id="toggle-read-write-counts"[^>]*role="menuitemcheckbox"[^>]*>[\s\S]*?显示读写次数/);
-  for (const enabled of [false,true]) {
-    const relation=sampleRelation();
-    relation.root.children=[];
-    relation.graph.showReadWriteCounts=false;
-    p.receive({type:'state',display:'relation',state:{relation}});
-    const tile=p.node('relation-grid').children[0], tree=tile.querySelector('.tree');
-    const card=tile.querySelector('[data-node-id="root"]');
-    card.dataset.nodeId='root';
-    card.closest=selector=>selector==='[data-node-id]'?card:null;
-    let focus;
-    card.focus=options=>{focus=options;};
-    tree.contextmenu({target:card,preventDefault(){},stopPropagation(){},clientX:20,clientY:20});
-    const menu=p.node('node-menu');
-    assert.equal(menu.hidden,false);
-    assert.equal(toggle['aria-checked'],'false');
-    if (enabled) {
-      // Another window changed the preference while this menu was open.
-      const {root,left,right,...metadata}=relation;
-      p.receive({type:'state',display:'relation',state:{relation:{...metadata,graph:{showReadWriteCounts:true}}}});
+for (const [id,label,key,type,initial] of [
+  ['toggle-node-file-names','显示文件名','showNodeFileNames','setNodeFileNames',true],
+  ['toggle-read-write-counts','显示读写次数','showReadWriteCounts','setReadWriteCounts',false],
+]) {
+  test(`the node menu persists ${key} in both directions and follows external changes`,async()=>{
+    const setting=contributes.configuration.properties['source-onsight.'+key];
+    assert.equal(setting.default,initial);
+    assert.equal(setting.scope,'application');
+    const updates=[];
+    const vscode={ConfigurationTarget:{Global:1},workspace:{
+      getConfiguration(section){return {update(...args){updates.push([section,...args]);}};},
+    }};
+    const {SourceOnsightController}=load('../src/controller.ts',vscode);
+    const controller=Object.create(SourceOnsightController.prototype);
+    const p=page();
+    const toggle=p.node(id);
+    const button=p.html.split('id="'+id+'"')[1].split('</button>')[0];
+    assert(button.includes('role="menuitemcheckbox"') && button.includes(label));
+    for (const enabled of [initial,!initial]) {
+      const relation=sampleRelation();
+      relation.root.children=[];
+      p.receive({type:'state',display:'relation',state:{relation}});
+      const tile=p.node('relation-grid').children[0], tree=tile.querySelector('.tree');
+      const card=tile.querySelector('[data-node-id="root"]');
+      card.dataset.nodeId='root';
+      card.closest=selector=>selector==='[data-node-id]'?card:null;
+      let focus;
+      card.focus=options=>{focus=options;};
+      tree.contextmenu({target:card,preventDefault(){},stopPropagation(){},clientX:20,clientY:20});
+      const menu=p.node('node-menu');
       assert.equal(menu.hidden,false);
-      assert.equal(toggle['aria-checked'],'true');
+      assert.equal(toggle['aria-checked'],String(initial));
+      if (enabled!==initial) {
+        // Another window changed the preference while this menu was open.
+        const {root,left,right,...metadata}=relation;
+        p.receive({type:'state',display:'relation',state:{relation:{...metadata,graph:{[key]:enabled}}}});
+        assert.equal(menu.hidden,false);
+        assert.equal(toggle['aria-checked'],String(enabled));
+      }
+      toggle.click();
+      assert(menu.hidden);
+      assert.deepEqual(focus,{preventScroll:true});
+      assert.deepEqual(p.sent,[{fromTab:'a',type,enabled:!enabled}]);
+      await controller.onWebviewMessage(p.sent.shift());
     }
-    toggle.click();
-    assert(menu.hidden);
-    assert.deepEqual(focus,{preventScroll:true});
-    assert.deepEqual(p.sent,[{fromTab:'a',type:'setReadWriteCounts',enabled:!enabled}]);
-    await controller.onWebviewMessage(p.sent.shift());
-  }
-  await controller.onWebviewMessage({type:'setReadWriteCounts',enabled:'false'});
-  assert.deepEqual(updates,[true,false].map(value=>['source-onsight','showReadWriteCounts',value,1]));
-});
+    await controller.onWebviewMessage({type,enabled:'false'});
+    assert.deepEqual(updates,[!initial,initial].map(value=>['source-onsight',key,value,1]));
+  });
+}
 
 test('the bottom bar waits for Relation even when Context has already arrived',()=>{
   const p=page(), pane=p.node('relation-pane');

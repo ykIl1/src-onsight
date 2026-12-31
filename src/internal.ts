@@ -163,6 +163,7 @@ export interface WorkspaceAnalyzerConfig {
   excludeMacros: boolean;
   excludedSymbols: string[];
   showLocations: boolean;
+  showNodeFileNames: boolean;
   showReadWriteCounts: boolean;
   expandDuplicateBranches: boolean;
   contextLineNumbers: boolean;

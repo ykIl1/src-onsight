@@ -481,6 +481,7 @@ export function readConfig(): WorkspaceAnalyzerConfig {
     excludeMacros: config.get<boolean>('excludeMacros') ?? false,
     excludedSymbols: config.get<string[]>('excludedSymbols') ?? [],
     showLocations: config.get<boolean>('showLocations') ?? false,
+    showNodeFileNames: config.get<boolean>('showNodeFileNames') ?? true,
     showReadWriteCounts: config.get<boolean>('showReadWriteCounts') ?? false,
     expandDuplicateBranches: config.get<boolean>('expandDuplicateBranches') ?? false,
     contextLineNumbers: config.get<boolean>('contextLineNumbers') ?? true,

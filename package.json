@@ -792,6 +792,13 @@
           "default": false,
           "description": "重复出现的分支也自动展开；关闭时重复分支保持折叠。"
         },
+        "source-onsight.showNodeFileNames": {
+          "order": 1,
+          "type": "boolean",
+          "scope": "application",
+          "default": true,
+          "description": "在关系节点底部显示所在文件名。也可右键单击节点切换。"
+        },
         "source-onsight.showLocations": {
           "order": 1,
           "type": "boolean",

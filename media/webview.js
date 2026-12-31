@@ -103,6 +103,10 @@
   let menuTabId = '';
   let menuTreeId;
   let menuFocusSelector;
+  const graphToggles = [
+    { button: $('toggle-node-file-names'), type: 'setNodeFileNames', checked: graph => graph.showNodeFileNames !== false },
+    { button: $('toggle-read-write-counts'), type: 'setReadWriteCounts', checked: graph => graph.showReadWriteCounts === true },
+  ];
   const graphs = new Map();
   let toastTimer = 0;
   const ROLE_LABEL = {
@@ -684,7 +688,9 @@
 
   function renderRelation(relation) {
     renderRelationTabs(relation);
-    $('toggle-read-write-counts').setAttribute('aria-checked', String(relation.graph.showReadWriteCounts === true));
+    for (const { button, checked } of graphToggles) {
+      button.setAttribute('aria-checked', String(checked(relation.graph)));
+    }
     els.relationBack.disabled = !relation.canGoBack;
     els.relationForward.disabled = !relation.canGoForward;
     els.depthValue.textContent = String(relation.depth);
@@ -1453,13 +1459,15 @@
     post({ type: 'openContext', line: Number(row.dataset.line) });
   });
 
-  $('toggle-read-write-counts').addEventListener('click', () => {
-    if (!menuNodeId || !state.relation) { return; }
-    const trigger = graphs.get(menuTabId)?.tile.querySelector(menuFocusSelector);
-    post({ type: 'setReadWriteCounts', enabled: !state.relation.graph.showReadWriteCounts });
-    closeNodeMenu();
-    trigger?.focus({ preventScroll: true });
-  });
+  for (const { button, type, checked } of graphToggles) {
+    button.addEventListener('click', () => {
+      if (!menuNodeId || !state.relation) { return; }
+      const trigger = graphs.get(menuTabId)?.tile.querySelector(menuFocusSelector);
+      post({ type, enabled: !checked(state.relation.graph) });
+      closeNodeMenu();
+      trigger?.focus({ preventScroll: true });
+    });
+  }
   els.nodeMenu.addEventListener('click', (event) => {
     const button = event.target.closest('[data-menu-action], [data-menu-expand]');
     if (!button || !menuNodeId) { return; }

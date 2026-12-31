@@ -1515,10 +1515,11 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       this.postState();
       return;
     }
-    if (message.type === 'setReadWriteCounts') {
+    if (message.type === 'setReadWriteCounts' || message.type === 'setNodeFileNames') {
       if (typeof message.enabled === 'boolean') {
+        const setting = message.type === 'setNodeFileNames' ? 'showNodeFileNames' : 'showReadWriteCounts';
         await vscode.workspace.getConfiguration('source-onsight')
-          .update('showReadWriteCounts', message.enabled, vscode.ConfigurationTarget.Global);
+          .update(setting, message.enabled, vscode.ConfigurationTarget.Global);
       }
       return;
     }
@@ -2069,6 +2070,7 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       canGoBack: tab.historyIndex > 0,
       canGoForward: tab.historyIndex >= 0 && tab.historyIndex < tab.history.length - 1,
       graph: {
+        showNodeFileNames: config.showNodeFileNames,
         showReadWriteCounts: config.showReadWriteCounts,
         maxNameLength: config.relationMaxNameLength,
         lineStyle: config.relationLineStyle,

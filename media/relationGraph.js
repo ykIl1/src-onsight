@@ -76,6 +76,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     }
     if (newTree || wasLoading || layout !== previous.layout || relation.showLocations !== previous.showLocations ||
         graph.maxNameLength !== previous.graph?.maxNameLength ||
+        graph.showNodeFileNames !== previous.graph?.showNodeFileNames ||
         graph.showReadWriteCounts !== previous.graph?.showReadWriteCounts) {
       const focus = !newTree && focusSelector(els.tree.querySelector(':focus'));
       renderRelationTree(relation);
@@ -96,6 +97,7 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
   }
 
   function locationHtml(node) {
+    if (current.graph?.showNodeFileNames === false) { return ''; }
     const label = node.locationLabel;
     return label ? `<span class="node-location" title="${escapeAttr(label)}">${escapeHtml(label)}</span>` : '';
   }
