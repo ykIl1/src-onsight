@@ -4,7 +4,7 @@
 
 [下载 Windows x64 安装包](https://github.com/ykIl1/src-onsight/releases/latest) · 需要 VS Code 1.90 或更高版本 · 默认无需安装 clangd
 
-![光标位于 uart_send 时，左下方显示函数定义，右下方同时显示调用者和被调函数](./media/guide/call-graph.png)
+![双向关系图中，同级函数竖排，箭头从左侧的调用者经 uart_send 指向右侧的被调函数](./media/guide/call-graph.png)
 
 图中，光标停在第 22 行的 `uart_send` 上。左下方的 **Context** 显示第 11 行的实现。右下方的 **Relation** 选了“双向”，左边是调用它的 `send_alarm` 和 `send_status`，右边是它调用的 `uart_write_byte` 和 `uart_flush`。
 
@@ -62,9 +62,9 @@ int main(void) {
 
 ## 从一行代码追到调用入口
 
-想知道哪条调用链发出了 `ALARM`？在 **Relation** 中把“关系”切到 **调用者**，点“层级”旁的 **+** 调到 2。沿箭头就能读出调用顺序 `main → send_alarm → uart_send`。节点下方保留可点击的行号。
+想知道哪条调用链发出了 `ALARM`？在 **Relation** 中把“关系”切到 **调用者**，点“层级”旁的 **+** 调到 2。点击右上角的第二个布局按钮，让同级函数横排。沿左侧分支的箭头从上往下读，就能看到 `main → send_alarm → uart_send`。
 
-![两层调用者视图中，send_alarm 的第 26 行被选中，main 在第 31 行调用它](./media/guide/callers.png)
+![同级横排的两层调用者视图，右侧选中 send_alarm 的第 26 行，左侧预览发送 ALARM 的代码](./media/guide/callers.png)
 
 1. **单击** `send_alarm` 下的 `Line 26`。左侧会预览发送 `ALARM` 的那一行，编辑器仍停在原处。
 2. 点击 **Relation** 标题栏的锁，固定这张图。**双击** `Line 26` 跳到调用位置，再双击同一分支的 `Line 31`，就能看到 `main` 从哪里调用了 `send_alarm`。
@@ -83,6 +83,14 @@ int main(void) {
 按 **`Ctrl+Alt+O`** 或点击 **文件符号**。输入变量名 `sent`，在 **File Symbols** 里展开函数和变量，单击某一行就能跳过去。图中 `sent` 在第 12 行定义，第 15 行累加，第 18 行返回。把光标放在 `sent` 上按 `F8`，就能像图中一样高亮它。
 
 ![File Symbols 展开 sent 后列出两处使用位置，右侧源码中对应位置已高亮](./media/guide/file-symbols.png)
+
+### 区分变量的读和写
+
+把光标放在 `sent` 上，在 **Relation** 中选择 **引用（所有使用）**，右键单击节点，勾选 **显示读写次数**。第 15 行的 `++sent` 更新变量，第 18 行的 `return sent` 只取值，所以 `uart_send` 节点显示“读1 写1”。
+
+![关闭 Context 后，sent 的引用图将第 15 行标为写、第 18 行标为读，底部提示单击跳转](./media/guide/read-write.png)
+
+像图中这样关闭 **Context** 后，单击 `Line 15` 或 `Line 18` 就能跳到对应的源码行。
 
 ## 常用快捷键
 
