@@ -2,7 +2,7 @@
   "name": "source-onsight",
   "displayName": "Source Onsight",
   "description": "用 Norn 索引 C/C++ 与汇编，在上下文和关系窗口中浏览定义、引用、调用链与符号。",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "publisher": "source-onsight-local",
   "icon": "media/icon.png",
   "license": "Apache-2.0",
