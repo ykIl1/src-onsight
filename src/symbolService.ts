@@ -85,8 +85,12 @@ export class SymbolService {
       const rows=s.entry.data.symbolId ? entities.get(s.entry.data.symbolId)! : matches;
       const decl=rows.find(d=>d.entry.declaration);
       if (!s.entry.declaration && decl) { s.declaration=decl.definition; }
-      if (this.declarations.size>500) { this.declarations.clear(); }
-      this.declarations.set(s.key,rows);
+      // Enclosing-symbol queries can return just the function body.
+      // Only cache the complete list from an exact symbol lookup.
+      if (!enclosing) {
+        if (this.declarations.size>500) { this.declarations.clear(); }
+        this.declarations.set(s.key,rows);
+      }
     }
     return matches;
   }
@@ -188,7 +192,7 @@ export class SymbolService {
     return closest ? toSymbol(closest) : s;
   }
   async findDeclarationFromReferences(s:HostSymbol,stale:()=>boolean) {
-    if (isLocal(s) || s.declaration || supplemental(s)) { return; }
+    if (isLocal(s) || s.isPrototype || s.declaration || supplemental(s)) { return; }
     const rows=this.declarations.get(s.key) ?? await this.resolve(s.definition,false,stale);
     check(stale);
     const d=rows.find(r=>r.entry.declaration && (!s.entry.data.symbolId || s.entry.data.symbolId===r.entry.data.symbolId));
@@ -397,7 +401,7 @@ export class SymbolService {
     }
     return {items:[...groups.values()],truncated:refs.length>max};
   }
-  async getDeclarationSites(s:HostSymbol) {
+  async getDeclarationSites(s:HostSymbol): Promise<{symbol:HostSymbol;role:'declaration'|'definition'}[]> {
     const hits=s.nativeDeclaration?[s,s.nativeDeclaration]:supplemental(s)?[s]:this.declarations.get(s.key) ?? await this.resolve(s.definition);
     return hits.filter(m=>!s.entry.data.symbolId || m.entry.data.symbolId===s.entry.data.symbolId)
       .map(symbol=>({symbol,role:symbol.entry.declaration?'declaration':'definition'}));
@@ -490,6 +494,7 @@ export class AnalysisCancelledError extends Error {
 }
 export function readConfig(): WorkspaceAnalyzerConfig {
   const config = vscode.workspace.getConfiguration('source-onsight');
+  const showReadWrite = config.get<boolean>('showReadWrite') === true;
   return {
     maxReferences: clampNumber(config.get<number>('maxReferences'), 300, 20, 2000),
     maxRelationNodes: clampNumber(config.get<number>('maxRelationNodes'), 500, 50, 5000),
@@ -497,15 +502,18 @@ export function readConfig(): WorkspaceAnalyzerConfig {
     excludeMacros: config.get<boolean>('excludeMacros') ?? false,
     excludedSymbols: config.get<string[]>('excludedSymbols') ?? [],
     showLocations: config.get<boolean>('showLocations') ?? false,
-    showNodeFileNames: config.get<boolean>('showNodeFileNames') ?? true,
+    showNodeIcons: config.get<boolean>('showNodeIcons') ?? false,
+    showNodeFileNames: config.get<boolean>('showNodeFileNames') ?? false,
+    alwaysShowCallLines: showReadWrite || config.get<boolean>('alwaysShowCallLines') === true,
+    showReadWrite,
     showReadWriteCounts: config.get<boolean>('showReadWriteCounts') ?? false,
     expandDuplicateBranches: config.get<boolean>('expandDuplicateBranches') ?? false,
     contextLineNumbers: config.get<boolean>('contextLineNumbers') ?? true,
     relationMaxNameLength: clampNumber(config.get<number>('relationMaxNameLength'), 64, 1, Number.MAX_SAFE_INTEGER),
     relationLineStyle: readLineStyle(config.get<string>('relationLineStyle')),
-    relationSpacing: clampNumber(config.get<number>('relationSpacing'), 40, 18, 120),
+    relationSpacing: clampNumber(config.get<number>('relationSpacing'), 20, 18, 120),
     relationArrows: config.get<boolean>('relationArrows') ?? true,
-    relationNodeShadow: config.get<boolean>('relationNodeShadow') ?? true,
+    relationNodeShadow: config.get<boolean>('relationNodeShadow') ?? false,
   };
 }
 

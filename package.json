@@ -792,12 +792,26 @@
           "default": false,
           "description": "重复出现的分支也自动展开；关闭时重复分支保持折叠。"
         },
+        "source-onsight.showNodeIcons": {
+          "order": 1,
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "description": "在 Relation 关系图和轮廓列表中显示节点图标（如 ƒ 和 ◆）。也可右键单击节点切换。"
+        },
         "source-onsight.showNodeFileNames": {
           "order": 1,
           "type": "boolean",
           "scope": "application",
-          "default": true,
+          "default": false,
           "description": "在关系节点底部显示所在文件名。也可右键单击节点切换。"
+        },
+        "source-onsight.alwaysShowCallLines": {
+          "order": 1,
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "description": "在 Relation 关系图和轮廓列表中列出调用或引用的行号。关闭时同时关闭“显示读写”，仍可悬停查看位置。"
         },
         "source-onsight.showLocations": {
           "order": 1,
@@ -805,12 +819,19 @@
           "default": false,
           "description": "在关系节点底部的文件名后追加行号。"
         },
+        "source-onsight.showReadWrite": {
+          "order": 1,
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "description": "在 Relation 的引用行号旁显示“读”“写”“取址”标记。开启时自动开启“显示行号”。关闭时保留行号，不影响读写次数。"
+        },
         "source-onsight.showReadWriteCounts": {
           "order": 1,
           "type": "boolean",
           "scope": "application",
           "default": false,
-          "description": "在关系节点上显示读写次数（如“读10 写1”）。也可右键单击节点切换。"
+          "description": "在关系节点上显示读写次数（如“读10 写1”）。此设置不影响行号旁的读写标记。也可右键单击节点切换。"
         },
         "source-onsight.relationMaxNameLength": {
           "order": 1,
@@ -838,10 +859,10 @@
         "source-onsight.relationSpacing": {
           "order": 1,
           "type": "number",
-          "default": 40,
+          "default": 20,
           "minimum": 18,
           "maximum": 120,
-          "description": "Relation 树节点列间距。"
+          "description": "Relation 关系图相邻层级的间距（像素）。"
         },
         "source-onsight.relationArrows": {
           "order": 1,
@@ -852,7 +873,7 @@
         "source-onsight.relationNodeShadow": {
           "order": 1,
           "type": "boolean",
-          "default": true,
+          "default": false,
           "description": "显示关系节点阴影。"
         },
         "source-onsight.debounceMs": {

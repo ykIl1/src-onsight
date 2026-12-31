@@ -34,6 +34,7 @@ class Element {
   appendChild(child) { this.children.push(child); }
   scrollTo(x,y) { this.scrollTop=y; }
   addEventListener(type, listener) { this[type] = listener; }
+  removeEventListener(type, listener) { if (this[type] === listener) delete this[type]; }
   setAttribute(name, value) { this[name] = String(value); }
   getBoundingClientRect() { return {height:20}; }
   querySelector() { return null; }
@@ -52,7 +53,7 @@ function relationTile() {
 
 function relationGraph() {
   let scheduled;
-  const window = {requestAnimationFrame(draw){scheduled=draw;},cancelAnimationFrame(){}};
+  const window = {addEventListener(){},requestAnimationFrame(draw){scheduled=draw;},cancelAnimationFrame(){}};
   const create = new Function('window', graphScript+'\nreturn createRelationGraph;')(window);
   const tile = relationTile();
   const escape = text => text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
@@ -63,7 +64,7 @@ function relationGraph() {
 test('call graphs transpose the same branches, preserving site links without role labels',()=>{
   const fn=(id,role,...children)=>({id,name:id,role,kindLabel:'函数',isFunction:true,children,
     sites:[{line:18,role:role==='reference'?'reference':'call'}]});
-  const base={isFunction:true,root:fn('root','definition'),left:[],graph:{},treeId:1};
+  const base={isFunction:true,root:fn('root','definition'),left:[],graph:{alwaysShowCallLines:true},treeId:1};
   for (const mode of ['both','callers','callees','references']) {
     const {graph,tree}=relationGraph();
     const caller=mode==='references'?'reference':'caller';
@@ -90,12 +91,160 @@ test('call graphs transpose the same branches, preserving site links without rol
   }
 });
 
-test('redrawing a card reveals its focused site within the scrollable list',()=>{
+test('all five display options start off and can be reset without replacing the tree',()=>{
+  const root={id:'root',name:'sent',role:'definition',isVariable:true,kindLabel:'变量',locationLabel:'uart.c',children:[]};
+  const fn={id:'sender',name:'uart_send',role:'reference',isFunction:true,kindLabel:'函数',locationLabel:'uart.c',
+    sites:[{line:15,role:'write'},{line:18,role:'read'}],readCount:1,writeCount:1,children:[]};
+  const options=value=>({showNodeIcons:value,showNodeFileNames:value,alwaysShowCallLines:value,
+    showReadWrite:value,showReadWriteCounts:value});
+  for (const layout of ['horizontal','vertical','outline']) {
+    const {graph,tree}=relationGraph();
+    const view={layout,treeId:1,mode:'references',root,left:[],right:[fn],graph:{}};
+    graph.update(view);
+    const compact=tree.innerHTML;
+    assert.match(compact,/title="[^"]*uart\.c:15[^"]*uart\.c:18/);
+    assert.doesNotMatch(compact,/◆|ƒ|class="node-location"|data-site-index=|node-site-role|count-badge/);
+    assert.doesNotMatch(compact.replace(/<[^>]+>/g,''),/uart\.c|Line|15|18|读|写/);
+    graph.update({...view,graph:options(true)});
+    assert.match(tree.innerHTML,/◆.*?ƒ/);
+    assert.match(tree.innerHTML,/>uart\.c</);
+    assert.match(tree.innerHTML,/>读1<.*?>写1</);
+    assert.match(tree.innerHTML,/data-site-index="0".*?>15<.*?>写<.*?data-site-index="1".*?>18<.*?>读</);
+    graph.update({...view,graph:options(false)});
+    assert.equal(tree.innerHTML,compact);
+  }
+});
+
+test('graphs and outlines keep single calls in the tooltip until line links are enabled',()=>{
+  const root={id:'root',name:'uart_send',role:'definition',isFunction:true,kindLabel:'函数',locationLabel:'uart.c',children:[]};
+  const caller={...root,id:'caller',name:'main',role:'caller',sites:[{line:31,role:'call'}]};
+  const callee={...root,id:'callee',name:'write',role:'callee',locationLabel:'output.c',
+    sites:[{line:19,role:'call',fileName:'boot<&".s'}]};
+  for (const layout of ['horizontal','vertical','outline']) {
+    const {graph,tree}=relationGraph();
+    const view={layout,treeId:1,mode:'both',isFunction:true,root,left:[caller],right:[callee],graph:{}};
+    graph.update(view);
+    const compact=tree.innerHTML;
+    assert.doesNotMatch(compact,/class="node-location"|◆|ƒ|data-site-index=|class="node-sites"/);
+    if (layout!=='outline') assert.doesNotMatch(compact,/>函数</);
+    assert.match(compact,/title="[^"]*boot&lt;&amp;&quot;\.s:19/);
+    assert.match(compact,/title="[^"]*uart\.c:31/);
+    graph.update({...view,graph:{alwaysShowCallLines:true}});
+    assert.match(tree.innerHTML,/data-site-node-id="caller" data-site-index="0".*?>31</);
+    assert.match(tree.innerHTML,/data-site-node-id="callee" data-site-index="0".*?>boot&lt;&amp;&quot;\.s<.*?>19</);
+    assert.doesNotMatch(tree.innerHTML,/class="node-location"/);
+    graph.update({...view,graph:{alwaysShowCallLines:false}});
+    assert.equal(tree.innerHTML,compact);
+    graph.update({...view,treeId:2,showLocations:true,graph:{showNodeFileNames:true},
+      left:[{...caller,locationLabel:'uart.c:27'}]});
+    assert.match(tree.innerHTML,/>uart\.c:27</);
+    assert.match(tree.innerHTML,/title="[^"]*uart\.c:31/);
+    assert.doesNotMatch(tree.innerHTML,/data-site-index=/);
+  }
+});
+
+test('line visibility preserves multi-site tooltips, candidate expansion and original navigation indices',()=>{
+  const root={id:'root',name:'uart_send',role:'definition',isFunction:true,kindLabel:'函数',children:[]};
+  const sites=[{line:17,role:'call',alternative:true},{line:26,role:'call'},{line:38,role:'call'},
+    {line:47,role:'call',alternative:true}];
+  const caller={...root,id:'caller',name:'main',role:'caller',locationLabel:'uart.c',sites};
+  for (const layout of ['horizontal','vertical','outline']) {
+    const {graph,tree,alternatives}=relationGraph();
+    const view={layout,treeId:1,mode:'callers',isFunction:true,root,left:[],right:[caller],graph:{}};
+    const showLines={alwaysShowCallLines:true};
+    const checkRows=(indices,lines=true)=>{
+      const rows=[...tree.innerHTML.matchAll(/data-site-index="(\d+)"[^>]*>(.*?)<\/button>/g)];
+      assert.deepEqual(rows.map(([,index])=>Number(index)),indices);
+      for (const [position,[,index,body]] of rows.entries()) {
+        if (lines) {
+          assert.equal(Number(body.match(/class="node-site-line">(\d+)</)?.[1]),sites[index].line);
+        } else {
+          assert.match(body,/Norn 候选/);
+          assert.doesNotMatch(body,/node-site-line|>Line</);
+        }
+        if ((layout!=='outline'||!lines) && indices.length>1) {
+          assert.equal(body.match(/class="node-site-number">(\d+\.)</)?.[1],(position+1)+'.');
+        }
+      }
+    };
+    graph.update(view);
+    assert.equal(alternatives.hidden,false);
+    checkRows([]);
+    assert.match(tree.innerHTML,/title="[^"]*uart\.c:26[^"]*uart\.c:38/);
+    assert.doesNotMatch(tree.innerHTML,/uart\.c:(17|47)/);
+    graph.update({...view,graph:showLines});
+    checkRows([1,2]);
+    alternatives.click();
+    checkRows([0,1,2,3]);
+    graph.update(view);
+    checkRows([0,3],false);
+    for (const line of [17,26,38,47]) assert(tree.innerHTML.includes('uart.c:'+line));
+    graph.update({...view,graph:{showReadWrite:true}});
+    checkRows([0,1,2,3]);
+    alternatives.click();
+    graph.update({...view,treeId:2,right:[{...caller,sites:sites.slice(0,2)}]});
+    checkRows([]);
+    assert.match(tree.innerHTML,/title="[^"]*uart\.c:26/);
+    const candidate={...view,treeId:3,right:[{...caller,sites:[sites[0]]}]};
+    graph.update(candidate);
+    assert.doesNotMatch(tree.innerHTML,/data-node-id="caller"/);
+    alternatives.click();
+    checkRows([0],false);
+    assert.match(tree.innerHTML,/data-node-id="caller"/);
+    assert.match(tree.innerHTML,/title="[^"]*uart\.c:17/);
+    graph.update({...candidate,graph:showLines});
+    assert.match(tree.innerHTML,/data-site-index="0".*?>17<.*?>Norn 候选</);
+    assert.doesNotMatch(tree.innerHTML,/node-site-number/);
+  }
+});
+
+test('single accesses follow the line and label preferences in graphs and outlines',()=>{
+  const root={id:'root',name:'port',role:'definition',kindLabel:'变量',isVariable:true,children:[]};
+  for (const layout of ['horizontal','vertical','outline']) {
+    for (const mode of ['references','memberAccess']) {
+      const {graph,tree}=relationGraph();
+      const owner=mode==='references'?{role:'reference',isFunction:true,kindLabel:'函数'}:{role:'member',kindLabel:'字段'};
+      const right=['write','read','address','reference'].map((role,i)=>({...owner,id:role,name:role,children:[],
+        locationLabel:'port.c',sites:[{line:41+i,role,fileName:i===2?'driver.c':undefined}]}));
+      const view={layout,treeId:1,mode,root,left:[],right,graph:{}};
+      const lines=()=>{
+        assert.match(tree.innerHTML,/data-site-node-id="write" data-site-index="0".*?>41</);
+        assert.match(tree.innerHTML,/data-site-node-id="read" data-site-index="0".*?>42</);
+        assert.match(tree.innerHTML,/data-site-node-id="address" data-site-index="0".*?>driver\.c<.*?>43</);
+        assert.match(tree.innerHTML,/data-site-node-id="reference" data-site-index="0".*?>44</);
+      };
+      graph.update(view);
+      const compact=tree.innerHTML;
+      assert.doesNotMatch(compact,/>写<|>读<|>取址</);
+      assert.doesNotMatch(compact,/data-site-index=/);
+      for (const location of ['port.c:41','port.c:42','driver.c:43','port.c:44']) assert(compact.includes(location));
+      graph.update({...view,graph:{alwaysShowCallLines:true}});
+      lines();
+      assert.doesNotMatch(tree.innerHTML,/>写<|>读<|>取址</);
+      graph.update({...view,graph:{alwaysShowCallLines:true,showReadWrite:true}});
+      assert.match(tree.innerHTML,/data-site-node-id="write" data-site-index="0".*?>41<.*?>写</);
+      assert.match(tree.innerHTML,/data-site-node-id="read" data-site-index="0".*?>42<.*?>读</);
+      assert.match(tree.innerHTML,/data-site-node-id="address" data-site-index="0".*?>43<.*?>取址</);
+      const labelled=tree.innerHTML;
+      // Settings may publish the labels change before the matching line update.
+      graph.update({...view,graph:{alwaysShowCallLines:false,showReadWrite:true}});
+      assert.equal(tree.innerHTML,labelled);
+      graph.update({...view,graph:{alwaysShowCallLines:true,showReadWrite:false}});
+      lines();
+      assert.doesNotMatch(tree.innerHTML,/>写<|>读<|>取址</);
+      graph.update({...view,graph:{alwaysShowCallLines:false,showReadWrite:false}});
+      assert.equal(tree.innerHTML,compact);
+    }
+  }
+});
+
+test('redrawing a compact node reveals its focused site within a long scrollable list',()=>{
   const {graph,tree}=relationGraph();
   const root={id:'root',name:'main',role:'definition',kindLabel:'函数',children:[]};
   const fn={...root,id:'r0',name:'write',role:'callee',sites:Array.from({length:20},(_,i)=>({line:i+1,role:'call'}))};
-  const view={root,left:[],right:[fn],treeId:1,layout:'vertical',graph:{}};
+  const view={root,left:[],right:[fn],treeId:1,layout:'vertical',graph:{alwaysShowCallLines:true}};
   graph.update(view);
+  assert.equal(tree.innerHTML.match(/data-site-index=/g).length,20);
   const card=new Element(), oldButton=new Element(), newButton=new Element(), list=new Element();
   card.dataset.nodeId='r0';
   oldButton.dataset.siteIndex='19';
@@ -109,9 +258,71 @@ test('redrawing a card reveals its focused site within the scrollable list',()=>
   newButton.focus=options=>{focused=options;};
   tree.querySelector=selector=>selector===':focus'?oldButton:
     selector==='[data-node-id="r0"] [data-site-index="19"]'?newButton:null;
-  graph.update({...view,graph:{showNodeFileNames:false}});
+  graph.update({...view,graph:{...view.graph,showNodeFileNames:true}});
   assert.deepEqual(focused,{preventScroll:true});
   assert.equal(list.scrollTop,350);
+});
+
+test('hiding a focused row in a list of calls returns keyboard focus to its node',()=>{
+  const root={id:'root',name:'main',role:'definition',isFunction:true,kindLabel:'函数',children:[]};
+  const callee={...root,id:'r0',name:'write',role:'callee',sites:[{line:21,role:'call'},{line:23,role:'call'}]};
+  for (const layout of ['horizontal','vertical','outline']) {
+    const {graph,tree}=relationGraph();
+    const view={root,left:[],right:[callee],treeId:1,mode:'callees',layout,graph:{alwaysShowCallLines:true}};
+    graph.update(view);
+    assert.match(tree.innerHTML,/data-site-index="1"/);
+    const oldButton=new Element(), node=new Element();
+    node.dataset.nodeId='r0';
+    oldButton.dataset.siteIndex='1';
+    oldButton.closest=selector=>selector==='button'?oldButton:node;
+    node.closest=()=>null;
+    let focused;
+    node.focus=options=>{focused=options;};
+    tree.querySelector=selector=>selector===':focus'?oldButton:selector==='[data-node-id="r0"]'?node:null;
+    graph.update({...view,graph:{alwaysShowCallLines:false}});
+    assert.doesNotMatch(tree.innerHTML,/data-site-index=/);
+    assert.deepEqual(focused,{preventScroll:true});
+  }
+});
+
+test('toggling outline line links keeps visible keyboard focus at the same viewport position',()=>{
+  const {graph,tree}=relationGraph();
+  const scroll=graph.tile.querySelector('.graph-scroll');
+  scroll.clientHeight=150;
+  scroll.getBoundingClientRect=()=>({top:40,bottom:190});
+  const root={id:'root',name:'port',role:'definition',kindLabel:'变量',children:[]};
+  const sites=Array.from({length:30},(_,i)=>({line:i+1,role:'read'}));
+  const right=Array.from({length:25},(_,i)=>({id:i===12?'current':'r'+i,name:'fn'+i,
+    kindLabel:'函数',role:'reference',children:[],sites:i===11?sites:[]}));
+  const view={treeId:1,layout:'outline',mode:'references',root,left:[],right,graph:{}};
+  graph.update(view);
+  scroll.scrollTop=240;
+  let active;
+  const row=offset=>{
+    const node=new Element();
+    node.dataset.nodeId='current';
+    node.closest=selector=>selector==='[data-node-id]'?node:null;
+    node.getBoundingClientRect=()=>({top:offset-scroll.scrollTop,bottom:offset-scroll.scrollTop+20});
+    node.focus=()=>{active=node;};
+    return node;
+  };
+  const compact=row(320), expanded=row(860);
+  active=compact;
+  tree.querySelector=selector=>{
+    if (selector===':focus') return active;
+    if (selector==='[data-node-id="current"]') return tree.innerHTML.includes('data-site-index=')?expanded:compact;
+    return null;
+  };
+  graph.update({...view,graph:{alwaysShowCallLines:true}});
+  assert.equal(active,expanded);
+  assert.equal(active.getBoundingClientRect().top,80);
+  graph.update(view);
+  assert.equal(active,compact);
+  assert.equal(active.getBoundingClientRect().top,80);
+  // Panning the focused row out of view must not pull it back on a refresh.
+  scroll.scrollTop=0;
+  graph.update({...view,graph:{alwaysShowCallLines:true}});
+  assert.equal(scroll.scrollTop,0);
 });
 
 test('resizing a tile follows a visible root or focus, but not a node scrolled out of view',()=>{
@@ -165,6 +376,29 @@ test('resizing a tile follows a visible root or focus, but not a node scrolled o
   assert.equal(scroll.scrollLeft,0);
 });
 
+test('shrinking a Relation tile keeps a focused call visible in a node taller than the viewport',()=>{
+  const {graph,tree,draw}=relationGraph(), tile=graph.tile;
+  const scroll=tile.querySelector('.graph-scroll'), card=new Element(), row=new Element();
+  tile.getClientRects=()=>[{}];
+  scroll.clientWidth=400;
+  scroll.clientHeight=300;
+  scroll.getBoundingClientRect=()=>({top:0,left:0,right:400,bottom:scroll.clientHeight});
+  tile.querySelector('.graph-stage').getBoundingClientRect=()=>({top:-scroll.scrollTop,left:0,width:400,height:500});
+  card.dataset.nodeId='r0';
+  row.dataset.siteIndex='31';
+  row.closest=selector=>selector==='button'?row:selector==='[data-node-id]'?card:null;
+  row.focus=()=>{};
+  card.getBoundingClientRect=()=>({left:0,right:100,width:100,top:100-scroll.scrollTop,bottom:300-scroll.scrollTop,height:200});
+  row.getBoundingClientRect=()=>({top:280-scroll.scrollTop,bottom:298-scroll.scrollTop,height:18});
+  tree.querySelector=selector=>selector===':focus'||selector.includes('data-site-index')?row:card;
+  graph.update(sampleRelation());
+  draw();
+  scroll.clientHeight=120;
+  draw();
+  const rect=row.getBoundingClientRect();
+  assert(rect.top>=0 && rect.bottom<=scroll.clientHeight);
+});
+
 test('all line styles point from caller to callee in both graph layouts',()=>{
   const {graph,tree,draw}=relationGraph(), tile=graph.tile;
   const svg=tile.querySelector('.connectors'), scroll=tile.querySelector('.graph-scroll');
@@ -207,6 +441,54 @@ test('all line styles point from caller to callee in both graph layouts',()=>{
   }
 });
 
+test('declaration trees distinguish the definition and preview the destination of a double-click',async()=>{
+  const deps={'./core':load('../src/core.ts',{})};
+  const {RelationBuilder}=load('../src/relationBuilder.ts',{},deps);
+  const {SourceOnsightController}=load('../src/controller.ts',{},deps);
+  const controller=Object.create(SourceOnsightController.prototype);
+  const header={uri:'file:///uart.h',startLine:2}, body={uri:'file:///uart.c',startLine:10};
+  const second={uri:'file:///other.h',startLine:3};
+  const symbol={key:'send',name:'send',isFunction:true,kindLabel:'函数',definition:body,declaration:header};
+  const service={getDeclarationSites:async()=>[
+    {role:'definition',symbol},
+    {role:'declaration',symbol:{...symbol,definition:header,declaration:undefined}},
+    {role:'declaration',symbol:{...symbol,definition:second,isPrototype:true}},
+  ]};
+  const builder=new RelationBuilder(service,()=>({maxRelationNodes:4}));
+  const model=await builder.build(symbol,'declarations',1,()=>false);
+  assert.equal(model.declaration,undefined);
+  assert.equal(model.counts.declarations,3);
+  assert.equal(model.totalNodes,4);
+  controller.tab={tree:model};
+  controller.panes={context:true};
+  const previews=[], opened=[];
+  controller.rebuildContext=async (s,view)=>previews.push(view==='declaration' && s.declaration || s.definition);
+  controller.openLocation=async location=>opened.push(location);
+  for (const node of model.right) {
+    await controller.previewNode(node.id);
+    await controller.openNode(node.id);
+  }
+  assert.deepEqual(previews,[body,header,second]);
+  assert.deepEqual(opened,previews);
+  const project=node=>controller.toNodeView(node,false);
+  const {graph,tree}=relationGraph();
+  for (const layout of ['horizontal','vertical','outline']) {
+    graph.update({mode:model.mode,treeId:1,layout,root:project(model.root),left:[],right:model.right.map(project)});
+    assert.deepEqual([...tree.innerHTML.matchAll(/class="mini-badge">([^<]+)/g)].map(m=>m[1]),['定义','声明','声明']);
+    assert.match(tree.innerHTML,/title="send · uart\.h"/);
+    assert.match(tree.innerHTML,/title="send · other\.h"/);
+  }
+  service.getDeclarationSites=async()=>[];
+  const fallback=await builder.build(symbol,'declarations',1,()=>false);
+  controller.tab={tree:fallback};
+  assert.deepEqual(fallback.right.map(n=>n.openLocation),[body,header]);
+  await controller.previewNode(fallback.right[1].id);
+  assert.equal(previews.at(-1),header);
+  const prototype={...symbol,definition:second,declaration:undefined,isPrototype:true};
+  const onlyHeader=await builder.build(prototype,'declarations',1,()=>false);
+  assert.deepEqual(onlyHeader.right.map(n=>n.role),['declaration']);
+});
+
 test('Relation labels node files separately from cross-file navigation in all three layouts',async()=>{
   const {SourceOnsightController}=load('../src/controller.ts',{}, {'./core':load('../src/core.ts',{})});
   const controller=Object.create(SourceOnsightController.prototype);
@@ -225,9 +507,13 @@ test('Relation labels node files separately from cross-file navigation in all th
   await controller.openNode(target.id);
   await controller.openNode(target.id,1);
   assert.deepEqual(opened,target.sites.map(site=>site.location));
+  const mixed={...target,id:'mixed',sites:[{...target.sites[0],alternative:true},target.sites[1]]};
+  controller.tab.tree.nodeMap.set(mixed.id,mixed);
+  await controller.openNode(mixed.id);
+  assert.deepEqual(opened.at(-1),mixed.sites[1].location);
   const {graph,tree}=relationGraph();
   for (const layout of ['horizontal','vertical','outline']) {
-    const view={layout,treeId:1,mode:'both',counts:{callers:1,callees:1},graph:{},showLocations:false,
+    const view={layout,treeId:1,mode:'both',counts:{callers:1,callees:1},graph:{showNodeFileNames:true,alwaysShowCallLines:true},showLocations:false,
       root:project(host('root','main.c')),declaration:project(host('decl','main.h')),
       left:[project(host('caller','other.c'))],right:[child]};
     graph.update(view);
@@ -236,15 +522,48 @@ test('Relation labels node files separately from cross-file navigation in all th
     for (const file of ['main.c','main.h','other.c','scope.c']) assert(html.includes('>'+file+'</span>'));
     assert.match(html,/data-site-index="0".*?>boot&lt;&amp;&quot;\.s<.*?>2<.*?data-site-index="1".*?>Line<.*?>31<.*?>scope\.c</);
     assert.doesNotMatch(html,/×2|count-badge/);
-    graph.update({...view,graph:{showNodeFileNames:false}});
-    assert.doesNotMatch(tree.innerHTML,/node-location|scope\.c|main\.[ch]|other\.c/);
+    graph.update({...view,graph:{...view.graph,showNodeFileNames:false}});
+    assert.doesNotMatch(tree.innerHTML,/class="node-location"/);
+    assert.doesNotMatch(tree.innerHTML.replace(/<[^>]+>/g,''),/scope\.c|main\.[ch]|other\.c/);
     assert.match(tree.innerHTML,/data-site-index="0".*?>boot&lt;&amp;&quot;\.s<.*?>2</);
-    graph.update({...view,graph:{showNodeFileNames:true}});
+    graph.update(view);
     assert.equal(tree.innerHTML,html);
   }
 });
 
-test('file name visibility preserves line numbers, read/write totals and collapsed branches',()=>{
+test('Relation node icons are opt-in across graphs and outlines without hiding controls or site details',()=>{
+  const fn=(id,role)=>({id,name:id,role,isFunction:true,kindLabel:'函数',children:[]});
+  const caller={...fn('caller','caller'),tags:['回调'],locationLabel:'main.c',sites:[{line:26,role:'call'}],
+    children:[fn('nested','caller')]};
+  for (const layout of ['horizontal','vertical','outline']) {
+    const {graph,tree}=relationGraph();
+    const view={layout,treeId:1,mode:'both',graph:{showNodeFileNames:true,alwaysShowCallLines:true},isFunction:true,root:fn('root','definition'),
+      declaration:fn('decl','declaration'),left:[caller],right:[fn('callee','callee')]};
+    graph.update(view);
+    assert.doesNotMatch(tree.innerHTML,/◆|◇|ƒ|class="(?:node|outline|declaration|root)-glyph"/);
+    assert.match(tree.innerHTML,/data-node-id="nested"/);
+    graph.collapseAll();
+    const hidden=tree.innerHTML;
+    for (const showNodeIcons of [true,false]) {
+      graph.update({...view,graph:{...view.graph,showNodeIcons}});
+      const html=tree.innerHTML;
+      assert.match(html,/data-chevron-id="caller"/);
+      assert.match(html,/data-site-index="0".*?>26</);
+      assert.match(html,/>回调</);
+      assert.match(html,/>main\.c</);
+      assert.doesNotMatch(html,/data-node-id="nested"/);
+      if (showNodeIcons) {
+        assert.match(html,/◆/);
+        assert.match(html,/◇/);
+        assert.equal(html.match(/ƒ/g)?.length,2);
+      } else {
+        assert.equal(html,hidden);
+      }
+    }
+  }
+});
+
+test('read/write totals alone keep single access lines hidden and preserve collapsed branches',()=>{
   const {graph,tree}=relationGraph();
   const node=id=>({id,name:id,kindLabel:'函数',role:'reference',locationLabel:id+'.c:27',children:[]});
   const view={treeId:1,layout:'horizontal',mode:'references',showLocations:true,root:node('root'),left:[],
@@ -253,34 +572,48 @@ test('file name visibility preserves line numbers, read/write totals and collaps
   graph.collapseAll();
   for (const showNodeFileNames of [false,true]) {
     graph.update({...view,graph:{showReadWriteCounts:true,showNodeFileNames}});
-    assert.equal(tree.innerHTML.includes('fn.c:27'),showNodeFileNames);
+    assert.equal(tree.innerHTML.includes('>fn.c:27</span>'),showNodeFileNames);
     assert.match(tree.innerHTML,/>读1</);
-    assert.doesNotMatch(tree.innerHTML,/nested/);
+    assert.doesNotMatch(tree.innerHTML,/nested|data-site-index=|>读</);
   }
 });
 
-test('read/write totals follow visible sites and can change without a new tree or losing collapsed branches',()=>{
-  const {graph,tree,alternatives}=relationGraph();
+test('access labels and totals toggle independently while preserving site indices and collapsed branches',()=>{
   const node=(id)=>({id,name:id,kindLabel:'函数',role:'reference',children:[]});
   const sites=Array.from({length:11},(_,i)=>({line:i+10,role:i===0?'write':'read'}));
-  sites.push({line:50,role:'write',alternative:true});
-  const parent={...node('fn'),sites,count:12,readCount:10,writeCount:2,children:[node('nested')]};
+  sites.push({line:50,role:'write',alternative:true},{line:51,role:'address'},{line:52,role:'reference'});
+  const parent={...node('fn'),sites,count:sites.length,readCount:10,writeCount:2,children:[node('nested')]};
   const view={treeId:1,mode:'references',root:node('root'),left:[],right:[parent],graph:{}};
   for (const layout of ['horizontal','vertical','outline']) {
+    const {graph,tree,alternatives}=relationGraph();
     graph.update({...view,layout});
-    assert.doesNotMatch(tree.innerHTML,/×|count-badge/);
-    assert.match(tree.innerHTML,/>写<.*?>读</);
+    assert.doesNotMatch(tree.innerHTML,/count-badge|>写<|>读<|>取址<|data-site-index=/);
     graph.collapseAll();
     graph.update({...view,layout,graph:{showReadWriteCounts:true}});
     assert.match(tree.innerHTML,/>读10<.*?>写1</);
-    assert.doesNotMatch(tree.innerHTML,/×|nested|Norn 候选/);
+    assert.doesNotMatch(tree.innerHTML,/data-site-index=|node-site-line/);
     alternatives.click();
     assert.match(tree.innerHTML,/>读10<.*?>写2</);
-    assert.match(tree.innerHTML,/data-site-index="11"/);
+    assert.match(tree.innerHTML,/data-site-index="11".*?Norn 候选/);
+    assert.doesNotMatch(tree.innerHTML,/node-site-line/);
     alternatives.click();
-    graph.update({...view,layout,graph:{showReadWriteCounts:false}});
-    assert.doesNotMatch(tree.innerHTML,/×|count-badge|nested/);
-    assert.match(tree.innerHTML,/>写<.*?>读</);
+    // Flip one preference at a time on the same tree, as a menu update does.
+    for (const [showReadWrite,showReadWriteCounts] of [[false,false],[false,true],[true,true],[true,false],[false,false]]) {
+      graph.update({...view,layout,graph:{alwaysShowCallLines:true,showReadWrite,showReadWriteCounts}});
+      for (const expanded of [false,true]) {
+        const html=tree.innerHTML;
+        assert.doesNotMatch(html,/×|nested/);
+        assert.match(html,/data-site-index="0".*?>10<.*?data-site-index="1".*?>11</);
+        assert.match(html,/data-site-index="12".*?>51<.*?data-site-index="13".*?>52<.*?>引用</);
+        if (showReadWrite) assert.match(html,/>写<.*?>读<.*?>取址</);
+        else assert.doesNotMatch(html,/>写<|>读<|>取址</);
+        if (showReadWriteCounts) assert.match(html,expanded?/>读10<.*?>写2</:/>读10<.*?>写1</);
+        else assert.doesNotMatch(html,/count-badge/);
+        if (expanded) assert.match(html,/data-site-index="11".*?>50<.*?>Norn 候选</);
+        else assert.doesNotMatch(html,/data-site-index="11"|Norn 候选/);
+        alternatives.click();
+      }
+    }
   }
 });
 
@@ -311,15 +644,23 @@ test('Relation applies the character limit after 64, in every layout and on meta
 
 test('Relation avoids rebuilding nodes for line styles, hides collapsed subtrees and refreshes changed badges',()=>{
   const {graph,tree} = relationGraph();
+  assert.equal(contributes.configuration.properties['source-onsight.relationSpacing'].default,20);
+  assert.equal(contributes.configuration.properties['source-onsight.relationNodeShadow'].default,false);
+  const styles={};
+  tree.style.setProperty=(key,value)=>{styles[key]=value;};
   const root={id:'root',name:'root',kindLabel:'函数',role:'callee',children:[]};
   const leaf={...root,id:'leaf',name:'child'};
   const parent={...root,id:'parent',name:'parent',children:[leaf]};
   const view={treeId:1,nodeScope:1,layout:'horizontal',mode:'callees',root,graph:{},left:[],right:[parent]};
   graph.update(view);
+  assert.equal(styles['--si-tree-gap'],'20px');
+  assert(!tree.classList.contains('has-shadow'));
   assert(tree.innerHTML.includes('>child</span>'));
   let renders=0, html=tree.innerHTML;
   Object.defineProperty(tree,'innerHTML',{get:()=>html,set:value=>{html=value;renders++;}});
-  graph.update({...view,graph:{lineStyle:'curve',spacing:100}});
+  graph.update({...view,graph:{lineStyle:'curve',spacing:100,shadow:true}});
+  assert.equal(styles['--si-tree-gap'],'100px');
+  assert(tree.classList.contains('has-shadow'));
   assert.equal(renders,0);
   graph.collapseAll();
   assert(!tree.innerHTML.includes('>child</span>'));
@@ -614,45 +955,66 @@ function sampleRelation() {
     counts:{references:0},totalNodes:1,left:[],right:[]};
 }
 
-test('a single click opens roots, nodes and exact sites only while Context is closed',()=>{
+test('only double-click navigates with the mouse, single-click previews when Context is available',()=>{
   for (const layout of ['horizontal','vertical','outline']) {
     const p=page('relation');
-    const relation={...sampleRelation(),layout,right:[
+    const relation={...sampleRelation(),layout,graph:{alwaysShowCallLines:true},right:[
       {id:'r0',name:'foo',role:'reference',kindLabel:'函数',expandable:true,children:[],
         sites:[{line:7,role:'read'},{line:9,role:'write'}]},
     ]};
     const show=context=>p.receive({type:'state',display:'relation',state:{relation,panes:{context,relation:true}}});
     show(false);
-    assert.match(p.node('relation-hint').textContent,/单击跳转/);
     const tree=p.node('relation-grid').children[0].querySelector('.tree');
+    assert.match(tree.innerHTML,/data-site-node-id="r0" data-site-index="1"/);
     const card=new Element();
-    const click=(id,part,detail=1)=>{
+    const fire=(event,id,part,detail=1,siteIndex='1')=>{
+      if (event==='click') { p.window.click({detail}); }
       card.dataset.nodeId=id;
-      const target={dataset:{siteNodeId:id,siteIndex:'1',chevronId:id},closest:selector=>
+      const target={dataset:{siteNodeId:id,siteIndex,chevronId:id},closest:selector=>
         selector==='[data-node-id]'?card:selector===part?target:null};
-      tree[detail===3?'dblclick':'click']({target,detail,preventDefault(){},stopPropagation(){}});
+      tree[event]({target,detail,key:'Enter',preventDefault(){},stopPropagation(){}});
     };
     const site='[data-site-node-id]', toggle='[data-chevron-id]';
     const action=(nodeId,type='openNode')=>({nodeId,type,fromTab:'a',fromTree:relation.treeId});
-    click('root');
-    click('r0');
-    for (const detail of [1,2,3]) click('r0',site,detail);
-    click('r0',toggle);
-    assert.deepEqual(p.sent.splice(0),[action('root'),action('r0'),{...action('r0'),siteIndex:1},
-      {...action('r0','requestExpand'),levels:1}]);
-    // Same graph ID. A detached Context still receives previews.
-    show(true);
-    assert.match(p.node('relation-hint').textContent,/双击跳转/);
-    click('root');
-    click('r0');
-    click('r0',site);
-    click('r0',site,3);
-    click('r0',toggle,3);
-    assert.deepEqual(p.sent.splice(0),[action('r0','previewNode'),
-      {...action('r0','previewNode'),siteIndex:1},{...action('r0'),siteIndex:1}]);
-    show(false);
-    click('r0');
-    assert.deepEqual(p.sent.splice(0),[action('r0')]);
+    // Keep the same graph ID when changing Context and when it is detached.
+    for (const context of [false,true,false]) {
+      show(context);
+      assert.match(p.node('relation-hint').textContent,/双击跳转/);
+      for (const [id,part] of [['root'],['r0'],['r0',site]]) {
+        const expected=part?{...action(id),siteIndex:1}:action(id);
+        card.classList.remove('is-selected');
+        fire('click',id,part);
+        assert(card.classList.contains('is-selected'));
+        assert.deepEqual(p.sent.splice(0),context?[{...expected,type:'previewNode'}]:[]);
+        fire('click',id,part,2);
+        assert.deepEqual(p.sent.splice(0),[]);
+        fire('dblclick',id,part,2);
+        assert.deepEqual(p.sent.splice(0),[expected]);
+        fire('keydown',id,part);
+        assert.deepEqual(p.sent.splice(0),[expected]);
+      }
+    }
+    fire('click','r0',toggle);
+    fire('dblclick','r0',toggle,2);
+    fire('keydown','r0',toggle);
+    assert.deepEqual(p.sent.splice(0),[{...action('r0','requestExpand'),levels:1}]);
+    // A reflow after a click on a chevron or a preview may put a different
+    // node or call under the second click at the very same coordinates.
+    fire('click','root');
+    fire('click','r0',toggle);
+    fire('click','root',undefined,2);
+    fire('dblclick','root',undefined,2);
+    fire('click','root');
+    fire('click','r0',undefined,2);
+    fire('dblclick','r0',undefined,2);
+    fire('click','r0',site,1,'0');
+    fire('click','r0',site,2);
+    fire('dblclick','r0',site,2);
+    fire('click','root');
+    p.window.click({detail:1}); // The menu closes on the first click.
+    fire('click','root',undefined,2);
+    fire('dblclick','root',undefined,2);
+    assert.deepEqual(p.sent.splice(0),[]);
   }
 });
 
@@ -673,39 +1035,98 @@ test('all Relation copies follow Context availability when maximizing and detach
       windows.showState(state);
       windows.sendState(dock,state,windows.dockLayout);
       const separate=panels.includes('context')||panels.join()==='relation';
-      const jump=maximized && !separate;
+      const canPreview=!maximized || separate;
       for (const p of pages) {
-        assert.match(p.node('relation-hint').textContent,jump?/单击跳转/:/双击跳转/);
+        assert.match(p.node('relation-hint').textContent,/双击跳转/);
         const tree=p.node('relation-grid').children[0].querySelector('.tree');
         const card=new Element();
         card.dataset.nodeId='root';
         const target={closest:selector=>selector==='[data-node-id]'?card:null};
         tree.click({target,detail:1,preventDefault(){},stopPropagation(){}});
-        assert.deepEqual(p.sent.splice(0).map(m=>m.type),jump?['openNode']:[]);
+        assert.deepEqual(p.sent.splice(0).map(m=>m.type),canPreview?['previewNode']:[]);
+        tree.dblclick({target,detail:2,preventDefault(){},stopPropagation(){}});
+        assert.deepEqual(p.sent.splice(0).map(m=>m.type),['openNode']);
       }
     }
   }
 });
 
+test('menu checks reflect line and label dependencies while keeping totals independent',()=>{
+  const p=page(), relation=sampleRelation();
+  const checked=id=>p.node(id)['aria-checked'];
+  for (const [alwaysShowCallLines,showReadWrite,showReadWriteCounts] of [
+    [false,false,true],[true,false,false],[false,true,false],[true,true,true],
+  ]) {
+    const graph={alwaysShowCallLines,showReadWrite,showReadWriteCounts};
+    p.receive({type:'state',display:'relation',state:{relation:{...relation,graph}}});
+    assert.equal(checked('toggle-always-show-call-lines'),String(alwaysShowCallLines||showReadWrite));
+    assert.equal(checked('toggle-read-write'),String(showReadWrite));
+    assert.equal(checked('toggle-read-write-counts'),String(showReadWriteCounts));
+  }
+});
+
+test('only the latest external change determines how pending line and label conflicts are resolved',async()=>{
+  const saved={alwaysShowCallLines:true,showReadWrite:false,showReadWriteCounts:true};
+  const vscode={ConfigurationTarget:{Global:1},workspace:{getConfiguration:()=>({
+    get:key=>saved[key],update:async(key,value)=>{saved[key]=value;},
+  })}};
+  const {SourceOnsightController}=load('../src/controller.ts',vscode);
+  const controller=Object.create(SourceOnsightController.prototype);
+  saved.showReadWrite=true;
+  controller.syncReadWriteSettings(false);
+  saved.alwaysShowCallLines=false;
+  controller.syncReadWriteSettings(true);
+  await controller.pendingDisplayChange;
+  assert.deepEqual(saved,{alwaysShowCallLines:false,showReadWrite:false,showReadWriteCounts:true});
+  saved.showReadWrite=true;
+  controller.syncReadWriteSettings(); // Restore an inconsistent pair saved before activation.
+  await controller.pendingDisplayChange;
+  assert.deepEqual(saved,{alwaysShowCallLines:true,showReadWrite:true,showReadWriteCounts:true});
+});
+
+test('overlapping menu commands finish with the last requested line and label settings',async()=>{
+  const saved={alwaysShowCallLines:false,showReadWrite:false,showReadWriteCounts:true};
+  const vscode={ConfigurationTarget:{Global:1},workspace:{getConfiguration(){
+    const snapshot={...saved};
+    return {get:key=>snapshot[key],async update(key,value){await Promise.resolve();saved[key]=value;}};
+  }}};
+  const {SourceOnsightController}=load('../src/controller.ts',vscode);
+  const controller=Object.create(SourceOnsightController.prototype);
+  const labels={type:'setReadWrite',enabled:true}, hide={type:'setAlwaysShowCallLines',enabled:false};
+  const apply=(...messages)=>Promise.all(messages.map(message=>controller.onWebviewMessage(message)));
+  await apply(labels,hide);
+  assert.deepEqual(saved,{alwaysShowCallLines:false,showReadWrite:false,showReadWriteCounts:true});
+  await apply(hide,labels);
+  assert.deepEqual(saved,{alwaysShowCallLines:true,showReadWrite:true,showReadWriteCounts:true});
+});
+
 for (const [id,label,key,type,initial] of [
-  ['toggle-node-file-names','显示文件名','showNodeFileNames','setNodeFileNames',true],
+  ['toggle-node-icons','显示节点图标','showNodeIcons','setNodeIcons',false],
+  ['toggle-node-file-names','显示文件名','showNodeFileNames','setNodeFileNames',false],
+  ['toggle-always-show-call-lines','显示行号','alwaysShowCallLines','setAlwaysShowCallLines',false],
+  ['toggle-read-write','显示读写','showReadWrite','setReadWrite',false],
   ['toggle-read-write-counts','显示读写次数','showReadWriteCounts','setReadWriteCounts',false],
 ]) {
   test(`the node menu persists ${key} in both directions and follows external changes`,async()=>{
     const setting=contributes.configuration.properties['source-onsight.'+key];
     assert.equal(setting.default,initial);
     assert.equal(setting.scope,'application');
-    const updates=[];
+    const updates=[], saved={};
     const vscode={ConfigurationTarget:{Global:1},workspace:{
-      getConfiguration(section){return {update(...args){updates.push([section,...args]);}};},
+      getConfiguration(section){return {
+        get(key){return saved[key];},
+        update(key,value,target){updates.push([section,key,value,target]);saved[key]=value;},
+      };},
     }};
     const {SourceOnsightController}=load('../src/controller.ts',vscode);
     const controller=Object.create(SourceOnsightController.prototype);
     const p=page();
     const toggle=p.node(id);
     const button=p.html.split('id="'+id+'"')[1].split('</button>')[0];
-    assert(button.includes('role="menuitemcheckbox"') && button.includes(label));
+    assert(button.includes('role="menuitemcheckbox"') && button.includes('>'+label+'</span>'));
     for (const enabled of [initial,!initial]) {
+      const settings={alwaysShowCallLines:enabled,showReadWrite:enabled,showReadWriteCounts:enabled,[key]:enabled};
+      Object.assign(saved,settings);
       const relation=sampleRelation();
       relation.root.children=[];
       p.receive({type:'state',display:'relation',state:{relation}});
@@ -722,7 +1143,7 @@ for (const [id,label,key,type,initial] of [
       if (enabled!==initial) {
         // Another window changed the preference while this menu was open.
         const {root,left,right,...metadata}=relation;
-        p.receive({type:'state',display:'relation',state:{relation:{...metadata,graph:{[key]:enabled}}}});
+        p.receive({type:'state',display:'relation',state:{relation:{...metadata,graph:settings}}});
         assert.equal(menu.hidden,false);
         assert.equal(toggle['aria-checked'],String(enabled));
       }
@@ -731,9 +1152,17 @@ for (const [id,label,key,type,initial] of [
       assert.deepEqual(focus,{preventScroll:true});
       assert.deepEqual(p.sent,[{fromTab:'a',type,enabled:!enabled}]);
       await controller.onWebviewMessage(p.sent.shift());
+      // Enabling labels requires lines. Hiding lines clears labels. The
+      // inverse actions must never change the other preference or the totals.
+      const changed=[key];
+      if (key==='showReadWrite' && !enabled) changed.unshift('alwaysShowCallLines');
+      if (key==='alwaysShowCallLines' && enabled) changed.unshift('showReadWrite');
+      assert.deepEqual(updates.splice(0),changed.map(name=>['source-onsight',name,!enabled,1]));
+      for (const name of changed) settings[name]=!enabled;
+      assert.deepEqual(saved,settings);
     }
     await controller.onWebviewMessage({type,enabled:'false'});
-    assert.deepEqual(updates,[!initial,initial].map(value=>['source-onsight',key,value,1]));
+    assert.deepEqual(updates,[]);
   });
 }
 
@@ -1304,7 +1733,7 @@ test('other Norn positions remain reachable, retain original indices and reset p
     const toggle=graph.tile.querySelector('.relation-alternatives');
     const node=(id,sites)=>({id,name:id,kindLabel:'函数',sites,role:'caller',children:[]});
     const item=line=>({role:'call',line,alternative:true});
-    const view={layout,treeId:1,nodeScope:1,mode:'both',depth:1,counts:{callers:1,callees:1},graph:{},
+    const view={layout,treeId:1,nodeScope:1,mode:'both',depth:1,counts:{callers:1,callees:1},graph:{alwaysShowCallLines:true},
       root:node('root'),left:[node('fallback',[item(10)])],right:[node('mixed',[item(13),{role:'call',line:24}])]};
     graph.update(view);
     assert.equal(toggle.hidden,false);

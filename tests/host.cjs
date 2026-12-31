@@ -356,8 +356,13 @@ async function suite(){
   const nodeScope=r.state.relation.nodeScope;
   assert.equal(typeof nodeScope,'number');
   assert.equal(r.state.relation.graph.maxNameLength,64);
+  assert.equal(r.state.relation.graph.spacing,20);
+  assert.equal(r.state.relation.graph.shadow,false);
+  assert.equal(r.state.relation.graph.showNodeIcons,false);
+  assert.equal(r.state.relation.graph.showReadWrite,false);
   assert.equal(r.state.relation.graph.showReadWriteCounts,false);
-  assert.equal(r.state.relation.graph.showNodeFileNames,true);
+  assert.equal(r.state.relation.graph.showNodeFileNames,false);
+  assert.equal(r.state.relation.graph.alwaysShowCallLines,false);
   assert.equal(r.state.relation.root.locationLabel,'boot.s');
   assert.equal(r.state.relation.right[0].locationLabel,'scope.c');
   assert.equal(r.state.relation.right[0].sites[0].fileName,'boot.s');
@@ -380,30 +385,61 @@ async function suite(){
     assert.equal(locked.state.relation.treeId,treeId);
     assert.equal(locked.state.relation.right[0].name,'uart_dma_init');
     assert(locked.state.relation.locked);
-    await relationConfig.update('showReadWriteCounts',true,v.ConfigurationTarget.Global);
-    const counts=await until(d=>d.state.relation?.graph.showReadWriteCounts);
-    assert.equal(counts.state.relation.treeId,treeId);
-    assert(counts.state.relation.locked);
-    await relationConfig.update('showNodeFileNames',false,v.ConfigurationTarget.Global);
-    const hidden=await until(d=>d.state.relation?.graph.showNodeFileNames===false);
-    assert.equal(hidden.state.relation.treeId,treeId);
-    assert(hidden.state.relation.graph.showReadWriteCounts && hidden.state.relation.locked);
+    // Exercise settings changed outside the node menu. Wait for the paired
+    // write as well as the published graph, even on a locked tab.
+    const changeDisplay=async (setting,value,{lines,labels,counts})=>{
+      await relationConfig.update(setting,value,v.ConfigurationTarget.Global);
+      const updated=await until(d=>{
+        const prefs=v.workspace.getConfiguration('source-onsight');
+        const graph=d.state.relation?.graph;
+        return graph?.alwaysShowCallLines===lines && graph.showReadWrite===labels && graph.showReadWriteCounts===counts &&
+          prefs.get('alwaysShowCallLines')===lines && prefs.get('showReadWrite')===labels && prefs.get('showReadWriteCounts')===counts;
+      });
+      assert.equal(updated.state.relation.treeId,treeId);
+      assert(updated.state.relation.locked);
+      assert.equal(updated.state.relation.graph.showNodeFileNames,false);
+      assert.equal(updated.state.relation.right[0].sites[0].fileName,'boot.s');
+    };
+    await changeDisplay('showReadWrite',true,{lines:true,labels:true,counts:false});
+    await changeDisplay('showReadWriteCounts',true,{lines:true,labels:true,counts:true});
+    await changeDisplay('alwaysShowCallLines',false,{lines:false,labels:false,counts:true});
+    await changeDisplay('alwaysShowCallLines',true,{lines:true,labels:false,counts:true});
+    await changeDisplay('showReadWrite',true,{lines:true,labels:true,counts:true});
+    await changeDisplay('showReadWrite',false,{lines:true,labels:false,counts:true});
+    await relationConfig.update('showNodeFileNames',true,v.ConfigurationTarget.Global);
+    const files=await until(d=>d.state.relation?.graph.showNodeFileNames);
+    assert.equal(files.state.relation.treeId,treeId);
+    assert(files.state.relation.graph.showReadWriteCounts && files.state.relation.locked);
+    await relationConfig.update('showNodeIcons',true,v.ConfigurationTarget.Global);
+    const icons=await until(d=>d.state.relation?.graph.showNodeIcons);
+    assert.equal(icons.state.relation.treeId,treeId);
+    assert(icons.state.relation.locked && icons.state.relation.graph.showReadWriteCounts);
+    assert.equal(icons.state.relation.graph.showNodeFileNames,true);
     await relationConfig.update('showLocations',true,v.ConfigurationTarget.Workspace);
     const locations=await until(d=>d.state.relation?.showLocations);
     assert.notEqual(locations.state.relation.treeId,treeId);
     assert.equal(locations.state.relation.nodeScope,nodeScope);
     assert.match(locations.state.relation.right[0].locationLabel,/scope\.c:27$/);
-    assert.equal(locations.state.relation.graph.showNodeFileNames,false);
+    assert.equal(locations.state.relation.graph.showNodeIcons,true);
+    assert.equal(locations.state.relation.graph.showNodeFileNames,true);
+    assert.equal(locations.state.relation.graph.alwaysShowCallLines,true);
+    assert.equal(locations.state.relation.graph.showReadWrite,false);
+    assert.equal(locations.state.relation.graph.showReadWriteCounts,true);
     assert.equal(locations.state.relation.graph.maxNameLength,5);
     assert(locations.state.relation.locked);
   } finally {
+    await relationConfig.update('showNodeIcons',undefined,v.ConfigurationTarget.Global);
+    await relationConfig.update('showReadWrite',undefined,v.ConfigurationTarget.Global);
     await relationConfig.update('showReadWriteCounts',undefined,v.ConfigurationTarget.Global);
     await relationConfig.update('showNodeFileNames',undefined,v.ConfigurationTarget.Global);
+    await relationConfig.update('alwaysShowCallLines',undefined,v.ConfigurationTarget.Global);
     await relationConfig.update('showLocations',undefined,v.ConfigurationTarget.Workspace);
     await relationConfig.update('relationMaxNameLength',undefined,v.ConfigurationTarget.Workspace);
   }
-  await until(d=>d.state.relation?.graph.maxNameLength===64);
-  log('Relation name length updates without replacing a locked tree OK');
+  await until(d=>d.state.relation?.graph.maxNameLength===64 && d.state.relation.graph.showNodeIcons===false &&
+    d.state.relation.graph.showReadWrite===false && d.state.relation.graph.showReadWriteCounts===false &&
+    d.state.relation.graph.showNodeFileNames===false && d.state.relation.graph.alwaysShowCallLines===false);
+  log('Relation display options update without replacing a locked tree OK');
   await show('scope.c',27,9);
   await wait(800);
   assert.equal((await get()).debug.name,'start_here');

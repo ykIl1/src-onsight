@@ -104,7 +104,10 @@
   let menuTreeId;
   let menuFocusSelector;
   const graphToggles = [
-    { button: $('toggle-node-file-names'), type: 'setNodeFileNames', checked: graph => graph.showNodeFileNames !== false },
+    { button: $('toggle-node-icons'), type: 'setNodeIcons', checked: graph => graph.showNodeIcons === true },
+    { button: $('toggle-node-file-names'), type: 'setNodeFileNames', checked: graph => graph.showNodeFileNames === true },
+    { button: $('toggle-always-show-call-lines'), type: 'setAlwaysShowCallLines', checked: showSiteLines },
+    { button: $('toggle-read-write'), type: 'setReadWrite', checked: graph => graph.showReadWrite === true },
     { button: $('toggle-read-write-counts'), type: 'setReadWriteCounts', checked: graph => graph.showReadWriteCounts === true },
   ];
   const graphs = new Map();
@@ -601,8 +604,8 @@
 
   function renderGrid(relation) {
     const grid = $('relation-grid');
-    const openOnClick = (state.contextAvailable ?? state.panes?.context) === false;
-    $('relation-hint').textContent = (openOnClick ? '单击跳转' : '双击跳转') + ' · 右键关系菜单';
+    const contextAvailable = (state.contextAvailable ?? state.panes?.context) !== false;
+    $('relation-hint').textContent = '双击跳转 · 右键关系菜单';
     let renderedNodes = 0;
     const mode = state.maximized || relation.tabs.length === 1 ? 'single' : state.arrangement;
     grid.dataset.arrange = mode;
@@ -648,7 +651,7 @@
       // Count only views whose tree was actually rendered.
       const tree = state.performanceLogging && tile.querySelector('.tree');
       const before = tree && tree.firstElementChild;
-      graph.update(view, openOnClick);
+      graph.update(view, contextAvailable);
       if (tree && before !== tree.firstElementChild) { renderedNodes += view.totalNodes; }
     });
     return renderedNodes;

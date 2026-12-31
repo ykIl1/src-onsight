@@ -163,7 +163,8 @@ export class RelationBuilder {
     rootNode.expandable = false;
 
     let declaration: HostNode | undefined;
-    if (root.declaration && !locationsEqual(root.declaration, root.definition)) {
+    // The declarations tree already contains the prototype as a child.
+    if (mode !== 'declarations' && root.declaration && !locationsEqual(root.declaration, root.definition)) {
       declaration = this.createNode(
         'decl',
         'declaration',
@@ -935,44 +936,36 @@ export class RelationBuilder {
     parent: HostNode,
     state: BuildState,
   ): Promise<HostNode[]> {
-    const entries = await this.service.getDeclarationSites(symbol);
-    const nodes: HostNode[] = [];
+    const entries = (await this.service.getDeclarationSites(symbol))
+      .map(entry => ({ ...entry, location: entry.symbol.definition }));
     if (entries.length === 0) {
-      const node = this.createNode(
-        'd0',
-        'declaration',
-        symbol.name,
-        `${symbol.kindLabel} · 定义`,
-        symbol,
-        symbol.definition,
-        parent,
-        parent.depth + 1,
-        state,
-      );
-      node.tags = ['定义'];
-      node.expandable = false;
-      nodes.push(node);
-      return nodes;
+      entries.push({ symbol, role: symbol.isPrototype ? 'declaration' : 'definition', location: symbol.definition });
     }
+    // A pinned symbol may still know its prototype after a partial lookup.
+    const declaration = symbol.declaration;
+    if (declaration && !entries.some(entry => locationsEqual(entry.location, declaration))) {
+      entries.push({ symbol, role: 'declaration', location: declaration });
+    }
+    const nodes: HostNode[] = [];
     for (let index = 0; index < entries.length; index += 1) {
       if (state.nodeCount >= state.options.maxNodes) {
         state.truncated = true;
         break;
       }
       const entry = entries[index];
+      const label = entry.role === 'definition' ? '定义' : '声明';
       const node = this.createNode(
         `d${index}`,
-        'declaration',
+        entry.role,
         entry.symbol.name,
-        `${entry.symbol.kindLabel} · ${entry.role === 'definition' ? '定义' : '声明'}`,
+        `${entry.symbol.kindLabel} · ${label}`,
         entry.symbol,
-        entry.symbol.definition,
+        entry.location,
         parent,
         parent.depth + 1,
         state,
       );
-      node.tags = [entry.role === 'definition' ? '定义' : '声明'];
-      node.expandable = false;
+      node.tags = [label];
       nodes.push(node);
     }
     return nodes;
@@ -1117,7 +1110,7 @@ function countTree(
       members += 1;
     } else if (node.role === 'instance') {
       instances += 1;
-    } else if (node.role === 'declaration') {
+    } else if (node.role === 'declaration' || node.role === 'definition') {
       declarations += 1;
     } else if (node.role === 'reference' || node.role === 'global') {
       references += 1;

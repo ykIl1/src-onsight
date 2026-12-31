@@ -44,7 +44,7 @@ import { getWebviewHtml } from './webview';
 import { FloatingViews } from './floatingViews';
 import { PanelTitleHover } from './panelTitleHover';
 import { ToolbarShortcuts } from './shortcuts';
-import { fileNameFromUri, RELATION_QUERY_SETTINGS } from './core';
+import { fileNameFromUri, locationsEqual, RELATION_QUERY_SETTINGS } from './core';
 import { ProjectIndex, type IndexDelta } from './projectIndex';
 import type { ConfirmEnable } from './clangdMode';
 
@@ -115,6 +115,8 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
     cancel:vscode.CancellationTokenSource; retry:boolean;
   };
   private nextRelationId = 0;
+  private pendingDisplayChange?: Promise<void>;
+  private displaySyncToken?: symbol;
   private readonly treeViews = new WeakMap<HostRelationTree, {
     nodeScope: number;
     nodes?: Pick<RelationView, 'treeId' | 'root' | 'declaration' | 'left' | 'right' | 'showLocations'>;
@@ -252,6 +254,9 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
           return;
         }
         const affects = (key: string) => event.affectsConfiguration(`source-onsight.${key}`);
+        if (affects('showReadWrite') || affects('alwaysShowCallLines')) {
+          this.syncReadWriteSettings(affects('alwaysShowCallLines') && !affects('showReadWrite'));
+        }
         const rebuild = RELATION_QUERY_SETTINGS.some(affects) ||
           affects('expandDuplicateBranches') || affects('sortReferencesByFile');
         if (rebuild) {
@@ -298,6 +303,28 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
         }
       }),
     );
+    this.syncReadWriteSettings();
+  }
+
+  // Serialize the two related settings, including edits made from other views.
+  private changeDisplaySettings(change: (config: vscode.WorkspaceConfiguration) => Promise<void>): Promise<void> {
+    const result = (this.pendingDisplayChange ?? Promise.resolve()).then(() =>
+      change(vscode.workspace.getConfiguration('source-onsight')));
+    this.pendingDisplayChange = result.catch(() => undefined);
+    return result;
+  }
+
+  // Native Settings and settings.json can change either option directly.
+  // Recheck after queued menu actions so we never restore an obsolete value.
+  private syncReadWriteSettings(linesChanged = false): void {
+    const token = Symbol();
+    this.displaySyncToken = token;
+    void this.changeDisplaySettings(async config => {
+      if (this.disposed || token !== this.displaySyncToken) { return; }
+      if (!config.get<boolean>('showReadWrite') || config.get<boolean>('alwaysShowCallLines')) { return; }
+      await config.update(linesChanged ? 'showReadWrite' : 'alwaysShowCallLines',
+        !linesChanged, vscode.ConfigurationTarget.Global);
+    }).catch(error => this.log.appendLine(`Failed to synchronize Relation display settings: ${error}`));
   }
 
   async resolveWebviewView(
@@ -1515,11 +1542,26 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       this.postState();
       return;
     }
-    if (message.type === 'setReadWriteCounts' || message.type === 'setNodeFileNames') {
+    if (message.type === 'setNodeIcons' || message.type === 'setNodeFileNames' ||
+        message.type === 'setAlwaysShowCallLines' || message.type === 'setReadWrite' ||
+        message.type === 'setReadWriteCounts') {
       if (typeof message.enabled === 'boolean') {
-        const setting = message.type === 'setNodeFileNames' ? 'showNodeFileNames' : 'showReadWriteCounts';
-        await vscode.workspace.getConfiguration('source-onsight')
-          .update(setting, message.enabled, vscode.ConfigurationTarget.Global);
+        const setting = {
+          setNodeIcons: 'showNodeIcons',
+          setNodeFileNames: 'showNodeFileNames',
+          setAlwaysShowCallLines: 'alwaysShowCallLines',
+          setReadWrite: 'showReadWrite',
+          setReadWriteCounts: 'showReadWriteCounts',
+        }[message.type];
+        await this.changeDisplaySettings(async config => {
+          const global = vscode.ConfigurationTarget.Global;
+          if (setting === 'showReadWrite' && message.enabled && !config.get<boolean>('alwaysShowCallLines')) {
+            await config.update('alwaysShowCallLines', true, global);
+          } else if (setting === 'alwaysShowCallLines' && !message.enabled && config.get<boolean>('showReadWrite')) {
+            await config.update('showReadWrite', false, global);
+          }
+          await config.update(setting, message.enabled, global);
+        });
       }
       return;
     }
@@ -1691,14 +1733,10 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       return;
     }
     const symbol = node.symbol;
-    let targetView: ContextViewKind = view ?? 'definition';
-    if (!view) {
-      if (node.role === 'declaration') {
-        targetView = 'declaration';
-      } else if (node.role === 'type') {
-        targetView = 'definition';
-      }
-    }
+    // An explicit prototype already points at the exact selected header.
+    // Only switch views when the node links from a definition to its prototype.
+    const targetView = view ?? (node.role === 'declaration' && !locationsEqual(node.openLocation, symbol.definition)
+      ? 'declaration' : 'definition');
     await this.rebuildContext(
       symbol,
       targetView,
@@ -2070,7 +2108,10 @@ export class SourceOnsightController implements vscode.WebviewViewProvider, vsco
       canGoBack: tab.historyIndex > 0,
       canGoForward: tab.historyIndex >= 0 && tab.historyIndex < tab.history.length - 1,
       graph: {
+        showNodeIcons: config.showNodeIcons,
         showNodeFileNames: config.showNodeFileNames,
+        alwaysShowCallLines: config.alwaysShowCallLines,
+        showReadWrite: config.showReadWrite,
         showReadWriteCounts: config.showReadWriteCounts,
         maxNameLength: config.relationMaxNameLength,
         lineStyle: config.relationLineStyle,

@@ -58,7 +58,10 @@ export interface ContextView {
 }
 
 export interface RelationGraphOptions {
+  showNodeIcons: boolean;
   showNodeFileNames: boolean;
+  alwaysShowCallLines: boolean;
+  showReadWrite: boolean;
   showReadWriteCounts: boolean;
   maxNameLength: number;
   lineStyle: 'elbow' | 'curve' | 'direct';
@@ -363,8 +366,11 @@ export interface ReadyMessage {
 
 export type WebviewMessage =
   | { type: 'setVerification'; enabled: boolean; root?: string }
+  | { type: 'setReadWrite'; enabled: boolean }
   | { type: 'setReadWriteCounts'; enabled: boolean }
+  | { type: 'setNodeIcons'; enabled: boolean }
   | { type: 'setNodeFileNames'; enabled: boolean }
+  | { type: 'setAlwaysShowCallLines'; enabled: boolean }
   | { type: 'renderTiming'; stage: 'context' | 'relation'; ms: number; rows: number }
   | { type: 'setPaneVisible'; pane: Pane; visible: boolean }
   | { type: 'arrange'; arrangement: Arrangement }

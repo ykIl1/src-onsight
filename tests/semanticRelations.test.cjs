@@ -404,6 +404,21 @@ function relationService(maxReferences=20,sortReferencesByFile=true,index={}) {
 const fn=(name,line,sites)=>({...symbol(item(name,line)).entry,kind:'function',file:'main.cpp',
   line:line+1,endLine:line+2,sites,declaration:false});
 
+test('an enclosing lookup preserves prototype locations and never redirects one prototype to another',async()=>{
+  const body=fn('send',10);
+  body.data.symbolId='send';
+  const prototype=file=>({...body,declaration:true,file,uri:'file:///root/'+file});
+  const entries=[body,prototype('a.h'),prototype('b.h')];
+  const {service}=relationService(20,true,{ask:async(_,params)=>params.enclosing?[body]:entries});
+  const pos={uri:file,startLine:10,startCharacter:4};
+  const [root,,second]=await service.resolve(pos);
+  await service.resolve(pos,true);
+  const sites=await service.getDeclarationSites(root);
+  assert.deepEqual(sites.map(s=>s.symbol.definition.uri),entries.map(e=>e.uri));
+  await service.findDeclarationFromReferences(second,()=>false);
+  assert.equal(second.declaration,undefined);
+});
+
 function variableUses(text,name,line=0) {
   return [...text.matchAll(/\b[A-Za-z_]\w*\b/g)].filter(m=>m[0]===name).map(m=>({
     text,site:{uri:file,range:span(line,m.index,name.length)},
